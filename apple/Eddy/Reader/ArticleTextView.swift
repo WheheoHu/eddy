@@ -51,6 +51,8 @@ struct ArticleTextView: NSViewRepresentable {
     /// A language picked for a code block from the label in its corner;
     /// nil goes back to the declared or guessed one.
     var onCodeLanguage: ((CodeBlockMark, String?) -> Void)?
+    /// Clicking a comment header toggles collapsing that reply's subtree.
+    var onToggleComment: ((String) -> Void)?
     /// The side the item's text comes in from, the first time it is shown.
     var arrival: ArrivalSide = .below
     /// Whether that first time is still to come; nil never plays it.
@@ -117,6 +119,7 @@ struct ArticleTextView: NSViewRepresentable {
         textView.wantsFocus = focused
         textView.codeLanguages = codeLanguages
         textView.onCodeLanguage = onCodeLanguage
+        textView.onToggleComment = onToggleComment
         textView.lineStep = style.fontSize * style.lineHeight
         if textView.maxWidth != style.maxWidth {
             textView.maxWidth = style.maxWidth
@@ -525,16 +528,21 @@ struct ArticleTextView: NSViewRepresentable {
             if !report, !target.toEnd { lastReported = (target.blockID, target.offset, lastReported?.2 ?? false) }
         }
 
-        // Code backgrounds and quote bars.
+        // Code backgrounds, quote bars, and comment thread rails/dividers.
         nonisolated func textLayoutManager(_ textLayoutManager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation, in textElement: NSTextElement) -> NSTextLayoutFragment {
             if let paragraph = textElement as? NSTextParagraph, paragraph.attributedString.length > 0 {
                 let attrs = paragraph.attributedString.attributes(at: 0, effectiveRange: nil)
                 let quote = attrs[.eddyQuote] as? Int ?? 0
-                if attrs[.eddyCode] != nil || quote > 0 {
+                let commentDepth = attrs[.eddyCommentDepth] as? Int ?? 0
+                let commentMark = attrs[.eddyCommentHeader] as? CommentHeaderMark
+                if attrs[.eddyCode] != nil || quote > 0 || commentDepth >= 2 || commentMark != nil {
                     let f = DecoratedFragment(textElement: textElement, range: textElement.elementRange)
                     f.kind = attrs[.eddyCode].map { .code($0 as? CodeBlockMark) } ?? .plain
                     f.quoteDepth = quote
                     f.nextQuoteDepth = attrs[.eddyQuoteNext] as? Int ?? 0
+                    f.commentDepth = commentDepth
+                    f.nextCommentDepth = attrs[.eddyCommentNextDepth] as? Int ?? 0
+                    f.commentMark = commentMark
                     return f
                 }
             }
@@ -596,6 +604,7 @@ final class ReaderTextView: NSTextView {
     var onFocus: (() -> Void)?
     var codeLanguages: [String] = []
     var onCodeLanguage: ((CodeBlockMark, String?) -> Void)?
+    var onToggleComment: ((String) -> Void)?
     /// Takes keyboard focus when this turns on or the view reaches a window.
     var wantsFocus = false {
         didSet { if wantsFocus, !oldValue { claimFocus(self) } }
@@ -604,13 +613,30 @@ final class ReaderTextView: NSTextView {
     // MARK: Code block languages
 
     /// A click on the language label in a code block's corner opens the
-    /// menu of languages instead of placing the insertion point.
+    /// menu of languages instead of placing the insertion point; a click on a
+    /// comment header collapses or expands that reply's subtree.
     override func mouseDown(with event: NSEvent) {
         if let mark = codeMark(at: event) {
             showLanguageMenu(for: mark, with: event)
             return
         }
+        if event.clickCount == 1, let commentID = commentHeaderID(at: event) {
+            onToggleComment?(commentID)
+            return
+        }
         super.mouseDown(with: event)
+    }
+
+    private func commentHeaderID(at event: NSEvent) -> String? {
+        guard onToggleComment != nil, let tlm = textLayoutManager else { return nil }
+        let inView = convert(event.locationInWindow, from: nil)
+        let inContainer = CGPoint(x: inView.x - textContainerOrigin.x, y: inView.y - textContainerOrigin.y)
+        guard let fragment = tlm.textLayoutFragment(for: inContainer) as? DecoratedFragment,
+              let mark = fragment.commentMark,
+              fragment.layoutFragmentFrame.minY <= inContainer.y,
+              inContainer.y < fragment.layoutFragmentFrame.maxY
+        else { return nil }
+        return mark.blockID
     }
 
     private func codeMark(at event: NSEvent) -> CodeBlockMark? {

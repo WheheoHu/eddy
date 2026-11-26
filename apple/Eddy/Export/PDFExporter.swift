@@ -335,8 +335,10 @@ enum PDFExporter {
         let baseHeadingLevelOffset = multiChapter ? (topBookmarkLevel) : 0
 
         for block in chapter.blocks {
+            let threadNest = min(max(0, Int(block.commentDepth) - 1), 6)
+            let threadIndent = CGFloat(threadNest) * 14
             let quote = Int(block.quoteDepth)
-            let quoteIndent = CGFloat(quote) * 16
+            let quoteIndent = threadIndent + CGFloat(quote) * 16
 
             switch block.kind {
             case let .heading(level, runs):
@@ -346,7 +348,7 @@ enum PDFExporter {
                 let p = style.paragraph(lineHeight: 1.22, indent: quoteIndent)
                 let origPlain = runs.map(\.text).joined()
                 let bookmarkTitle: String? = {
-                    guard clamped <= 3 else { return nil }
+                    guard clamped <= 3, block.commentDepth == 0 else { return nil }
                     let chosen = mode == .translation
                         ? (distinctTranslation(chapter.translations, id: block.id, original: origPlain) ?? origPlain)
                         : origPlain
@@ -354,7 +356,7 @@ enum PDFExporter {
                     return t.isEmpty ? nil : t
                 }()
                 let primaryRuns = (mode == .translation ? distinctTranslation(chapter.translations, id: block.id, original: origPlain).map(translatedRuns) : nil) ?? runs
-                let attr = inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style)
+                let attr = inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style, images: images)
                 items.append(.heading(
                     attr: attr,
                     bookmarkTitle: bookmarkTitle,
@@ -365,7 +367,7 @@ enum PDFExporter {
                 ))
                 if mode == .bilingual, let tr = distinctTranslation(chapter.translations, id: block.id, original: origPlain) {
                     let trFont = style.font(size: font.pointSize * 0.9, weight: .semibold)
-                    let trAttr = inlineAttributed(translatedRuns(tr), font: trFont, color: style.textSecondary, p: p, style: style)
+                    let trAttr = inlineAttributed(translatedRuns(tr), font: trFont, color: style.textSecondary, p: p, style: style, images: images)
                     items.append(.paragraph(attr: trAttr, quoteDepth: quote, spaceBefore: 0, spaceAfter: 6))
                 }
 
@@ -374,11 +376,11 @@ enum PDFExporter {
                 let p = style.paragraph(indent: quoteIndent)
                 let origPlain = runs.map(\.text).joined()
                 let primaryRuns = (mode == .translation ? distinctTranslation(chapter.translations, id: block.id, original: origPlain).map(translatedRuns) : nil) ?? runs
-                let attr = inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style)
+                let attr = inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style, images: images)
                 let trText = mode == .bilingual ? distinctTranslation(chapter.translations, id: block.id, original: origPlain) : nil
                 items.append(.paragraph(attr: attr, quoteDepth: quote, spaceBefore: 0, spaceAfter: trText == nil ? 8 : 3))
                 if let trText {
-                    let trAttr = inlineAttributed(translatedRuns(trText), font: font, color: style.textSecondary, p: p, style: style)
+                    let trAttr = inlineAttributed(translatedRuns(trText), font: font, color: style.textSecondary, p: p, style: style, images: images)
                     items.append(.paragraph(attr: trAttr, quoteDepth: quote, spaceBefore: 0, spaceAfter: 9))
                 }
 
@@ -393,12 +395,12 @@ enum PDFExporter {
                     string: prefix,
                     attributes: [.font: font, .foregroundColor: style.textSecondary, .paragraphStyle: p]
                 )
-                combined.append(inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style))
+                combined.append(inlineAttributed(primaryRuns, font: font, color: style.textPrimary, p: p, style: style, images: images))
                 let trText = mode == .bilingual ? distinctTranslation(chapter.translations, id: block.id, original: origPlain) : nil
                 items.append(.paragraph(attr: combined, quoteDepth: quote, spaceBefore: 0, spaceAfter: trText == nil ? 4.5 : 2))
                 if let trText {
                     let trP = style.paragraph(indent: indent)
-                    let trAttr = inlineAttributed(translatedRuns(trText), font: font, color: style.textSecondary, p: trP, style: style)
+                    let trAttr = inlineAttributed(translatedRuns(trText), font: font, color: style.textSecondary, p: trP, style: style, images: images)
                     items.append(.paragraph(attr: trAttr, quoteDepth: quote, spaceBefore: 0, spaceAfter: 5.5))
                 }
 
@@ -420,12 +422,12 @@ enum PDFExporter {
                     let origCap = caption.map(\.text).joined()
                     let s = NSMutableAttributedString()
                     if mode == .translation, let tr = distinctTranslation(chapter.translations, id: capID, original: origCap) {
-                        s.append(inlineAttributed(translatedRuns(tr), font: capFont, color: style.textSecondary, p: capPara, style: style))
+                        s.append(inlineAttributed(translatedRuns(tr), font: capFont, color: style.textSecondary, p: capPara, style: style, images: images))
                     } else {
-                        s.append(inlineAttributed(caption, font: capFont, color: style.textSecondary, p: capPara, style: style))
+                        s.append(inlineAttributed(caption, font: capFont, color: style.textSecondary, p: capPara, style: style, images: images))
                         if mode == .bilingual, let tr = distinctTranslation(chapter.translations, id: capID, original: origCap) {
                             s.append(NSAttributedString(string: "\n", attributes: [.font: capFont, .paragraphStyle: capPara]))
-                            s.append(inlineAttributed(translatedRuns(tr), font: capFont, color: style.textSecondary, p: capPara, style: style))
+                            s.append(inlineAttributed(translatedRuns(tr), font: capFont, color: style.textSecondary, p: capPara, style: style, images: images))
                         }
                     }
                     return s
@@ -453,12 +455,12 @@ enum PDFExporter {
                         let origPlain = cell.runs.map(\.text).joined()
                         let attr = NSMutableAttributedString()
                         if mode == .translation, let tr = distinctTranslation(chapter.translations, id: segID, original: origPlain) {
-                            attr.append(inlineAttributed(translatedRuns(tr), font: f, color: style.textPrimary, p: cellPara, style: style))
+                            attr.append(inlineAttributed(translatedRuns(tr), font: f, color: style.textPrimary, p: cellPara, style: style, images: images))
                         } else {
-                            attr.append(inlineAttributed(cell.runs, font: f, color: style.textPrimary, p: cellPara, style: style))
+                            attr.append(inlineAttributed(cell.runs, font: f, color: style.textPrimary, p: cellPara, style: style, images: images))
                             if mode == .bilingual, let tr = distinctTranslation(chapter.translations, id: segID, original: origPlain) {
                                 attr.append(NSAttributedString(string: "\n", attributes: [.font: cellFont, .paragraphStyle: cellPara]))
-                                attr.append(inlineAttributed(translatedRuns(tr), font: cellFont, color: style.textSecondary, p: cellPara, style: style))
+                                attr.append(inlineAttributed(translatedRuns(tr), font: cellFont, color: style.textSecondary, p: cellPara, style: style, images: images))
                             }
                         }
                         return TableCellSpec(header: cell.header, colspan: max(1, Int(cell.colspan)), attr: attr)
@@ -480,6 +482,29 @@ enum PDFExporter {
                 }
                 items.append(.paragraph(attr: style.typeset(NSAttributedString(string: label, attributes: attrs)), quoteDepth: quote, spaceBefore: 2, spaceAfter: 8))
 
+            case let .commentHeader(author, isOp, floor, time, score):
+                let p = style.paragraph(lineHeight: 1.25, indent: threadIndent)
+                let metaFont = style.font(size: style.baseSize * 0.84)
+                let authorFont = style.font(size: style.baseSize * 0.88, weight: .semibold)
+                let s = NSMutableAttributedString()
+                if let floor, !floor.isEmpty {
+                    s.append(NSAttributedString(string: floor + " · ", attributes: [.font: metaFont, .foregroundColor: style.textSecondary, .paragraphStyle: p]))
+                }
+                let name = author.isEmpty ? "Anonymous" : author
+                s.append(NSAttributedString(string: name, attributes: [
+                    .font: authorFont,
+                    .foregroundColor: isOp ? style.accent : style.textPrimary,
+                    .paragraphStyle: p,
+                ]))
+                if isOp {
+                    s.append(NSAttributedString(string: " [OP]", attributes: [.font: style.font(size: style.baseSize * 0.78, weight: .semibold), .foregroundColor: style.accent, .paragraphStyle: p]))
+                }
+                let tail = [time, score].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !tail.isEmpty {
+                    s.append(NSAttributedString(string: " · " + tail.joined(separator: " · "), attributes: [.font: metaFont, .foregroundColor: style.textSecondary, .paragraphStyle: p]))
+                }
+                items.append(.paragraph(attr: style.typeset(s), quoteDepth: 0, spaceBefore: block.commentDepth <= 1 ? 12 : 7, spaceAfter: 3))
+
             case .rule:
                 items.append(.rule)
             }
@@ -493,10 +518,25 @@ enum PDFExporter {
         font: NSFont,
         color: NSColor,
         p: NSParagraphStyle,
-        style: PrintStyle
+        style: PrintStyle,
+        images: [String: (CGImage, CGSize)] = [:]
     ) -> NSAttributedString {
         let out = NSMutableAttributedString()
         for run in runs {
+            if let src = run.image {
+                if let (cg, pxSize) = images[src] {
+                    let h = ceil(font.pointSize * 1.35)
+                    let aspect = pxSize.height > 0 ? pxSize.width / pxSize.height : 1
+                    let w = min(max(h * aspect, h * 0.6), h * 2.5)
+                    out.append(makeInlineMathRun(cg: cg, size: CGSize(width: w, height: h), descent: h * 0.2, font: font, p: p))
+                } else {
+                    let alt = run.text.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                    if !alt.isEmpty {
+                        out.append(NSAttributedString(string: "[\(alt)]", attributes: [.font: font, .foregroundColor: style.textSecondary, .paragraphStyle: p]))
+                    }
+                }
+                continue
+            }
             if run.math {
                 if let (cg, ptSize, descent) = renderInlineMath(run.text, fontSize: font.pointSize) {
                     out.append(makeInlineMathRun(cg: cg, size: ptSize, descent: descent, font: font, p: p))

@@ -313,6 +313,7 @@ pub fn is_bot_wall(html: &str) -> bool {
         "DDoS protection by",
         "<title>Reddit - Prove your humanity</title>",
         "name=\"js_challenge\"",
+        "访客不能直接访问",
     ];
     html.len() < 400_000 && MARKERS.iter().any(|m| html.contains(m))
 }

@@ -384,6 +384,15 @@ impl Engine {
                 {
                     image_urls.push(src.clone());
                 }
+                if let Some(runs) = block.kind.runs() {
+                    for run in runs {
+                        if let Some(src) = &run.image
+                            && !image_urls.contains(src)
+                        {
+                            image_urls.push(src.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -512,6 +521,15 @@ impl Engine {
                     && !image_urls.contains(src)
                 {
                     image_urls.push(src.clone());
+                }
+                if let Some(runs) = block.kind.runs() {
+                    for run in runs {
+                        if let Some(src) = &run.image
+                            && !image_urls.contains(src)
+                        {
+                            image_urls.push(src.clone());
+                        }
+                    }
                 }
             }
         }

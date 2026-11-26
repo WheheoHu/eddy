@@ -16,15 +16,26 @@ struct OutlineEntry: Identifiable, Sendable {
     let level: Int
     let target: Target
 
-    /// Headings down to level four.
+    /// Headings down to level four, plus top-level replies in discussion threads.
     static func headings(of doc: DocumentView?) -> [OutlineEntry] {
         guard let doc else { return [] }
         var entries: [OutlineEntry] = []
         for block in doc.blocks {
-            guard case let .heading(level, runs) = block.kind, level <= 4 else { continue }
-            let title = runs.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty {
-                entries.append(OutlineEntry(id: entries.count, title: title, level: Int(level), target: .block(block.id)))
+            switch block.kind {
+            case let .heading(level, runs) where level <= 4 && block.commentDepth == 0:
+                let title = runs.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty {
+                    entries.append(OutlineEntry(id: entries.count, title: title, level: Int(level), target: .block(block.id)))
+                }
+            case let .commentHeader(author, isOp, floor, time, _) where block.commentDepth == 1:
+                var parts: [String] = []
+                if let floor, !floor.isEmpty { parts.append(floor) }
+                let name = author.isEmpty ? "Anonymous" : author
+                parts.append(isOp ? "\(name) (OP)" : name)
+                if floor == nil, let time, !time.isEmpty { parts.append(time) }
+                entries.append(OutlineEntry(id: entries.count, title: parts.joined(separator: " · "), level: 2, target: .block(block.id)))
+            default:
+                continue
             }
         }
         return entries

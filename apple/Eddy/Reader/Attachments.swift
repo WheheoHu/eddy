@@ -472,22 +472,27 @@ class SidewaysScrollView: NSScrollView {
     }
 }
 
-/// An image that loads asynchronously and scales to the column width.
+/// An image that loads asynchronously and scales to the column width, or sits
+/// inline at text height when `inlineHeight` is set (forum smilies / emojis).
 final class ImageAttachment: NSTextAttachment {
     let url: String
     let alt: String
+    let inlineHeight: CGFloat?
     private(set) var naturalSize: CGSize
 
-    init(url: String, alt: String, width: CGFloat?, height: CGFloat?) {
+    init(url: String, alt: String, width: CGFloat?, height: CGFloat?, inlineHeight: CGFloat? = nil) {
         self.url = url
         self.alt = alt
-        if let width, let height, width > 0, height > 0 {
+        self.inlineHeight = inlineHeight
+        if let inlineHeight {
+            naturalSize = CGSize(width: inlineHeight, height: inlineHeight)
+        } else if let width, let height, width > 0, height > 0 {
             naturalSize = CGSize(width: width, height: height)
         } else {
             naturalSize = CGSize(width: 640, height: 360)
         }
         super.init(data: nil, ofType: nil)
-        image = Self.placeholder
+        image = inlineHeight != nil ? Self.inlinePlaceholder : Self.placeholder
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -496,6 +501,15 @@ final class ImageAttachment: NSTextAttachment {
         let image = NSImage(size: NSSize(width: 16, height: 9), flipped: false) { rect in
             NSColor.quaternaryLabelColor.withAlphaComponent(0.25).setFill()
             rect.fill()
+            return true
+        }
+        return image
+    }()
+
+    private static let inlinePlaceholder: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            NSColor.quaternaryLabelColor.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 3, yRadius: 3).fill()
             return true
         }
         return image
@@ -510,8 +524,13 @@ final class ImageAttachment: NSTextAttachment {
     }
 
     /// The size the image takes in a line `lineWidth` wide: scaled down to
-    /// the column, and no taller than a screen.
+    /// the column, and no taller than a screen; inline smilies stay at text height.
     func displaySize(forLineWidth lineWidth: CGFloat) -> CGSize {
+        if let h = inlineHeight {
+            let aspect = naturalSize.height > 0 ? naturalSize.width / naturalSize.height : 1
+            let w = min(max(h * aspect, h * 0.6), min(h * 2.6, max(40, lineWidth - 4)))
+            return CGSize(width: ceil(w), height: h)
+        }
         let maxWidth = max(40, lineWidth - 4)
         let width = min(naturalSize.width, maxWidth)
         let height = min(naturalSize.height * width / max(naturalSize.width, 1), 900)
@@ -530,7 +549,11 @@ final class ImageAttachment: NSTextAttachment {
         proposedLineFragment: CGRect,
         position: CGPoint
     ) -> CGRect {
-        CGRect(origin: .zero, size: displaySize(forLineWidth: proposedLineFragment.width))
+        let size = displaySize(forLineWidth: proposedLineFragment.width)
+        if let h = inlineHeight {
+            return CGRect(x: 0, y: -h * 0.2, width: size.width, height: size.height)
+        }
+        return CGRect(origin: .zero, size: size)
     }
 }
 
@@ -983,7 +1006,24 @@ final class CodeBlockMark: NSObject {
     }
 }
 
-/// Draws code block backgrounds and quote bars behind TextKit 2 paragraphs.
+/// Marks a comment/reply header paragraph so `DecoratedFragment` draws its top
+/// hairline divider and `ReaderTextView` toggles branch folding on click.
+final class CommentHeaderMark: NSObject {
+    let blockID: String
+    let depth: Int
+    let isCollapsed: Bool
+    let isFirstReply: Bool
+
+    init(blockID: String, depth: Int, isCollapsed: Bool, isFirstReply: Bool) {
+        self.blockID = blockID
+        self.depth = depth
+        self.isCollapsed = isCollapsed
+        self.isFirstReply = isFirstReply
+    }
+}
+
+/// Draws code block backgrounds, comment thread guide rails, comment dividers,
+/// and quote bars behind TextKit 2 paragraphs.
 /// A code block gets its language in the corner of a strip above the code;
 /// `labelRect` (in the fragment's own coordinates) is where that is, for
 /// clicks on it.
@@ -994,9 +1034,24 @@ final class DecoratedFragment: NSTextLayoutFragment {
     var quoteDepth = 0
     /// The same for the paragraph after this one.
     var nextQuoteDepth = 0
+    /// Comment nesting depth (0 = main post, 1 = top-level reply, 2+ = nested).
+    var commentDepth = 0
+    var nextCommentDepth = 0
+    /// Set on comment header paragraphs.
+    var commentMark: CommentHeaderMark?
     private(set) var labelRect: CGRect = .zero
     /// How much wider the code is than the room it has; it scrolls by that.
     private(set) var codeOverflow: CGFloat = 0
+
+    static let threadStep: CGFloat = 16
+    static let maxThreadNest = 6
+
+    private static func threadNest(for depth: Int) -> Int {
+        min(max(0, depth - 1), maxThreadNest)
+    }
+
+    private var threadNest: Int { Self.threadNest(for: commentDepth) }
+    private var nextThreadNest: Int { Self.threadNest(for: nextCommentDepth) }
 
     /// The code block's box, in the fragment's own coordinates: the whole
     /// column, whatever the length of the code.
@@ -1009,12 +1064,33 @@ final class DecoratedFragment: NSTextLayoutFragment {
         )
     }
 
+    /// Top hairline separating top-level replies/floors.
+    private var commentDivider: CGRect? {
+        guard let mark = commentMark, mark.depth == 1, !mark.isFirstReply else { return nil }
+        let width = textLayoutManager?.textContainer?.size.width ?? layoutFragmentFrame.width
+        return CGRect(x: -layoutFragmentFrame.minX, y: 6, width: width, height: 1)
+    }
+
     override var renderingSurfaceBounds: CGRect {
         let own = layoutFragmentFrame.offsetBy(dx: -layoutFragmentFrame.minX, dy: -layoutFragmentFrame.minY).insetBy(dx: -8, dy: -6)
         var bounds = super.renderingSurfaceBounds.union(own)
         if case .code = kind { bounds = bounds.union(codeBox.insetBy(dx: -2, dy: -6)) }
+        if let divider = commentDivider { bounds = bounds.union(divider.insetBy(dx: 0, dy: -2)) }
+        for level in 0..<threadNest { bounds = bounds.union(threadBar(level)) }
         for level in 0..<quoteDepth { bounds = bounds.union(quoteBar(level)) }
         return bounds
+    }
+
+    /// Vertical guide rail for one nested comment level, distinct from quote bars.
+    private func threadBar(_ level: Int) -> CGRect {
+        let top: CGFloat = commentMark != nil && level == threadNest - 1 ? 8 : 0
+        let height = layoutFragmentFrame.height - top - (level < nextThreadNest ? 0 : paragraphSpacingBelow())
+        return CGRect(
+            x: CGFloat(level) * Self.threadStep + 4 - layoutFragmentFrame.minX,
+            y: top,
+            width: 1.5,
+            height: max(0, height)
+        )
     }
 
     /// The bar of one quote level, in the fragment's own coordinates. The
@@ -1023,11 +1099,28 @@ final class DecoratedFragment: NSTextLayoutFragment {
     /// quote ends here, and runs through the space below the paragraph
     /// when the next one is still inside the quote.
     private func quoteBar(_ level: Int) -> CGRect {
-        let height = layoutFragmentFrame.height - (level < nextQuoteDepth ? 0 : paragraphSpacingBelow())
-        return CGRect(x: CGFloat(level) * 20 + 2 - layoutFragmentFrame.minX, y: 0, width: 3, height: height)
+        let baseX = CGFloat(threadNest) * Self.threadStep
+        let continues = level < nextQuoteDepth && commentDepth == nextCommentDepth
+        let height = layoutFragmentFrame.height - (continues ? 0 : paragraphSpacingBelow())
+        return CGRect(x: baseX + CGFloat(level) * 20 + 2 - layoutFragmentFrame.minX, y: 0, width: 3, height: height)
     }
 
     override func draw(at point: CGPoint, in context: CGContext) {
+        if let divider = commentDivider {
+            context.saveGState()
+            context.setFillColor(NSColor(Theme.line).cgColor)
+            context.fill(divider.offsetBy(dx: point.x, dy: point.y))
+            context.restoreGState()
+        }
+        if threadNest > 0 {
+            context.saveGState()
+            context.setFillColor(NSColor(Theme.outline).cgColor)
+            for level in 0..<threadNest {
+                let bar = threadBar(level).offsetBy(dx: point.x, dy: point.y)
+                if bar.height > 0 { context.fill(bar) }
+            }
+            context.restoreGState()
+        }
         if quoteDepth > 0 {
             context.saveGState()
             context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)

@@ -383,6 +383,7 @@ pub struct RunView {
     pub style: u16,
     pub link: Option<String>,
     pub math: bool,
+    pub image: Option<String>,
 }
 
 impl From<m::Run> for RunView {
@@ -392,6 +393,7 @@ impl From<m::Run> for RunView {
             style: r.style,
             link: r.link,
             math: r.math,
+            image: r.image,
         }
     }
 }
@@ -512,6 +514,13 @@ pub enum BlockKindView {
         poster: Option<String>,
         title: Option<String>,
     },
+    CommentHeader {
+        author: String,
+        is_op: bool,
+        floor: Option<String>,
+        time: Option<String>,
+        score: Option<String>,
+    },
     Rule,
 }
 
@@ -519,6 +528,7 @@ pub enum BlockKindView {
 pub struct BlockView {
     pub id: String,
     pub quote_depth: u8,
+    pub comment_depth: u8,
     pub kind: BlockKindView,
 }
 
@@ -616,11 +626,25 @@ impl From<m::Block> for BlockView {
                 poster,
                 title,
             },
+            K::CommentHeader {
+                author,
+                is_op,
+                floor,
+                time,
+                score,
+            } => BlockKindView::CommentHeader {
+                author,
+                is_op,
+                floor,
+                time,
+                score,
+            },
             K::Rule => BlockKindView::Rule,
         };
         BlockView {
             id: b.id,
             quote_depth: b.quote_depth,
+            comment_depth: b.comment_depth,
             kind,
         }
     }

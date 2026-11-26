@@ -56,11 +56,12 @@ struct ItemCtx {
 
 struct Converter {
     base: Option<Url>,
-    blocks: Vec<(u8, BlockKind)>,
+    blocks: Vec<(u8, u8, BlockKind)>,
     runs: Vec<Run>,
     style: u16,
     link: Option<String>,
     quote_depth: u8,
+    comment_depth: u8,
     lists: Vec<ListCtx>,
     item: Option<ItemCtx>,
     in_pre: bool,
@@ -88,6 +89,7 @@ impl Converter {
             style: 0,
             link: None,
             quote_depth: 0,
+            comment_depth: 0,
             lists: Vec::new(),
             item: None,
             in_pre: false,
@@ -122,9 +124,23 @@ impl Converter {
         if DISCARD.contains(&name) {
             return;
         }
+        if el.value().attr("data-eddy-comment").is_some() {
+            self.comment_section(el);
+            return;
+        }
         match name {
             "script" => {}
-            "br" => self.push_raw("\n"),
+            "br" => {
+                if self
+                    .runs
+                    .last()
+                    .is_some_and(|r| !r.math && r.image.is_none() && r.text.ends_with('\n'))
+                {
+                    self.flush();
+                } else {
+                    self.push_raw("\n");
+                }
+            }
             "hr" => {
                 self.flush();
                 self.emit(BlockKind::Rule);
@@ -325,13 +341,14 @@ impl Converter {
     fn ends_with_space(&self) -> bool {
         match self.runs.last() {
             None => true,
-            Some(r) => r.text.ends_with([' ', '\n', SOFT_BREAK]),
+            Some(r) => !r.math && r.image.is_none() && r.text.ends_with([' ', '\n', SOFT_BREAK]),
         }
     }
 
     fn push_raw(&mut self, text: &str) {
         if let Some(last) = self.runs.last_mut()
             && !last.math
+            && last.image.is_none()
             && last.style == self.style
             && last.link == self.link
         {
@@ -343,22 +360,26 @@ impl Converter {
             style: self.style,
             link: self.link.clone(),
             math: false,
+            image: None,
         });
     }
 
     fn take_runs(&mut self) -> Vec<Run> {
         let mut runs = std::mem::take(&mut self.runs);
         resolve_soft_breaks(&mut runs);
-        if let Some(first) = runs.iter_mut().find(|r| !r.math) {
+        if let Some(first) = runs.iter_mut().find(|r| !r.math && r.image.is_none()) {
             let trimmed = first.text.trim_start_matches([' ', '\n']).to_string();
             first.text = trimmed;
         }
-        if let Some(last) = runs.iter_mut().rev().find(|r| !r.math) {
+        if let Some(last) = runs.iter_mut().rev().find(|r| !r.math && r.image.is_none()) {
             let trimmed = last.text.trim_end_matches([' ', '\n']).to_string();
             last.text = trimmed;
         }
-        runs.retain(|r| r.math || !r.text.is_empty());
-        if runs.iter().all(|r| !r.math && r.text.trim().is_empty()) {
+        runs.retain(|r| r.math || r.image.is_some() || !r.text.is_empty());
+        if runs
+            .iter()
+            .all(|r| !r.math && r.image.is_none() && r.text.trim().is_empty())
+        {
             return Vec::new();
         }
         runs
@@ -387,7 +408,48 @@ impl Converter {
     }
 
     fn emit(&mut self, kind: BlockKind) {
-        self.blocks.push((self.quote_depth, kind));
+        self.blocks
+            .push((self.quote_depth, self.comment_depth, kind));
+    }
+
+    fn comment_section(&mut self, el: ElementRef) {
+        self.flush();
+        let attrs = el.value();
+        let depth = attrs
+            .attr("data-depth")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or_else(|| self.comment_depth.saturating_add(1))
+            .max(1);
+        let opt = |name: &str| {
+            attrs
+                .attr(name)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let author = opt("data-author").unwrap_or_default();
+        let is_op = matches!(attrs.attr("data-op"), Some("1" | "true"));
+        let floor = opt("data-floor");
+        let time = opt("data-time");
+        let score = opt("data-score");
+
+        let saved_comment = self.comment_depth;
+        let saved_quote = self.quote_depth;
+        self.comment_depth = depth;
+        self.quote_depth = 0;
+
+        self.emit(BlockKind::CommentHeader {
+            author,
+            is_op,
+            floor,
+            time,
+            score,
+        });
+        self.walk_children(el);
+        self.flush();
+
+        self.comment_depth = saved_comment;
+        self.quote_depth = saved_quote;
     }
 
     fn list_item(&mut self, el: ElementRef) {
@@ -425,8 +487,7 @@ impl Converter {
         if width.is_some_and(|w| w <= 2) || height.is_some_and(|h| h <= 2) {
             return;
         }
-        self.flush();
-        let alt = el
+        let alt: String = el
             .value()
             .attr("alt")
             .unwrap_or("")
@@ -434,6 +495,13 @@ impl Converter {
             .chars()
             .take(500)
             .collect();
+        if caption.is_empty() && is_inline_emoji(el, &src) {
+            let mut run = Run::inline_image(src, alt);
+            run.link = self.link.clone();
+            self.runs.push(run);
+            return;
+        }
+        self.flush();
         self.emit(BlockKind::Image {
             src,
             alt,
@@ -512,7 +580,7 @@ impl Converter {
         let attached = self.blocks[before..]
             .iter_mut()
             .rev()
-            .find_map(|(_, kind)| match kind {
+            .find_map(|(_, _, kind)| match kind {
                 BlockKind::Image { caption: c, .. } if c.is_empty() => Some(c),
                 _ => None,
             });
@@ -725,10 +793,10 @@ impl Converter {
         let saved_item = self.item.take();
         self.walk_children(el);
         // Block-level content inside a cell collapses to inline runs or cell images.
-        let extra: Vec<(u8, BlockKind)> = self.blocks.drain(saved_blocks..).collect();
+        let extra: Vec<(u8, u8, BlockKind)> = self.blocks.drain(saved_blocks..).collect();
         let mut runs = Vec::new();
         let mut images = Vec::new();
-        for (_, kind) in extra {
+        for (_, _, kind) in extra {
             match kind {
                 BlockKind::Image {
                     src,
@@ -1085,14 +1153,14 @@ fn cells(row: ElementRef) -> Vec<ElementRef> {
         .collect()
 }
 
-fn drop_title_heading(blocks: &mut Vec<(u8, BlockKind)>, title: Option<&str>) {
+fn drop_title_heading(blocks: &mut Vec<(u8, u8, BlockKind)>, title: Option<&str>) {
     let Some(title) = title.map(normalize_title).filter(|t| !t.is_empty()) else {
         return;
     };
     if let Some(pos) = blocks
         .iter()
-        .position(|(_, k)| !matches!(k, BlockKind::Rule))
-        && let (_, BlockKind::Heading { runs, .. }) = &blocks[pos]
+        .position(|(_, cd, k)| *cd == 0 && !matches!(k, BlockKind::Rule))
+        && let (_, 0, BlockKind::Heading { runs, .. }) = &blocks[pos]
         && normalize_title(&eddy_model::runs_plain_text(runs)) == title
         && pos < 3
     {
@@ -1109,16 +1177,17 @@ fn normalize_title(s: &str) -> String {
 
 /// Gives every block a stable ID derived from its kind and content, so editing
 /// one block leaves the others' IDs (and anchors pointing at them) intact.
-fn assign_ids(blocks: Vec<(u8, BlockKind)>) -> Vec<Block> {
+fn assign_ids(blocks: Vec<(u8, u8, BlockKind)>) -> Vec<Block> {
     let mut seen: HashMap<String, u32> = HashMap::new();
     blocks
         .into_iter()
-        .map(|(quote_depth, kind)| {
+        .map(|(quote_depth, comment_depth, kind)| {
             let key = match &kind {
                 BlockKind::Image { src, .. } | BlockKind::Media { src, .. } => src.clone(),
                 _ => Block {
                     id: String::new(),
                     quote_depth,
+                    comment_depth,
                     kind: kind.clone(),
                 }
                 .plain_text(),
@@ -1138,10 +1207,35 @@ fn assign_ids(blocks: Vec<(u8, BlockKind)>) -> Vec<Block> {
             Block {
                 id,
                 quote_depth,
+                comment_depth,
                 kind,
             }
         })
         .collect()
+}
+
+/// Small emoticons/smilies stay inline inside text instead of breaking
+/// paragraphs into full-width centered figure blocks.
+fn is_inline_emoji(el: ElementRef, src: &str) -> bool {
+    if el.value().attr("data-eddy-inline").is_some() {
+        return true;
+    }
+    if el.value().classes().any(|c| {
+        let lower = c.to_ascii_lowercase();
+        lower == "emoji"
+            || lower == "wp-smiley"
+            || lower == "emoticon"
+            || lower == "smiley"
+            || lower.starts_with("smile_")
+            || lower.contains("emoticon")
+            || lower.contains("smiley")
+    }) {
+        return true;
+    }
+    let lower_src = src.to_ascii_lowercase();
+    lower_src.contains("/post/smile/")
+        || lower_src.contains("/emoticons/")
+        || lower_src.contains("/smilies/")
 }
 
 /// Stands in for whitespace that held a line break of the HTML source until
@@ -1151,17 +1245,26 @@ const SOFT_BREAK: char = '\u{1}';
 /// A source line break is a space between words, and nothing between two
 /// Chinese characters, which are not separated by spaces.
 fn resolve_soft_breaks(runs: &mut [Run]) {
-    if !runs.iter().any(|r| !r.math && r.text.contains(SOFT_BREAK)) {
+    if !runs
+        .iter()
+        .any(|r| !r.math && r.image.is_none() && r.text.contains(SOFT_BREAK))
+    {
         return;
     }
-    // A formula stands between its neighbours like a Latin word.
+    // A formula or inline image stands between its neighbours like a Latin word.
     let chars: Vec<char> = runs
         .iter()
-        .flat_map(|r| if r.math { "x".chars() } else { r.text.chars() })
+        .flat_map(|r| {
+            if r.math || r.image.is_some() {
+                "x".chars()
+            } else {
+                r.text.chars()
+            }
+        })
         .collect();
     let mut at = 0usize;
     for run in runs.iter_mut() {
-        if run.math {
+        if run.math || run.image.is_some() {
             at += 1;
             continue;
         }
