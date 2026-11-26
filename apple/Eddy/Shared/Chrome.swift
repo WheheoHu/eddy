@@ -83,6 +83,66 @@ struct WindowChrome: NSViewRepresentable {
     }
 }
 
+/// The bare surface of a column's strip, behind its controls: dragging
+/// moves the window, and a double-click carries out the system's title-bar
+/// action (filling the screen by default, or minimizing / doing nothing per
+/// `AppleActionOnDoubleClick`).
+struct WindowTitleBar: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Surface() }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class Surface: NSView {
+        private var doubleClick = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard event.type == .leftMouseDown,
+                  !event.modifierFlags.contains(.control),
+                  let window else {
+                super.mouseDown(with: event)
+                return
+            }
+            if event.clickCount == 2 {
+                doubleClick = true
+                return
+            }
+            doubleClick = false
+            window.performDrag(with: event)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard doubleClick else {
+                super.mouseUp(with: event)
+                return
+            }
+            doubleClick = false
+            guard bounds.contains(convert(event.locationInWindow, from: nil)),
+                  let window else { return }
+            Self.performDoubleClick(on: window)
+        }
+
+        private static func performDoubleClick(on window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen) else { return }
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "None":
+                return
+            case "Minimize":
+                if window.styleMask.contains(.miniaturizable) {
+                    window.miniaturize(nil)
+                }
+            default:
+                if window.styleMask.contains(.resizable) {
+                    window.zoom(nil)
+                }
+            }
+        }
+    }
+}
+
 /// The strip of controls along the top of a column. The column that leads
 /// the window leaves room at its start for the window's buttons.
 struct ColumnStrip<Leading: View, Trailing: View>: View {
@@ -101,6 +161,7 @@ struct ColumnStrip<Leading: View, Trailing: View>: View {
         .labelStyle(.iconOnly)
         .padding(.horizontal, 12)
         .frame(height: Theme.strip)
+        .background(WindowTitleBar())
     }
 }
 

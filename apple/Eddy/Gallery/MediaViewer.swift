@@ -152,6 +152,7 @@ struct MediaViewer: View {
         .padding(.leading, WindowChrome.inset + WindowChrome.buttonsWidth)
         .padding(.trailing, 14)
         .frame(height: Theme.strip)
+        .background(WindowTitleBar())
         .background(.black.opacity(0.4))
     }
 
