@@ -81,6 +81,7 @@ struct BuiltArticle {
     /// Translations shown after their block (bilingual), by segment ID.
     var translations: [(id: String, range: NSRange)] = []
     let images: [ImageAttachment]
+    let tables: [TableAttachment]
 
     /// A place in the text: a block, or the translation shown after one.
     enum Spot: Equatable {
@@ -146,7 +147,7 @@ enum ArticleBuilder {
             let next = i + 1 < doc.blocks.count ? Int(doc.blocks[i + 1].quoteDepth) : 0
             b.out.addAttributes([.eddyQuote: quote, .eddyQuoteNext: next], range: NSRange(location: start, length: b.out.length - start))
         }
-        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images)
+        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, tables: b.tables)
     }
 }
 
@@ -160,6 +161,7 @@ private struct Builder {
     var ranges: [(id: String, range: NSRange)] = []
     var translationRanges: [(id: String, range: NSRange)] = []
     var images: [ImageAttachment] = []
+    var tables: [TableAttachment] = []
 
     init(style: ReaderStyle, translations: [String: String], mode: ReadingMode, translatedRuns: @escaping (String) -> [RunView]) {
         self.style = style
@@ -271,6 +273,7 @@ private struct Builder {
         case let .table(rows):
             let start = out.length
             let attachment = TableAttachment(rows: rows, style: style)
+            tables.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
             s.addAttributes([.paragraphStyle: paragraph(spacing: style.fontSize, indent: quoteIndent)], range: NSRange(location: 0, length: s.length))
             out.append(s)

@@ -204,6 +204,27 @@ fn extract_font_size(style: &str) -> Option<String> {
     None
 }
 
+/// Extracts readable label text from a small non-figure `<svg>` (such as
+/// LaTeXML sub-figure annotations, axis titles, and row/column labels inside
+/// `<foreignObject>`).
+pub(crate) fn svg_label_text(el: ElementRef) -> Option<String> {
+    let mut out = String::new();
+    for node in el.descendants().skip(1).filter_map(ElementRef::wrap) {
+        if node.value().name().eq_ignore_ascii_case("foreignobject") {
+            let mut piece = String::new();
+            collect_label_text(node, &mut piece);
+            let piece = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !piece.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&piece);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Extracts readable label text from a `<foreignObject>`, skipping MathML
 /// `<annotation>` TeX sources and formatting simple superscripts/accents with
 /// Unicode so diagram labels stay compact and clear.

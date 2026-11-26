@@ -477,7 +477,7 @@ fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
           <table class="ltx_tabular ltx_guessed_headers">
             <tr><th>Before</th><th>After</th></tr>
             <tr>
-              <td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/a.png" width="340" height="185" alt="A"></foreignObject></svg></td>
+              <td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/a.png" width="340" height="185" alt="A"></foreignObject></svg><svg class="ltx_picture" width="40" height="12"><foreignObject width="40" height="12"><span>0.24 px</span></foreignObject></svg></td>
               <td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/b.png" width="340" height="185" alt="B"></foreignObject></svg></td>
             </tr>
           </table>
@@ -536,16 +536,13 @@ fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
             _ => None,
         })
         .collect();
-    assert_eq!(images.len(), 3, "{images:?}");
-    assert_eq!(images[0].0, "https://arxiv.org/html/2611.25265v2/fig/a.png");
-    assert_eq!(images[1].0, "https://arxiv.org/html/2611.25265v2/fig/b.png");
-    assert_eq!(images[1].1, "Figure 1: Comparison.");
-    assert!(images[2].0.starts_with("data:image/svg+xml;base64,"));
-    assert_eq!(images[2].1, "Figure 2: Diagram.");
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert!(images[0].0.starts_with("data:image/svg+xml;base64,"));
+    assert_eq!(images[0].1, "Figure 2: Diagram.");
     // Decoded SVG replaces foreignObject with readable text and drops TeX annotation.
     let raw_svg = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
-        images[2]
+        images[0]
             .0
             .strip_prefix("data:image/svg+xml;base64,")
             .unwrap(),
@@ -571,6 +568,7 @@ fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
         ]
     );
 
+    // Figure 1's 2x2 comparison grid stays a Table with images and overlay labels.
     let tables: Vec<_> = d
         .blocks
         .iter()
@@ -579,13 +577,25 @@ fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
             _ => None,
         })
         .collect();
-    assert_eq!(tables.len(), 1);
+    assert_eq!(tables.len(), 2);
+    assert_eq!(
+        tables[0][1].cells[0].images[0].src,
+        "https://arxiv.org/html/2611.25265v2/fig/a.png"
+    );
+    assert_eq!(
+        eddy_model::runs_plain_text(&tables[0][1].cells[0].runs),
+        "0.24 px"
+    );
+    assert_eq!(
+        tables[0][1].cells[1].images[0].src,
+        "https://arxiv.org/html/2611.25265v2/fig/b.png"
+    );
     assert!(
-        tables[0][1].cells[1]
+        tables[1][1].cells[1]
             .runs
             .iter()
             .any(|r| r.math && r.text == "f/4"),
         "{:?}",
-        tables[0][1].cells[1].runs
+        tables[1][1].cells[1].runs
     );
 }

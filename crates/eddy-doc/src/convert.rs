@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use eddy_model::{
     Block, BlockKind, Document, EPUB_SCHEME, HighlightSpan, MediaKind, PDF_SCHEME, Run, TableCell,
-    TableRow, ids::sha256_hex, style,
+    TableImage, TableRow, ids::sha256_hex, style,
 };
 use scraper::{ElementRef, Html, Node};
 use url::Url;
@@ -470,6 +470,17 @@ impl Converter {
                 height: Some(height),
                 caption: Vec::new(),
             });
+            return;
+        }
+        // Small LaTeXML label/colorbar SVGs (e.g. "FOV", "0.24 px", "OpenCV-14",
+        // rotated row labels) hold their readable text inside `<foreignObject>`.
+        if el.value().classes().any(|c| c == "ltx_picture")
+            && let Some(label) = crate::svg::svg_label_text(el)
+        {
+            if !self.ends_with_space() {
+                self.push_raw(" · ");
+            }
+            self.push_text(&label);
         }
     }
 
@@ -558,11 +569,15 @@ impl Converter {
         for row in rows {
             let cells = cells(row)
                 .into_iter()
-                .map(|cell| TableCell {
-                    header: cell.value().name() == "th",
-                    colspan: span(cell, "colspan"),
-                    rowspan: span(cell, "rowspan"),
-                    runs: self.collect_runs(cell),
+                .map(|cell| {
+                    let (runs, images) = self.collect_cell(cell);
+                    TableCell {
+                        header: cell.value().name() == "th",
+                        colspan: span(cell, "colspan"),
+                        rowspan: span(cell, "rowspan"),
+                        runs,
+                        images,
+                    }
                 })
                 .collect::<Vec<_>>();
             if !cells.is_empty() {
@@ -699,30 +714,61 @@ impl Converter {
 
     /// Converts an element's content into inline runs without emitting blocks.
     fn collect_runs(&mut self, el: ElementRef) -> Vec<Run> {
+        self.collect_cell(el).0
+    }
+
+    /// Converts a table cell's content into inline runs plus any embedded
+    /// images (for multi-panel figure grids such as arXiv comparison matrices).
+    fn collect_cell(&mut self, el: ElementRef) -> (Vec<Run>, Vec<TableImage>) {
         let saved_runs = std::mem::take(&mut self.runs);
         let saved_blocks = self.blocks.len();
         let saved_item = self.item.take();
         self.walk_children(el);
-        // Block-level content inside a cell or caption collapses to text.
+        // Block-level content inside a cell collapses to inline runs or cell images.
         let extra: Vec<(u8, BlockKind)> = self.blocks.drain(saved_blocks..).collect();
         let mut runs = Vec::new();
+        let mut images = Vec::new();
         for (_, kind) in extra {
-            if let Some(r) = kind.runs() {
-                if !runs.is_empty() {
-                    runs.push(Run::text(" "));
+            match kind {
+                BlockKind::Image {
+                    src,
+                    alt,
+                    width,
+                    height,
+                    caption,
+                } => {
+                    images.push(TableImage {
+                        src,
+                        alt,
+                        width,
+                        height,
+                    });
+                    if !caption.is_empty() {
+                        if !runs.is_empty() {
+                            runs.push(Run::text(" "));
+                        }
+                        runs.extend(caption);
+                    }
                 }
-                runs.extend(r.iter().cloned());
+                other => {
+                    if let Some(r) = other.runs() {
+                        if !runs.is_empty() {
+                            runs.push(Run::text(" "));
+                        }
+                        runs.extend(r.iter().cloned());
+                    }
+                }
             }
         }
         if !runs.is_empty() && !self.runs.is_empty() {
-            runs.push(Run::text(" "));
+            runs.push(Run::text(if images.is_empty() { " " } else { " · " }));
         }
         runs.extend(std::mem::take(&mut self.runs));
         self.runs = runs;
         let out = self.take_runs();
         self.runs = saved_runs;
         self.item = saved_item;
-        out
+        (out, images)
     }
 
     fn resolve(&self, href: &str) -> Option<String> {
@@ -977,8 +1023,11 @@ fn is_data_table(table: ElementRef, rows: &[ElementRef]) -> bool {
     if attrs.attr("role") == Some("presentation") || attrs.attr("datatable") == Some("0") {
         return false;
     }
+    let columns = rows.iter().map(|r| cells(*r).len()).max().unwrap_or(0);
     if has_figure_media(table) {
-        return false;
+        // Multi-column figure grids (e.g. arXiv comparison matrices) stay as
+        // tables with images in their cells; single-column stacks unwrap.
+        return rows.len() >= 2 && columns >= 2;
     }
     if attrs.attr("summary").is_some_and(|s| !s.trim().is_empty())
         || first_descendant(table, "caption").is_some()
@@ -990,7 +1039,6 @@ fn is_data_table(table: ElementRef, rows: &[ElementRef]) -> bool {
     if first_descendant(table, "table").is_some() {
         return false;
     }
-    let columns = rows.iter().map(|r| cells(*r).len()).max().unwrap_or(0);
     if rows.len() < 2 || columns < 2 {
         return false;
     }

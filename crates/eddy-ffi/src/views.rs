@@ -444,11 +444,20 @@ pub struct HighlightView {
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
+pub struct TableImageView {
+    pub src: String,
+    pub alt: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
 pub struct TableCellView {
     pub header: bool,
     pub colspan: u16,
     pub rowspan: u16,
     pub runs: Vec<RunView>,
+    pub images: Vec<TableImageView>,
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -577,6 +586,16 @@ impl From<m::Block> for BlockView {
                                 colspan: c.colspan,
                                 rowspan: c.rowspan,
                                 runs: runs(c.runs),
+                                images: c
+                                    .images
+                                    .into_iter()
+                                    .map(|img| TableImageView {
+                                        src: img.src,
+                                        alt: img.alt,
+                                        width: img.width,
+                                        height: img.height,
+                                    })
+                                    .collect(),
                             })
                             .collect(),
                     })
