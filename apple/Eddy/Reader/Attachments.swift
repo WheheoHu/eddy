@@ -10,19 +10,25 @@ enum MathRenderer {
     /// Drawn in the current drawing appearance, which the key includes:
     /// the formula's color is baked into the image.
     static func attachment(_ tex: String, size: CGFloat, display: Bool) -> MathAttachment {
-        let key = "\(NSAppearance.currentDrawing().name.rawValue)|\(display)|\(size)|\(tex)"
-        let rendered: (NSImage, CGFloat)? = cache[key] ?? {
-            guard let value = render(tex, fontSize: size * 2, display: display) else { return nil }
-            cache[key] = value
-            return value
-        }()
-        if let (image, descent) = rendered {
+        if let (image, descent) = image(tex, size: size, display: display) {
             return MathAttachment(image: image, descent: descent, display: display)
         }
         // Unparseable TeX: show the source.
         let text = NSAttributedString(string: tex, attributes: [.font: NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor])
         let image = NSImage(size: text.size(), flipped: false) { rect in text.draw(in: rect); return true }
         return MathAttachment(image: image, descent: 0, display: display)
+    }
+
+    static func image(_ tex: String, size: CGFloat, display: Bool, appearance: NSAppearance? = nil) -> (NSImage, CGFloat)? {
+        let drawing = appearance ?? NSAppearance.currentDrawing()
+        let key = "\(drawing.name.rawValue)|\(display)|\(size)|\(tex)"
+        if let cached = cache[key] { return cached }
+        var rendered: (NSImage, CGFloat)?
+        drawing.performAsCurrentDrawingAppearance {
+            rendered = render(tex, fontSize: size * 2, display: display)
+        }
+        if let rendered { cache[key] = rendered }
+        return rendered
     }
 
     private static func render(_ tex: String, fontSize: CGFloat, display: Bool) -> (NSImage, CGFloat)? {
@@ -116,8 +122,8 @@ enum MathRenderer {
     }
 
     /// Rewrites what SwiftMath cannot parse (equation tags, manual delimiter
-    /// sizes, a few AMS spellings) into what it can, so the formula renders
-    /// instead of falling back to its source.
+    /// sizes, AMS/mathtools spellings, TeX spacing and layout wrappers) into
+    /// what it can, so formulas render instead of falling back to their source.
     static func normalized(_ tex: String) -> String {
         var s = tex
         var tag: String?
@@ -127,6 +133,22 @@ enum MathRenderer {
             tag = match.hasPrefix(#"\tag*"#) ? String(number) : "(\(number))"
             s.removeSubrange(range)
         }
+        // Standard LaTeX differential thin space `\mathop{}\!` before `d`.
+        s = s.replacingOccurrences(of: #"\\mathop\{\}\\!"#, with: #"\\,"#, options: .regularExpression)
+        // Balanced-brace rewrites for commands SwiftMath lacks.
+        for name in ["label", "hspace", "vspace", "phantom", "hphantom", "vphantom"] {
+            s = rewriteOneArg(s, command: name, mode: .drop)
+        }
+        for name in ["cancel", "bcancel", "xcancel", "smash", "mathrlap", "mathllap", "mathclap", "boxed",
+                     "mathop", "mathrel", "mathbin", "mathord", "mathopen", "mathclose", "mathpunct", "mathinner"] {
+            s = rewriteOneArg(s, command: name, mode: .unwrap)
+        }
+        s = rewriteOneArg(s, command: "underbrace", mode: .rename("underline"))
+        s = rewriteOneArg(s, command: "overbrace", mode: .rename("overline"))
+        s = rewriteTwoArg(s, command: "underset") { a, b in "{\(b)}_{\(a)}" }
+        s = rewriteTwoArg(s, command: "overset") { a, b in "{\(b)}^{\(a)}" }
+        s = rewriteTwoArg(s, command: "stackrel") { a, b in "{\(b)}^{\(a)}" }
+        s = rewriteArrayEnv(s)
         for (pattern, replacement) in replacements {
             s = s.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
         }
@@ -134,16 +156,218 @@ enum MathRenderer {
         return s
     }
 
+    private enum OneArgMode {
+        case drop
+        case unwrap
+        case rename(String)
+    }
+
+    /// Rewrites `\command*?([opt]){arg}` while respecting nested braces.
+    private static func rewriteOneArg(_ input: String, command: String, mode: OneArgMode) -> String {
+        let needle = "\\" + command
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            var cursor = range.upperBound
+            if cursor < input.endIndex, input[cursor].isLetter {
+                out.append(contentsOf: input[range])
+                i = cursor
+                continue
+            }
+            if cursor < input.endIndex, input[cursor] == "*" {
+                cursor = input.index(after: cursor)
+            }
+            cursor = skipSpaces(in: input, from: cursor)
+            if cursor < input.endIndex, input[cursor] == "[",
+               let closeBracket = matchingDelimiter(in: input, open: cursor, openChar: "[", closeChar: "]") {
+                cursor = skipSpaces(in: input, from: input.index(after: closeBracket))
+            }
+            if cursor < input.endIndex, input[cursor] == "{",
+               let closeBrace = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}") {
+                let inner = String(input[input.index(after: cursor)..<closeBrace])
+                switch mode {
+                case .drop: break
+                case .unwrap: out.append("{\(inner)}")
+                case let .rename(newName): out.append("\\\(newName){\(inner)}")
+                }
+                i = input.index(after: closeBrace)
+            } else {
+                switch mode {
+                case .drop, .unwrap: break
+                case let .rename(newName): out.append("\\\(newName)")
+                }
+                i = cursor
+            }
+        }
+        return out
+    }
+
+    /// Rewrites `\command{first}{second}` with nested-brace awareness.
+    private static func rewriteTwoArg(_ input: String, command: String, combine: (String, String) -> String) -> String {
+        let needle = "\\" + command
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            var cursor = range.upperBound
+            if cursor < input.endIndex, input[cursor].isLetter {
+                out.append(contentsOf: input[range])
+                i = cursor
+                continue
+            }
+            cursor = skipSpaces(in: input, from: cursor)
+            guard cursor < input.endIndex, input[cursor] == "{",
+                  let end1 = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}")
+            else {
+                out.append(contentsOf: input[range])
+                i = range.upperBound
+                continue
+            }
+            let first = String(input[input.index(after: cursor)..<end1])
+            let start2 = skipSpaces(in: input, from: input.index(after: end1))
+            guard start2 < input.endIndex, input[start2] == "{",
+                  let end2 = matchingDelimiter(in: input, open: start2, openChar: "{", closeChar: "}")
+            else {
+                out.append(contentsOf: input[range])
+                i = range.upperBound
+                continue
+            }
+            let second = String(input[input.index(after: start2)..<end2])
+            out.append(combine(first, second))
+            i = input.index(after: end2)
+        }
+        return out
+    }
+
+    /// Converts `\begin{array}{colspec}...\end{array}` into `\begin{matrix}...\end{matrix}`.
+    private static func rewriteArrayEnv(_ input: String) -> String {
+        let needle = #"\begin{array}"#
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            out.append(#"\begin{matrix}"#)
+            var cursor = skipSpaces(in: input, from: range.upperBound)
+            if cursor < input.endIndex, input[cursor] == "[",
+               let endOpt = matchingDelimiter(in: input, open: cursor, openChar: "[", closeChar: "]") {
+                cursor = skipSpaces(in: input, from: input.index(after: endOpt))
+            }
+            if cursor < input.endIndex, input[cursor] == "{",
+               let endSpec = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}") {
+                cursor = input.index(after: endSpec)
+            }
+            i = cursor
+        }
+        return out.replacingOccurrences(of: #"\end{array}"#, with: #"\end{matrix}"#)
+    }
+
+    private static func skipSpaces(in s: String, from index: String.Index) -> String.Index {
+        var i = index
+        while i < s.endIndex, s[i].isWhitespace { i = s.index(after: i) }
+        return i
+    }
+
+    private static func matchingDelimiter(in s: String, open: String.Index, openChar: Character, closeChar: Character) -> String.Index? {
+        var depth = 0
+        var i = open
+        while i < s.endIndex {
+            let ch = s[i]
+            if ch == "\\" {
+                i = s.index(after: i)
+                if i < s.endIndex { i = s.index(after: i) }
+                continue
+            }
+            if ch == openChar { depth += 1 }
+            else if ch == closeChar {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+            i = s.index(after: i)
+        }
+        return nil
+    }
+
     private static let replacements: [(String, String)] = [
+        // Manual delimiter sizes and spacing/layout glue.
         (#"\\[Bb]igg?[lmr]?(?![a-zA-Z])"#, ""),
+        (#"\\middle(?![a-zA-Z])"#, ""),
+        (#"\\(hskip|vskip|kern|mkern|mskip)\s*[+-]?(?:\d+\.?\d*|\.\d+)\s*(?:pt|em|ex|mu|mm|cm|in|pc|bp|dd|cc|sp)\s*"#, ""),
+        (#"\\\\\*?\s*\[[^\]]*\]"#, #"\\\\"#),
+        (#"\\(notag|nonumber|allowbreak|strut|mathstrut)(?![a-zA-Z])"#, ""),
         // Font size switches mean nothing to a one-size renderer.
         (#"\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)(?![a-zA-Z])\s?"#, ""),
+        // Font and operator aliases.
         (#"\\operatorname\*?(?![a-zA-Z])"#, #"\\mathrm"#),
+        (#"\\(boldsymbol|pmb)(?![a-zA-Z])"#, #"\\bm"#),
+        (#"\\mathscr(?![a-zA-Z])"#, #"\\mathcal"#),
+        (#"\\(mathbbm|mathds)(?![a-zA-Z])"#, #"\\mathbb"#),
+        (#"\\(mbox|hbox|textup|textnormal)(?![a-zA-Z])"#, #"\\text"#),
+        (#"\\emph(?![a-zA-Z])"#, #"\\textit"#),
+        // Common arXiv author macros left unexpanded by LaTeXML (`\calOmega`, `\calL`, …).
+        (#"\\cal(Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)(?![a-zA-Z])"#, #"\\$1"#),
+        (#"\\cal([A-Z])(?![a-zA-Z])"#, #"\\mathcal{$1}"#),
+        // AMS / mathtools symbols missing in SwiftMath.
+        (#"\\(coloneqq|defeq)(?![a-zA-Z])"#, ":="),
+        (#"\\eqqcolon(?![a-zA-Z])"#, "=:"),
+        (#"\\Coloneqq(?![a-zA-Z])"#, "::="),
+        (#"\\Eqqcolon(?![a-zA-Z])"#, "=::"),
+        (#"\\triangleq(?![a-zA-Z])"#, #"\\doteq"#),
+        (#"\\implies(?![a-zA-Z])"#, #"\\Longrightarrow"#),
+        (#"\\impliedby(?![a-zA-Z])"#, #"\\Longleftarrow"#),
+        (#"\\dots[bmi](?![a-zA-Z])"#, #"\\cdots"#),
+        (#"\\dots[co]?(?![a-zA-Z])"#, #"\\ldots"#),
         (#"\\[dt]frac(?![a-zA-Z])"#, #"\\frac"#),
+        (#"\\[dt]binom(?![a-zA-Z])"#, #"\\binom"#),
         (#"\\widehat(?![a-zA-Z])"#, #"\\hat"#),
         (#"\\widetilde(?![a-zA-Z])"#, #"\\tilde"#),
+        (#"\\dddot(?![a-zA-Z])"#, #"\\ddot"#),
+        (#"\\overrightarrow(?![a-zA-Z])"#, #"\\vec"#),
+        (#"\\overleftarrow(?![a-zA-Z])"#, #"\\bar"#),
         (#"\\[lr]Vert(?![a-zA-Z])"#, #"\\Vert"#),
         (#"\\[lr]vert(?![a-zA-Z])"#, #"\\vert"#),
+        (#"\\varnothing(?![a-zA-Z])"#, #"\\emptyset"#),
+        (#"\\(leqslant|lesssim|preceq)(?![a-zA-Z])"#, #"\\leq"#),
+        (#"\\(geqslant|gtrsim|succeq)(?![a-zA-Z])"#, #"\\geq"#),
+        (#"\\smallsetminus(?![a-zA-Z])"#, #"\\setminus"#),
+        (#"\\subsetneq(?![a-zA-Z])"#, #"\\subset"#),
+        (#"\\supsetneq(?![a-zA-Z])"#, #"\\supset"#),
+        (#"\\(hookrightarrow|rightharpoonup|rightharpoondown|leadsto|twoheadrightarrow)(?![a-zA-Z])"#, #"\\rightarrow"#),
+        (#"\\(hookleftarrow|leftharpoonup|leftharpoondown)(?![a-zA-Z])"#, #"\\leftarrow"#),
+        (#"\\not\s*\\in(?![a-zA-Z])"#, #"\\notin"#),
+        (#"\\not\s*="#, #"\\neq"#),
+        (#"\\iint(?![a-zA-Z])"#, #"\\int\\!\\!\\int"#),
+        (#"\\iiint(?![a-zA-Z])"#, #"\\int\\!\\!\\int\\!\\!\\int"#),
+        (#"\\argmin(?![a-zA-Z])"#, #"\\mathrm{argmin}"#),
+        (#"\\argmax(?![a-zA-Z])"#, #"\\mathrm{argmax}"#),
+        (#"\\:"#, #"\\>"#),
+        (#"\\thinspace(?![a-zA-Z])"#, #"\\,"#),
+        (#"\\medspace(?![a-zA-Z])"#, #"\\>"#),
+        (#"\\(thickspace|enspace)(?![a-zA-Z])"#, #"\\;"#),
+        (#"\\negthinspace(?![a-zA-Z])"#, #"\\!"#),
+        // Environments SwiftMath knows under unstarred / canonical names.
+        (#"\\(?:begin|end)\{equation\*?\}"#, ""),
+        (#"\\(begin|end)\{(?:align\*?|aligned\*|eqnarray\*)\}"#, #"\\$1{aligned}"#),
+        (#"\\(begin|end)\{(?:gather\*|multline\*?)\}"#, #"\\$1{gather}"#),
+        (#"\\(begin|end)\{[dr]cases\}"#, #"\\$1{cases}"#),
+        (#"\\(begin|end)\{smallmatrix\}"#, #"\\$1{matrix}"#),
+        (#"\\(begin|end)\{psmallmatrix\}"#, #"\\$1{pmatrix}"#),
+        (#"\\(begin|end)\{bsmallmatrix\}"#, #"\\$1{bmatrix}"#),
         // SwiftMath's `textcolor` force-unwraps `MTCTLineDisplay`; `color` renders safely.
         (#"\\textcolor(?![a-zA-Z])"#, #"\\color"#),
     ]
@@ -381,13 +605,14 @@ final class HostedViewProvider: NSTextAttachmentViewProvider {
 private struct TableGrid: View {
     let rows: [TableRowView]
     let fontSize: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 GridRow {
                     ForEach(Array(row.cells.enumerated()), id: \.offset) { _, cell in
-                        Text(cell.runs.map { $0.math ? "$\($0.text)$" : $0.text }.joined())
+                        cellText(cell)
                             .font(.system(size: fontSize, weight: cell.header ? .semibold : .regular))
                             .gridCellColumns(Int(cell.colspan))
                             .frame(minWidth: 50, alignment: .leading)
@@ -399,6 +624,16 @@ private struct TableGrid: View {
         }
         .padding(10)
         .fixedSize()
+    }
+
+    private func cellText(_ cell: TableCellView) -> Text {
+        let appearance = colorScheme.drawingAppearance
+        return cell.runs.reduce(Text("")) { acc, run in
+            if run.math, let (image, descent) = MathRenderer.image(run.text, size: fontSize, display: false, appearance: appearance) {
+                return acc + Text(Image(nsImage: image)).baselineOffset(-descent)
+            }
+            return acc + Text(run.text)
+        }
     }
 }
 

@@ -39,6 +39,11 @@ pub struct Extracted {
 pub fn extract(html: &str, url: &str, rule: Option<&SiteRule>) -> Result<Extracted, ExtractError> {
     let html = render_markdown_scripts(html);
     let html = preserve_code_languages(&html);
+    if rule.is_none()
+        && let Some(extracted) = extract_latexml(&html)
+    {
+        return Ok(extracted);
+    }
     let has_tex_scripts = html.contains("math/tex");
     let html = preserve_math(&html);
     let mut doc = Html::parse_document(&html);
@@ -438,6 +443,54 @@ fn text_len_of(html: &str) -> usize {
         .flat_map(str::chars)
         .filter(|c| !c.is_whitespace())
         .count()
+}
+
+/// LaTeXML papers (arXiv HTML, ar5iv, DLMF) already wrap the paper cleanly in
+/// `<article class="ltx_document">`. Running Readability on them drops tables
+/// and figures carrying `ltx_guessed_headers` (matching its `header` heuristic)
+/// and requires mangling `<math>` inside inline SVG diagrams.
+fn extract_latexml(html: &str) -> Option<Extracted> {
+    if !html.contains("ltx_document") {
+        return None;
+    }
+    let mut doc = Html::parse_document(html);
+    let article_sel = Selector::parse("article.ltx_document").ok()?;
+    doc.select(&article_sel).next()?;
+    strip(
+        &mut doc,
+        &[".ltx_page_navbar".to_string(), ".ltx_TOC".to_string()],
+    );
+    let article = doc.select(&article_sel).next()?;
+    let title = select_text(&doc, "article.ltx_document h1.ltx_title_document")
+        .or_else(|| page_title(&doc));
+    let byline = Selector::parse("article.ltx_document .ltx_authors .ltx_personname")
+        .ok()
+        .map(|sel| {
+            doc.select(&sel)
+                .map(|e| {
+                    e.text()
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty());
+    let content_html = article.html();
+    let text_len = text_len_of(&content_html);
+    (text_len > 0).then_some(Extracted {
+        title,
+        byline,
+        content_html,
+        text_len,
+        excerpt: None,
+        published: None,
+        site_name: None,
+        next_page: None,
+    })
 }
 
 const MATHJAX_V2_OUTPUT: &str = ".MathJax_Preview, .MathJax, .MathJax_Display, .MathJax_CHTML, .mjx-chtml, .MathJax_SVG, .MathJax_SVG_Display, .MathJax_MathML";

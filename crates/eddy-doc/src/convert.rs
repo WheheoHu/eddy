@@ -70,7 +70,7 @@ struct Converter {
 
 const DISCARD: &[&str] = &[
     "head", "title", "style", "noscript", "template", "form", "input", "button", "select",
-    "textarea", "svg", "canvas", "object", "embed", "link", "meta", "base", "map", "dialog", "nav",
+    "textarea", "canvas", "object", "embed", "link", "meta", "base", "map", "dialog", "nav",
     "menu",
 ];
 
@@ -130,6 +130,7 @@ impl Converter {
                 self.emit(BlockKind::Rule);
             }
             "img" => self.image(el, Vec::new()),
+            "svg" => self.svg(el),
             "picture" => {
                 if let Some(img) = first_descendant(el, "img") {
                     self.image(img, Vec::new());
@@ -442,6 +443,36 @@ impl Converter {
         });
     }
 
+    /// Inline `<svg>`: LaTeXML wraps raster figures inside `<svg><foreignObject><img>`,
+    /// so any embedded `<img>` is emitted directly; otherwise a large vector
+    /// diagram/plot becomes a self-contained SVG data-URI image.
+    fn svg(&mut self, el: ElementRef) {
+        let imgs: Vec<ElementRef> = el
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "img")
+            .collect();
+        if !imgs.is_empty() {
+            for img in imgs {
+                self.image(img, Vec::new());
+            }
+            return;
+        }
+        if crate::svg::is_figure_svg(el)
+            && let Some((src, width, height)) = crate::svg::svg_to_data_uri(el)
+        {
+            self.flush();
+            self.emit(BlockKind::Image {
+                src,
+                alt: String::new(),
+                width: Some(width),
+                height: Some(height),
+                caption: Vec::new(),
+            });
+        }
+    }
+
     fn figure(&mut self, el: ElementRef) {
         self.flush();
         let caption = el
@@ -510,6 +541,9 @@ impl Converter {
 
     fn table(&mut self, el: ElementRef) {
         self.flush();
+        if is_equation_table(el) && self.equation_table(el) {
+            return;
+        }
         let rows: Vec<ElementRef> = table_rows(el);
         if !is_data_table(el, &rows) {
             // Layout table: keep its content as ordinary blocks, each
@@ -538,6 +572,107 @@ impl Converter {
         if !out.is_empty() {
             self.emit(BlockKind::Table { rows: out });
         }
+    }
+
+    /// LaTeXML lays out displayed equations and `align` groups as tables
+    /// (`ltx_eqn_table`) with padding and equation-number cells. Converts them
+    /// into `BlockKind::Math`, keeping alignment and equation tags instead of
+    /// turning them into data tables or orphaned `(1)` paragraphs.
+    fn equation_table(&mut self, el: ElementRef) -> bool {
+        let mut parsed_rows: Vec<(Vec<String>, Option<String>)> = Vec::new();
+        for row in table_rows(el) {
+            let mut cols: Vec<String> = Vec::new();
+            let mut eqno: Option<String> = None;
+            for cell in cells(row) {
+                let classes: Vec<&str> = cell.value().classes().collect();
+                if classes
+                    .iter()
+                    .any(|c| *c == "ltx_eqn_center_padleft" || *c == "ltx_eqn_center_padright")
+                {
+                    continue;
+                }
+                if classes.contains(&"ltx_eqn_eqno") {
+                    let num = cell
+                        .text()
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let num = num.replace(['{', '}'], "");
+                    if !num.is_empty() {
+                        eqno = Some(num);
+                    }
+                    continue;
+                }
+                if let Some(tex) = equation_cell_tex(cell) {
+                    cols.push(tex);
+                } else if !cols.is_empty() || classes.contains(&"ltx_td") {
+                    cols.push(String::new());
+                }
+            }
+            // Trim trailing empty alignment placeholders.
+            while cols.last().is_some_and(String::is_empty) {
+                cols.pop();
+            }
+            if cols.iter().any(|c| !c.is_empty()) {
+                parsed_rows.push((cols, eqno));
+            }
+        }
+        if parsed_rows.is_empty() {
+            return false;
+        }
+        if parsed_rows.len() == 1 {
+            let (cols, eqno) = parsed_rows.pop().unwrap();
+            let mut tex = cols
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(tag) = eqno {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            self.emit(BlockKind::Math { tex });
+            return true;
+        }
+        let eqnos: Vec<&str> = parsed_rows
+            .iter()
+            .filter_map(|(_, e)| e.as_deref())
+            .collect();
+        let max_cols = parsed_rows.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+        if eqnos.len() <= 1 && max_cols <= 2 {
+            let lines: Vec<String> = parsed_rows
+                .iter()
+                .map(|(cols, _)| match cols.as_slice() {
+                    [a, b] => format!("{a} & {b}"),
+                    [a] => format!("& {a}"),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut tex = format!(
+                "\\begin{{aligned}} {} \\end{{aligned}}",
+                lines.join(" \\\\ ")
+            );
+            if let Some(tag) = eqnos.first() {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            self.emit(BlockKind::Math { tex });
+            return true;
+        }
+        for (cols, eqno) in parsed_rows {
+            let mut tex = cols
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(tag) = eqno {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            if !tex.is_empty() {
+                self.emit(BlockKind::Math { tex });
+            }
+        }
+        true
     }
 
     fn media(&mut self, el: ElementRef, media: MediaKind) {
@@ -787,6 +922,50 @@ fn collect_pre_text(el: ElementRef, out: &mut String) {
     }
 }
 
+fn is_equation_table(table: ElementRef) -> bool {
+    table
+        .value()
+        .classes()
+        .any(|c| matches!(c, "ltx_eqn_table" | "ltx_equation" | "ltx_equationgroup"))
+}
+
+fn equation_cell_tex(cell: ElementRef) -> Option<String> {
+    if let Some(math) = first_descendant(cell, "math")
+        && let Some(tex) = math::tex_in(math)
+        && !tex.is_empty()
+    {
+        return Some(tex);
+    }
+    let text = cell.text().collect::<String>().trim().to_string();
+    for (open, close) in [("\\[", "\\]"), ("\\(", "\\)"), ("$$", "$$")] {
+        if let Some(inner) = text.strip_prefix(open).and_then(|r| r.strip_suffix(close)) {
+            let tex = math::normalize_tex(inner);
+            if !tex.is_empty() {
+                return Some(tex);
+            }
+        }
+    }
+    None
+}
+
+/// Tables holding figure images or standalone vector diagrams (such as LaTeXML
+/// multi-panel figures) are layout grids, not text data tables.
+fn has_figure_media(table: ElementRef) -> bool {
+    table
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|e| match e.value().name() {
+            "img" => {
+                let small = dimension(e, "width").is_some_and(|w| w <= 32)
+                    && dimension(e, "height").is_some_and(|h| h <= 32);
+                !small && image_source(e).is_some()
+            }
+            "svg" => crate::svg::is_figure_svg(e),
+            _ => false,
+        })
+}
+
 /// Whether a table holds data, to be shown as a grid, rather than laying
 /// out a page (a comment thread, an old site's columns). Along the lines
 /// of Readability: a table that says so (headers, a caption, a summary) is
@@ -796,6 +975,9 @@ fn collect_pre_text(el: ElementRef, out: &mut String) {
 fn is_data_table(table: ElementRef, rows: &[ElementRef]) -> bool {
     let attrs = table.value();
     if attrs.attr("role") == Some("presentation") || attrs.attr("datatable") == Some("0") {
+        return false;
+    }
+    if has_figure_media(table) {
         return false;
     }
     if attrs.attr("summary").is_some_and(|s| !s.trim().is_empty())

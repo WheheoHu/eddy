@@ -3784,3 +3784,16 @@ async fn video_cache_reports_capabilities_and_clears_inactive_jobs_only() {
     assert_eq!(done_after.cache_bytes, 0);
     assert_eq!(done_after.result_item_id.as_deref(), Some("item-1"));
 }
+
+#[tokio::test]
+async fn inline_svg_data_uri_image_decodes_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><path d="M0 0 L10 10"/></svg>"#;
+    let encoded =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, svg.as_bytes());
+    let uri = format!("data:image/svg+xml;base64,{encoded}");
+    let (bytes, mime) = engine.image(&uri, None).await.unwrap();
+    assert_eq!(mime, "image/svg+xml");
+    assert_eq!(bytes, svg.as_bytes());
+}

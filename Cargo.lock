@@ -1181,6 +1181,7 @@ name = "eddy-core"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "eddy-ai",
  "eddy-doc",
  "eddy-epub",
@@ -1212,6 +1213,7 @@ dependencies = [
 name = "eddy-doc"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "eddy-model",
  "regex",
  "scraper",

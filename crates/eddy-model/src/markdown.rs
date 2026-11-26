@@ -155,10 +155,16 @@ fn render_block(block: &Block) -> String {
         BlockKind::Image {
             src, alt, caption, ..
         } => {
-            let mut out = format!("![{}]({})", label(alt), link_target(src));
+            let mut out = if src.starts_with("data:") {
+                String::new()
+            } else {
+                format!("![{}]({})", label(alt), link_target(src))
+            };
             let caption = lines(&inline(caption));
             if !caption.is_empty() {
-                out.push('\n');
+                if !out.is_empty() {
+                    out.push('\n');
+                }
                 out.push_str(&caption.join("\\\n"));
             }
             out
