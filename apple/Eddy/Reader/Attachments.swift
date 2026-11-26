@@ -535,12 +535,15 @@ final class ImageAttachment: NSTextAttachment {
 }
 
 /// Tables as a hosted SwiftUI grid inside the text, styled in Eddy's flat
-/// two-tone language. Narrow tables fill the column edge to edge; wide tables
-/// (including multi-panel figure grids) scroll sideways inside the frame.
+/// two-tone language. Narrow tables distribute extra padding evenly to fill
+/// the column edge to edge; wide tables (including multi-panel figure grids)
+/// scroll sideways inside the frame.
 final class TableAttachment: NSTextAttachment {
     let rows: [TableRowView]
     let style: ReaderStyle
     var loadImage: ((String) async -> NSImage?)?
+
+    private var availableWidth: CGFloat = 0
 
     init(rows: [TableRowView], style: ReaderStyle) {
         self.rows = rows
@@ -550,33 +553,46 @@ final class TableAttachment: NSTextAttachment {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private lazy var columnCount: Int = {
+        max(1, rows.map { $0.cells.reduce(0) { $0 + max(1, Int($1.colspan)) } }.max() ?? 1)
+    }()
+
+    /// Natural size of the exact `TableGrid` with zero extra padding.
     private lazy var naturalSize: CGSize = {
-        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, measuring: true, loadImage: nil))
+        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: 0, loadImage: nil))
         let fit = host.fittingSize
         return CGSize(width: ceil(fit.width), height: min(ceil(fit.height), 2400))
     }()
 
-    private var availableWidth: CGFloat = 0
+    private func extraColPadding(for boxWidth: CGFloat) -> CGFloat {
+        let inner = max(100, boxWidth - 2)
+        guard naturalSize.width < inner else { return 0 }
+        return (inner - naturalSize.width) / CGFloat(columnCount * 2)
+    }
 
     func makeView() -> NSView {
-        let contentSize = CGSize(
-            width: max(naturalSize.width, max(100, availableWidth - 2)),
-            height: naturalSize.height
+        let boxWidth = availableWidth > 0 ? availableWidth : max(naturalSize.width + 2, 100)
+        let extra = extraColPadding(for: boxWidth)
+        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: extra, loadImage: loadImage))
+        let fit = host.fittingSize
+        let docSize = CGSize(
+            width: max(ceil(fit.width), boxWidth - 2),
+            height: min(max(ceil(fit.height), naturalSize.height), 2400)
         )
-        let grid = NSHostingView(rootView: TableGrid(rows: rows, style: style, measuring: false, loadImage: loadImage))
-        grid.frame = CGRect(origin: .zero, size: contentSize)
+        host.sizingOptions = []
+        host.frame = CGRect(origin: .zero, size: docSize)
 
         // An AppKit scroll view, not SwiftUI's: that one keeps every scroll
         // under the pointer, and the article stops when it reaches a table.
-        let scroll = TableScrollView()
-        scroll.naturalSize = naturalSize
+        let scroll = SidewaysScrollView()
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = true
         scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.verticalScrollElasticity = .none
-        scroll.documentView = grid
+        scroll.documentView = host
+        scroll.contentView.scroll(to: .zero)
 
         let box = NSBox()
         box.boxType = .custom
@@ -612,33 +628,26 @@ final class TableAttachment: NSTextAttachment {
     }
 }
 
-/// Keeps a narrow table stretched cleanly to the box width as the column resizes,
-/// while letting wide tables scroll sideways at their natural width.
-private final class TableScrollView: SidewaysScrollView {
-    var naturalSize: CGSize = .zero
-
-    override func layout() {
-        super.layout()
-        guard let doc = documentView else { return }
-        let targetWidth = max(naturalSize.width, contentSize.width)
-        if abs(doc.frame.width - targetWidth) > 0.5 || abs(doc.frame.height - naturalSize.height) > 0.5 {
-            doc.frame = CGRect(x: 0, y: 0, width: targetWidth, height: naturalSize.height)
-        }
-    }
-}
-
 final class HostedViewProvider: NSTextAttachmentViewProvider {
     override func loadView() {
         view = (textAttachment as? TableAttachment)?.makeView()
     }
 }
 
+private struct TableHeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 private struct TableGrid: View {
     let rows: [TableRowView]
     let style: ReaderStyle
-    let measuring: Bool
+    let extraColPadding: CGFloat
     let loadImage: ((String) async -> NSImage?)?
     @Environment(\.colorScheme) private var colorScheme
+    @State private var headerHeight: CGFloat = 0
 
     private var fontSize: CGFloat { style.fontSize * 0.84 }
     private var headerFontSize: CGFloat { style.fontSize * 0.80 }
@@ -708,7 +717,7 @@ private struct TableGrid: View {
             for cell in row.cells {
                 let span = max(1, Int(cell.colspan))
                 if span == 1, !cell.images.isEmpty {
-                    let maxW = cell.images.map { cellImageSize($0).width }.max() ?? 130
+                    let maxW = cell.images.map { cellImageSize($0).width }.max() ?? 102
                     widths[col] = max(widths[col] ?? 0, maxW)
                 }
                 col += span
@@ -721,7 +730,10 @@ private struct TableGrid: View {
         let headerCount = headerRowCount
         let centered = centeredColumns
         let imgColWidths = imageColumnWidths
-        let grid = Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+        let baseHPad: CGFloat = hasImages ? 5 : 12
+        let hPad = baseHPad + extraColPadding
+
+        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
                 let isHeaderRow = rIdx < headerCount
                 let rowHasImages = row.cells.contains { !$0.images.isEmpty }
@@ -735,26 +747,24 @@ private struct TableGrid: View {
                         let vAlign: VerticalAlignment = rowHasImages && !isHeaderRow ? (cell.images.isEmpty ? .center : .top) : .center
                         let colCap: CGFloat? = {
                             if span == 1, let imgW = imgColWidths[col] {
-                                return max(imgW, 116)
+                                return max(imgW, 88)
                             }
                             if span > 1, hasImages {
                                 let sum = (col ..< (col + span)).compactMap { imgColWidths[$0] }.reduce(0, +)
-                                return sum > 0 ? sum + CGFloat(span - 1) * 16 : nil
+                                return sum > 0 ? sum + CGFloat(span - 1) * (baseHPad * 2) : nil
                             }
                             if hasImages && col == 0 {
-                                return 132
+                                return 90
                             }
                             return nil
                         }()
                         cellContent(cell, isHeaderRow: isHeaderRow, alignment: hAlign, maxTextWidth: colCap)
-                            .padding(.horizontal, hasImages ? 8 : 12)
+                            .padding(.horizontal, hPad)
                             .padding(.vertical, isHeaderRow ? 8 : (rowHasImages ? 8 : 7))
-                            .frame(
-                                maxWidth: measuring ? nil : .infinity,
-                                maxHeight: .infinity,
-                                alignment: Alignment(horizontal: hAlign, vertical: vAlign)
-                            )
-                            .background(isHeaderRow ? Theme.list : Color.clear)
+                            .gridCellAnchor(UnitPoint(
+                                x: hAlign == .center ? 0.5 : 0,
+                                y: vAlign == .top ? 0 : 0.5
+                            ))
                             .gridCellColumns(span)
                     }
                 }
@@ -764,14 +774,26 @@ private struct TableGrid: View {
                         .fill(afterHeader ? Theme.outline : Theme.line)
                         .frame(height: 1)
                         .gridCellUnsizedAxes(.horizontal)
+                        .background {
+                            if afterHeader {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: TableHeaderHeightKey.self,
+                                        value: geo.frame(in: .named("tableGrid")).minY
+                                    )
+                                }
+                            }
+                        }
                 }
             }
         }
-        if measuring {
-            grid.fixedSize()
-        } else {
-            grid.frame(maxWidth: .infinity, alignment: .leading)
+        .coordinateSpace(name: "tableGrid")
+        .background(alignment: .top) {
+            if headerHeight > 0 {
+                Theme.list.frame(height: headerHeight)
+            }
         }
+        .onPreferenceChange(TableHeaderHeightKey.self) { headerHeight = $0 }
     }
 
     @ViewBuilder
@@ -783,12 +805,12 @@ private struct TableGrid: View {
                     CellImageView(image: img, size: cellImageSize(img), loadImage: loadImage)
                 }
                 if !cell.runs.isEmpty {
-                    let capSize = style.fontSize * 0.72
+                    let capSize = style.fontSize * 0.70
                     cellText(cell.runs, size: capSize, bold: false)
                         .font(.system(size: capSize))
                         .foregroundStyle(Theme.text2)
                         .multilineTextAlignment(textAlign)
-                        .frame(maxWidth: maxTextWidth ?? 160, alignment: Alignment(horizontal: alignment, vertical: .top))
+                        .frame(width: maxTextWidth ?? 120, alignment: Alignment(horizontal: alignment, vertical: .top))
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -799,12 +821,12 @@ private struct TableGrid: View {
             let text = cellText(cell.runs, size: size, bold: bold)
                 .font(.system(size: size, weight: bold ? .semibold : .regular))
                 .monospacedDigit()
-                .foregroundStyle(isHeaderRow ? Theme.text1 : (cell.header ? Theme.text1 : Theme.text1))
+                .foregroundStyle(Theme.text1)
                 .multilineTextAlignment(textAlign)
                 .textSelection(.enabled)
             if let maxTextWidth {
                 text
-                    .frame(maxWidth: maxTextWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
+                    .frame(width: maxTextWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 text.fixedSize(horizontal: true, vertical: true)
@@ -814,19 +836,23 @@ private struct TableGrid: View {
 
     private func cellImageSize(_ img: TableImageView) -> CGSize {
         guard let rawW = img.width, let rawH = img.height, rawW > 0, rawH > 0 else {
-            return CGSize(width: 150, height: 100)
+            return CGSize(width: 140, height: 94)
         }
         let w = CGFloat(rawW)
         let h = CGFloat(rawH)
         let cols = max(1, imageColumns)
-        let targetW: CGFloat = if cols >= 4 {
-            // Keep dense comparison grids (e.g. Figure 4's 6×2 panels) crisp and uniform.
-            min(max(w * 1.25, min(w * 1.35, 130)), 170)
+        let maxW: CGFloat = if cols >= 6 {
+            // 6-column comparison matrices (like Figure 4) fit comfortably inside a
+            // standard 700 pt reader column without clipping or forcing a scroll.
+            88
+        } else if cols >= 4 {
+            132
         } else if cols == 3 {
-            min(w, 235)
+            205
         } else {
-            min(w, 340)
+            300
         }
+        let targetW = min(w, maxW)
         let targetH = max(24, (h * targetW / w).rounded())
         return CGSize(width: targetW.rounded(), height: targetH)
     }
