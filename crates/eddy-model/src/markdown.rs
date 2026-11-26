@@ -155,10 +155,16 @@ fn render_block(block: &Block) -> String {
         BlockKind::Image {
             src, alt, caption, ..
         } => {
-            let mut out = format!("![{}]({})", label(alt), link_target(src));
+            let mut out = if src.starts_with("data:") {
+                String::new()
+            } else {
+                format!("![{}]({})", label(alt), link_target(src))
+            };
             let caption = lines(&inline(caption));
             if !caption.is_empty() {
-                out.push('\n');
+                if !out.is_empty() {
+                    out.push('\n');
+                }
                 out.push_str(&caption.join("\\\n"));
             }
             out
@@ -457,10 +463,20 @@ fn table(rows: &[TableRow]) -> String {
             let cell = row
                 .and_then(|r| r.cells.get(i))
                 .map(|c| {
-                    inline(&c.runs)
+                    let mut parts: Vec<String> = c
+                        .images
+                        .iter()
+                        .filter(|img| !img.src.starts_with("data:"))
+                        .map(|img| format!("![{}]({})", label(&img.alt), link_target(&img.src)))
+                        .collect();
+                    let text = inline(&c.runs)
                         .trim()
                         .replace('|', "\\|")
-                        .replace('\n', "<br>")
+                        .replace('\n', "<br>");
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                    parts.join(" ")
                 })
                 .unwrap_or_default();
             line.push(' ');
@@ -499,6 +515,15 @@ fn html_table(rows: &[TableRow]) -> String {
                 out.push_str(&format!(" rowspan=\"{}\"", cell.rowspan));
             }
             out.push('>');
+            for img in &cell.images {
+                if !img.src.starts_with("data:") {
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\">",
+                        escape(img.src.clone()),
+                        escape(img.alt.clone())
+                    ));
+                }
+            }
             out.push_str(&escape(runs_plain_text(&cell.runs)));
             out.push_str(&format!("</{tag}>"));
         }
@@ -790,6 +815,7 @@ mod tests {
             colspan,
             rowspan: 1,
             runs: vec![Run::text(text)],
+            images: Vec::new(),
         }
     }
 

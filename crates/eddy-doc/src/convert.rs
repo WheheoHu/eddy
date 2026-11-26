@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use eddy_model::{
     Block, BlockKind, Document, EPUB_SCHEME, HighlightSpan, MediaKind, PDF_SCHEME, Run, TableCell,
-    TableRow, ids::sha256_hex, style,
+    TableImage, TableRow, ids::sha256_hex, style,
 };
 use scraper::{ElementRef, Html, Node};
 use url::Url;
@@ -70,7 +70,7 @@ struct Converter {
 
 const DISCARD: &[&str] = &[
     "head", "title", "style", "noscript", "template", "form", "input", "button", "select",
-    "textarea", "svg", "canvas", "object", "embed", "link", "meta", "base", "map", "dialog", "nav",
+    "textarea", "canvas", "object", "embed", "link", "meta", "base", "map", "dialog", "nav",
     "menu",
 ];
 
@@ -130,6 +130,7 @@ impl Converter {
                 self.emit(BlockKind::Rule);
             }
             "img" => self.image(el, Vec::new()),
+            "svg" => self.svg(el),
             "picture" => {
                 if let Some(img) = first_descendant(el, "img") {
                     self.image(img, Vec::new());
@@ -442,6 +443,47 @@ impl Converter {
         });
     }
 
+    /// Inline `<svg>`: LaTeXML wraps raster figures inside `<svg><foreignObject><img>`,
+    /// so any embedded `<img>` is emitted directly; otherwise a large vector
+    /// diagram/plot becomes a self-contained SVG data-URI image.
+    fn svg(&mut self, el: ElementRef) {
+        let imgs: Vec<ElementRef> = el
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "img")
+            .collect();
+        if !imgs.is_empty() {
+            for img in imgs {
+                self.image(img, Vec::new());
+            }
+            return;
+        }
+        if crate::svg::is_figure_svg(el)
+            && let Some((src, width, height)) = crate::svg::svg_to_data_uri(el)
+        {
+            self.flush();
+            self.emit(BlockKind::Image {
+                src,
+                alt: String::new(),
+                width: Some(width),
+                height: Some(height),
+                caption: Vec::new(),
+            });
+            return;
+        }
+        // Small LaTeXML label/colorbar SVGs (e.g. "FOV", "0.24 px", "OpenCV-14",
+        // rotated row labels) hold their readable text inside `<foreignObject>`.
+        if el.value().classes().any(|c| c == "ltx_picture")
+            && let Some(label) = crate::svg::svg_label_text(el)
+        {
+            if !self.ends_with_space() {
+                self.push_raw(" · ");
+            }
+            self.push_text(&label);
+        }
+    }
+
     fn figure(&mut self, el: ElementRef) {
         self.flush();
         let caption = el
@@ -510,6 +552,9 @@ impl Converter {
 
     fn table(&mut self, el: ElementRef) {
         self.flush();
+        if is_equation_table(el) && self.equation_table(el) {
+            return;
+        }
         let rows: Vec<ElementRef> = table_rows(el);
         if !is_data_table(el, &rows) {
             // Layout table: keep its content as ordinary blocks, each
@@ -524,11 +569,15 @@ impl Converter {
         for row in rows {
             let cells = cells(row)
                 .into_iter()
-                .map(|cell| TableCell {
-                    header: cell.value().name() == "th",
-                    colspan: span(cell, "colspan"),
-                    rowspan: span(cell, "rowspan"),
-                    runs: self.collect_runs(cell),
+                .map(|cell| {
+                    let (runs, images) = self.collect_cell(cell);
+                    TableCell {
+                        header: cell.value().name() == "th",
+                        colspan: span(cell, "colspan"),
+                        rowspan: span(cell, "rowspan"),
+                        runs,
+                        images,
+                    }
                 })
                 .collect::<Vec<_>>();
             if !cells.is_empty() {
@@ -538,6 +587,107 @@ impl Converter {
         if !out.is_empty() {
             self.emit(BlockKind::Table { rows: out });
         }
+    }
+
+    /// LaTeXML lays out displayed equations and `align` groups as tables
+    /// (`ltx_eqn_table`) with padding and equation-number cells. Converts them
+    /// into `BlockKind::Math`, keeping alignment and equation tags instead of
+    /// turning them into data tables or orphaned `(1)` paragraphs.
+    fn equation_table(&mut self, el: ElementRef) -> bool {
+        let mut parsed_rows: Vec<(Vec<String>, Option<String>)> = Vec::new();
+        for row in table_rows(el) {
+            let mut cols: Vec<String> = Vec::new();
+            let mut eqno: Option<String> = None;
+            for cell in cells(row) {
+                let classes: Vec<&str> = cell.value().classes().collect();
+                if classes
+                    .iter()
+                    .any(|c| *c == "ltx_eqn_center_padleft" || *c == "ltx_eqn_center_padright")
+                {
+                    continue;
+                }
+                if classes.contains(&"ltx_eqn_eqno") {
+                    let num = cell
+                        .text()
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let num = num.replace(['{', '}'], "");
+                    if !num.is_empty() {
+                        eqno = Some(num);
+                    }
+                    continue;
+                }
+                if let Some(tex) = equation_cell_tex(cell) {
+                    cols.push(tex);
+                } else if !cols.is_empty() || classes.contains(&"ltx_td") {
+                    cols.push(String::new());
+                }
+            }
+            // Trim trailing empty alignment placeholders.
+            while cols.last().is_some_and(String::is_empty) {
+                cols.pop();
+            }
+            if cols.iter().any(|c| !c.is_empty()) {
+                parsed_rows.push((cols, eqno));
+            }
+        }
+        if parsed_rows.is_empty() {
+            return false;
+        }
+        if parsed_rows.len() == 1 {
+            let (cols, eqno) = parsed_rows.pop().unwrap();
+            let mut tex = cols
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(tag) = eqno {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            self.emit(BlockKind::Math { tex });
+            return true;
+        }
+        let eqnos: Vec<&str> = parsed_rows
+            .iter()
+            .filter_map(|(_, e)| e.as_deref())
+            .collect();
+        let max_cols = parsed_rows.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+        if eqnos.len() <= 1 && max_cols <= 2 {
+            let lines: Vec<String> = parsed_rows
+                .iter()
+                .map(|(cols, _)| match cols.as_slice() {
+                    [a, b] => format!("{a} & {b}"),
+                    [a] => format!("& {a}"),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut tex = format!(
+                "\\begin{{aligned}} {} \\end{{aligned}}",
+                lines.join(" \\\\ ")
+            );
+            if let Some(tag) = eqnos.first() {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            self.emit(BlockKind::Math { tex });
+            return true;
+        }
+        for (cols, eqno) in parsed_rows {
+            let mut tex = cols
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(tag) = eqno {
+                tex.push_str(&format!("\\tag*{{{tag}}}"));
+            }
+            if !tex.is_empty() {
+                self.emit(BlockKind::Math { tex });
+            }
+        }
+        true
     }
 
     fn media(&mut self, el: ElementRef, media: MediaKind) {
@@ -564,30 +714,61 @@ impl Converter {
 
     /// Converts an element's content into inline runs without emitting blocks.
     fn collect_runs(&mut self, el: ElementRef) -> Vec<Run> {
+        self.collect_cell(el).0
+    }
+
+    /// Converts a table cell's content into inline runs plus any embedded
+    /// images (for multi-panel figure grids such as arXiv comparison matrices).
+    fn collect_cell(&mut self, el: ElementRef) -> (Vec<Run>, Vec<TableImage>) {
         let saved_runs = std::mem::take(&mut self.runs);
         let saved_blocks = self.blocks.len();
         let saved_item = self.item.take();
         self.walk_children(el);
-        // Block-level content inside a cell or caption collapses to text.
+        // Block-level content inside a cell collapses to inline runs or cell images.
         let extra: Vec<(u8, BlockKind)> = self.blocks.drain(saved_blocks..).collect();
         let mut runs = Vec::new();
+        let mut images = Vec::new();
         for (_, kind) in extra {
-            if let Some(r) = kind.runs() {
-                if !runs.is_empty() {
-                    runs.push(Run::text(" "));
+            match kind {
+                BlockKind::Image {
+                    src,
+                    alt,
+                    width,
+                    height,
+                    caption,
+                } => {
+                    images.push(TableImage {
+                        src,
+                        alt,
+                        width,
+                        height,
+                    });
+                    if !caption.is_empty() {
+                        if !runs.is_empty() {
+                            runs.push(Run::text(" "));
+                        }
+                        runs.extend(caption);
+                    }
                 }
-                runs.extend(r.iter().cloned());
+                other => {
+                    if let Some(r) = other.runs() {
+                        if !runs.is_empty() {
+                            runs.push(Run::text(" "));
+                        }
+                        runs.extend(r.iter().cloned());
+                    }
+                }
             }
         }
         if !runs.is_empty() && !self.runs.is_empty() {
-            runs.push(Run::text(" "));
+            runs.push(Run::text(if images.is_empty() { " " } else { " · " }));
         }
         runs.extend(std::mem::take(&mut self.runs));
         self.runs = runs;
         let out = self.take_runs();
         self.runs = saved_runs;
         self.item = saved_item;
-        out
+        (out, images)
     }
 
     fn resolve(&self, href: &str) -> Option<String> {
@@ -787,6 +968,50 @@ fn collect_pre_text(el: ElementRef, out: &mut String) {
     }
 }
 
+fn is_equation_table(table: ElementRef) -> bool {
+    table
+        .value()
+        .classes()
+        .any(|c| matches!(c, "ltx_eqn_table" | "ltx_equation" | "ltx_equationgroup"))
+}
+
+fn equation_cell_tex(cell: ElementRef) -> Option<String> {
+    if let Some(math) = first_descendant(cell, "math")
+        && let Some(tex) = math::tex_in(math)
+        && !tex.is_empty()
+    {
+        return Some(tex);
+    }
+    let text = cell.text().collect::<String>().trim().to_string();
+    for (open, close) in [("\\[", "\\]"), ("\\(", "\\)"), ("$$", "$$")] {
+        if let Some(inner) = text.strip_prefix(open).and_then(|r| r.strip_suffix(close)) {
+            let tex = math::normalize_tex(inner);
+            if !tex.is_empty() {
+                return Some(tex);
+            }
+        }
+    }
+    None
+}
+
+/// Tables holding figure images or standalone vector diagrams (such as LaTeXML
+/// multi-panel figures) are layout grids, not text data tables.
+fn has_figure_media(table: ElementRef) -> bool {
+    table
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|e| match e.value().name() {
+            "img" => {
+                let small = dimension(e, "width").is_some_and(|w| w <= 32)
+                    && dimension(e, "height").is_some_and(|h| h <= 32);
+                !small && image_source(e).is_some()
+            }
+            "svg" => crate::svg::is_figure_svg(e),
+            _ => false,
+        })
+}
+
 /// Whether a table holds data, to be shown as a grid, rather than laying
 /// out a page (a comment thread, an old site's columns). Along the lines
 /// of Readability: a table that says so (headers, a caption, a summary) is
@@ -798,6 +1023,12 @@ fn is_data_table(table: ElementRef, rows: &[ElementRef]) -> bool {
     if attrs.attr("role") == Some("presentation") || attrs.attr("datatable") == Some("0") {
         return false;
     }
+    let columns = rows.iter().map(|r| cells(*r).len()).max().unwrap_or(0);
+    if has_figure_media(table) {
+        // Multi-column figure grids (e.g. arXiv comparison matrices) stay as
+        // tables with images in their cells; single-column stacks unwrap.
+        return rows.len() >= 2 && columns >= 2;
+    }
     if attrs.attr("summary").is_some_and(|s| !s.trim().is_empty())
         || first_descendant(table, "caption").is_some()
         || first_descendant(table, "thead").is_some()
@@ -808,7 +1039,6 @@ fn is_data_table(table: ElementRef, rows: &[ElementRef]) -> bool {
     if first_descendant(table, "table").is_some() {
         return false;
     }
-    let columns = rows.iter().map(|r| cells(*r).len()).max().unwrap_or(0);
     if rows.len() < 2 || columns < 2 {
         return false;
     }

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use eddy_model::ids::sha256_hex;
 use eddy_model::{BlockKind, Document, EPUB_SCHEME, PDF_SCHEME};
 
@@ -17,6 +19,15 @@ impl Inner {
     /// `page` is the article showing it, used as the `Referer` for hosts that
     /// turn away requests without one.
     pub(crate) async fn image(&self, url: &str, page: Option<&str>) -> Result<(Vec<u8>, String)> {
+        if let Some(encoded) = url.strip_prefix("data:image/svg+xml;base64,") {
+            let bytes = BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| EngineError::Invalid("图片数据无效。".into()))?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(EngineError::Invalid("图片太大。".into()));
+            }
+            return Ok((bytes, "image/svg+xml".into()));
+        }
         let parsed =
             url::Url::parse(url).map_err(|_| EngineError::Invalid("图片地址无效。".into()))?;
         if !matches!(parsed.scheme(), "http" | "https" | EPUB_SCHEME | PDF_SCHEME) {

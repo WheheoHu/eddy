@@ -347,3 +347,39 @@ fn icon_links_are_ordered_for_a_small_square() {
     assert!(icon_links("<html></html>", "https://example.com/").is_empty());
     assert!(icon_links(html, "not an address").is_empty());
 }
+
+#[test]
+fn latexml_arxiv_articles_keep_figures_tables_and_mathml() {
+    let page = r#"<!doctype html><html><head><title>Real Cameras</title></head><body>
+    <header class="arxiv-html-header">arXiv nav</header>
+    <article class="ltx_document">
+      <h1 class="ltx_title ltx_title_document">Real Cameras</h1>
+      <div class="ltx_authors">
+        <span class="ltx_creator"><span class="ltx_personname">Alice Smith</span></span>
+        <span class="ltx_creator"><span class="ltx_personname">Bob Jones</span></span>
+      </div>
+      <figure id="S1.F1" class="ltx_figure">
+        <table class="ltx_tabular ltx_guessed_headers">
+          <tr><th>Col</th><td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/a.png" width="340" height="185"></foreignObject></svg></td></tr>
+        </table>
+        <figcaption>Figure 1: Teaser</figcaption>
+      </figure>
+      <figure id="S1.T1" class="ltx_table">
+        <table class="ltx_tabular ltx_guessed_headers">
+          <tr><th>Model</th><th>Score</th></tr>
+          <tr><td>Ours</td><td><math display="inline"><semantics><mn>1</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math></td></tr>
+        </table>
+        <figcaption>Table 1: Results</figcaption>
+      </figure>
+    </article>
+    <footer class="arxiv-html-footer">License</footer>
+    </body></html>"#;
+    let out = extract(page, "https://arxiv.org/html/2611.25265v2", None).unwrap();
+    assert_eq!(out.title.as_deref(), Some("Real Cameras"));
+    assert_eq!(out.byline.as_deref(), Some("Alice Smith, Bob Jones"));
+    assert!(!out.content_html.contains("arXiv nav"));
+    assert!(!out.content_html.contains("License"));
+    assert!(out.content_html.contains("2611.25265v2/fig/a.png"));
+    assert!(out.content_html.contains("ltx_guessed_headers"));
+    assert!(out.content_html.contains("<math"));
+}

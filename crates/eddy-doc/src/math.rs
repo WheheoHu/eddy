@@ -167,6 +167,36 @@ fn split_raw_tex_inline(blocks: Vec<(u8, BlockKind)>) -> Vec<(u8, BlockKind)> {
                     runs: inline_only(runs),
                 },
             ),
+            BlockKind::Image {
+                src,
+                alt,
+                width,
+                height,
+                caption,
+            } => (
+                depth,
+                BlockKind::Image {
+                    src,
+                    alt,
+                    width,
+                    height,
+                    caption: inline_only(caption),
+                },
+            ),
+            BlockKind::Table { rows } => (
+                depth,
+                BlockKind::Table {
+                    rows: rows
+                        .into_iter()
+                        .map(|mut row| {
+                            for cell in &mut row.cells {
+                                cell.runs = inline_only(std::mem::take(&mut cell.runs));
+                            }
+                            row
+                        })
+                        .collect(),
+                },
+            ),
             other => (depth, other),
         })
         .collect()

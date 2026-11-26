@@ -10,19 +10,25 @@ enum MathRenderer {
     /// Drawn in the current drawing appearance, which the key includes:
     /// the formula's color is baked into the image.
     static func attachment(_ tex: String, size: CGFloat, display: Bool) -> MathAttachment {
-        let key = "\(NSAppearance.currentDrawing().name.rawValue)|\(display)|\(size)|\(tex)"
-        let rendered: (NSImage, CGFloat)? = cache[key] ?? {
-            guard let value = render(tex, fontSize: size * 2, display: display) else { return nil }
-            cache[key] = value
-            return value
-        }()
-        if let (image, descent) = rendered {
+        if let (image, descent) = image(tex, size: size, display: display) {
             return MathAttachment(image: image, descent: descent, display: display)
         }
         // Unparseable TeX: show the source.
         let text = NSAttributedString(string: tex, attributes: [.font: NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor])
         let image = NSImage(size: text.size(), flipped: false) { rect in text.draw(in: rect); return true }
         return MathAttachment(image: image, descent: 0, display: display)
+    }
+
+    static func image(_ tex: String, size: CGFloat, display: Bool, appearance: NSAppearance? = nil) -> (NSImage, CGFloat)? {
+        let drawing = appearance ?? NSAppearance.currentDrawing()
+        let key = "\(drawing.name.rawValue)|\(display)|\(size)|\(tex)"
+        if let cached = cache[key] { return cached }
+        var rendered: (NSImage, CGFloat)?
+        drawing.performAsCurrentDrawingAppearance {
+            rendered = render(tex, fontSize: size * 2, display: display)
+        }
+        if let rendered { cache[key] = rendered }
+        return rendered
     }
 
     private static func render(_ tex: String, fontSize: CGFloat, display: Bool) -> (NSImage, CGFloat)? {
@@ -116,8 +122,8 @@ enum MathRenderer {
     }
 
     /// Rewrites what SwiftMath cannot parse (equation tags, manual delimiter
-    /// sizes, a few AMS spellings) into what it can, so the formula renders
-    /// instead of falling back to its source.
+    /// sizes, AMS/mathtools spellings, TeX spacing and layout wrappers) into
+    /// what it can, so formulas render instead of falling back to their source.
     static func normalized(_ tex: String) -> String {
         var s = tex
         var tag: String?
@@ -127,6 +133,22 @@ enum MathRenderer {
             tag = match.hasPrefix(#"\tag*"#) ? String(number) : "(\(number))"
             s.removeSubrange(range)
         }
+        // Standard LaTeX differential thin space `\mathop{}\!` before `d`.
+        s = s.replacingOccurrences(of: #"\\mathop\{\}\\!"#, with: #"\\,"#, options: .regularExpression)
+        // Balanced-brace rewrites for commands SwiftMath lacks.
+        for name in ["label", "hspace", "vspace", "phantom", "hphantom", "vphantom"] {
+            s = rewriteOneArg(s, command: name, mode: .drop)
+        }
+        for name in ["cancel", "bcancel", "xcancel", "smash", "mathrlap", "mathllap", "mathclap", "boxed",
+                     "mathop", "mathrel", "mathbin", "mathord", "mathopen", "mathclose", "mathpunct", "mathinner"] {
+            s = rewriteOneArg(s, command: name, mode: .unwrap)
+        }
+        s = rewriteOneArg(s, command: "underbrace", mode: .rename("underline"))
+        s = rewriteOneArg(s, command: "overbrace", mode: .rename("overline"))
+        s = rewriteTwoArg(s, command: "underset") { a, b in "{\(b)}_{\(a)}" }
+        s = rewriteTwoArg(s, command: "overset") { a, b in "{\(b)}^{\(a)}" }
+        s = rewriteTwoArg(s, command: "stackrel") { a, b in "{\(b)}^{\(a)}" }
+        s = rewriteArrayEnv(s)
         for (pattern, replacement) in replacements {
             s = s.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
         }
@@ -134,16 +156,218 @@ enum MathRenderer {
         return s
     }
 
+    private enum OneArgMode {
+        case drop
+        case unwrap
+        case rename(String)
+    }
+
+    /// Rewrites `\command*?([opt]){arg}` while respecting nested braces.
+    private static func rewriteOneArg(_ input: String, command: String, mode: OneArgMode) -> String {
+        let needle = "\\" + command
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            var cursor = range.upperBound
+            if cursor < input.endIndex, input[cursor].isLetter {
+                out.append(contentsOf: input[range])
+                i = cursor
+                continue
+            }
+            if cursor < input.endIndex, input[cursor] == "*" {
+                cursor = input.index(after: cursor)
+            }
+            cursor = skipSpaces(in: input, from: cursor)
+            if cursor < input.endIndex, input[cursor] == "[",
+               let closeBracket = matchingDelimiter(in: input, open: cursor, openChar: "[", closeChar: "]") {
+                cursor = skipSpaces(in: input, from: input.index(after: closeBracket))
+            }
+            if cursor < input.endIndex, input[cursor] == "{",
+               let closeBrace = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}") {
+                let inner = String(input[input.index(after: cursor)..<closeBrace])
+                switch mode {
+                case .drop: break
+                case .unwrap: out.append("{\(inner)}")
+                case let .rename(newName): out.append("\\\(newName){\(inner)}")
+                }
+                i = input.index(after: closeBrace)
+            } else {
+                switch mode {
+                case .drop, .unwrap: break
+                case let .rename(newName): out.append("\\\(newName)")
+                }
+                i = cursor
+            }
+        }
+        return out
+    }
+
+    /// Rewrites `\command{first}{second}` with nested-brace awareness.
+    private static func rewriteTwoArg(_ input: String, command: String, combine: (String, String) -> String) -> String {
+        let needle = "\\" + command
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            var cursor = range.upperBound
+            if cursor < input.endIndex, input[cursor].isLetter {
+                out.append(contentsOf: input[range])
+                i = cursor
+                continue
+            }
+            cursor = skipSpaces(in: input, from: cursor)
+            guard cursor < input.endIndex, input[cursor] == "{",
+                  let end1 = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}")
+            else {
+                out.append(contentsOf: input[range])
+                i = range.upperBound
+                continue
+            }
+            let first = String(input[input.index(after: cursor)..<end1])
+            let start2 = skipSpaces(in: input, from: input.index(after: end1))
+            guard start2 < input.endIndex, input[start2] == "{",
+                  let end2 = matchingDelimiter(in: input, open: start2, openChar: "{", closeChar: "}")
+            else {
+                out.append(contentsOf: input[range])
+                i = range.upperBound
+                continue
+            }
+            let second = String(input[input.index(after: start2)..<end2])
+            out.append(combine(first, second))
+            i = input.index(after: end2)
+        }
+        return out
+    }
+
+    /// Converts `\begin{array}{colspec}...\end{array}` into `\begin{matrix}...\end{matrix}`.
+    private static func rewriteArrayEnv(_ input: String) -> String {
+        let needle = #"\begin{array}"#
+        guard input.contains(needle) else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard let range = input.range(of: needle, range: i..<input.endIndex) else {
+                out.append(contentsOf: input[i...])
+                break
+            }
+            out.append(contentsOf: input[i..<range.lowerBound])
+            out.append(#"\begin{matrix}"#)
+            var cursor = skipSpaces(in: input, from: range.upperBound)
+            if cursor < input.endIndex, input[cursor] == "[",
+               let endOpt = matchingDelimiter(in: input, open: cursor, openChar: "[", closeChar: "]") {
+                cursor = skipSpaces(in: input, from: input.index(after: endOpt))
+            }
+            if cursor < input.endIndex, input[cursor] == "{",
+               let endSpec = matchingDelimiter(in: input, open: cursor, openChar: "{", closeChar: "}") {
+                cursor = input.index(after: endSpec)
+            }
+            i = cursor
+        }
+        return out.replacingOccurrences(of: #"\end{array}"#, with: #"\end{matrix}"#)
+    }
+
+    private static func skipSpaces(in s: String, from index: String.Index) -> String.Index {
+        var i = index
+        while i < s.endIndex, s[i].isWhitespace { i = s.index(after: i) }
+        return i
+    }
+
+    private static func matchingDelimiter(in s: String, open: String.Index, openChar: Character, closeChar: Character) -> String.Index? {
+        var depth = 0
+        var i = open
+        while i < s.endIndex {
+            let ch = s[i]
+            if ch == "\\" {
+                i = s.index(after: i)
+                if i < s.endIndex { i = s.index(after: i) }
+                continue
+            }
+            if ch == openChar { depth += 1 }
+            else if ch == closeChar {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+            i = s.index(after: i)
+        }
+        return nil
+    }
+
     private static let replacements: [(String, String)] = [
+        // Manual delimiter sizes and spacing/layout glue.
         (#"\\[Bb]igg?[lmr]?(?![a-zA-Z])"#, ""),
+        (#"\\middle(?![a-zA-Z])"#, ""),
+        (#"\\(hskip|vskip|kern|mkern|mskip)\s*[+-]?(?:\d+\.?\d*|\.\d+)\s*(?:pt|em|ex|mu|mm|cm|in|pc|bp|dd|cc|sp)\s*"#, ""),
+        (#"\\\\\*?\s*\[[^\]]*\]"#, #"\\\\"#),
+        (#"\\(notag|nonumber|allowbreak|strut|mathstrut)(?![a-zA-Z])"#, ""),
         // Font size switches mean nothing to a one-size renderer.
         (#"\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)(?![a-zA-Z])\s?"#, ""),
+        // Font and operator aliases.
         (#"\\operatorname\*?(?![a-zA-Z])"#, #"\\mathrm"#),
+        (#"\\(boldsymbol|pmb)(?![a-zA-Z])"#, #"\\bm"#),
+        (#"\\mathscr(?![a-zA-Z])"#, #"\\mathcal"#),
+        (#"\\(mathbbm|mathds)(?![a-zA-Z])"#, #"\\mathbb"#),
+        (#"\\(mbox|hbox|textup|textnormal)(?![a-zA-Z])"#, #"\\text"#),
+        (#"\\emph(?![a-zA-Z])"#, #"\\textit"#),
+        // Common arXiv author macros left unexpanded by LaTeXML (`\calOmega`, `\calL`, …).
+        (#"\\cal(Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)(?![a-zA-Z])"#, #"\\$1"#),
+        (#"\\cal([A-Z])(?![a-zA-Z])"#, #"\\mathcal{$1}"#),
+        // AMS / mathtools symbols missing in SwiftMath.
+        (#"\\(coloneqq|defeq)(?![a-zA-Z])"#, ":="),
+        (#"\\eqqcolon(?![a-zA-Z])"#, "=:"),
+        (#"\\Coloneqq(?![a-zA-Z])"#, "::="),
+        (#"\\Eqqcolon(?![a-zA-Z])"#, "=::"),
+        (#"\\triangleq(?![a-zA-Z])"#, #"\\doteq"#),
+        (#"\\implies(?![a-zA-Z])"#, #"\\Longrightarrow"#),
+        (#"\\impliedby(?![a-zA-Z])"#, #"\\Longleftarrow"#),
+        (#"\\dots[bmi](?![a-zA-Z])"#, #"\\cdots"#),
+        (#"\\dots[co]?(?![a-zA-Z])"#, #"\\ldots"#),
         (#"\\[dt]frac(?![a-zA-Z])"#, #"\\frac"#),
+        (#"\\[dt]binom(?![a-zA-Z])"#, #"\\binom"#),
         (#"\\widehat(?![a-zA-Z])"#, #"\\hat"#),
         (#"\\widetilde(?![a-zA-Z])"#, #"\\tilde"#),
+        (#"\\dddot(?![a-zA-Z])"#, #"\\ddot"#),
+        (#"\\overrightarrow(?![a-zA-Z])"#, #"\\vec"#),
+        (#"\\overleftarrow(?![a-zA-Z])"#, #"\\bar"#),
         (#"\\[lr]Vert(?![a-zA-Z])"#, #"\\Vert"#),
         (#"\\[lr]vert(?![a-zA-Z])"#, #"\\vert"#),
+        (#"\\varnothing(?![a-zA-Z])"#, #"\\emptyset"#),
+        (#"\\(leqslant|lesssim|preceq)(?![a-zA-Z])"#, #"\\leq"#),
+        (#"\\(geqslant|gtrsim|succeq)(?![a-zA-Z])"#, #"\\geq"#),
+        (#"\\smallsetminus(?![a-zA-Z])"#, #"\\setminus"#),
+        (#"\\subsetneq(?![a-zA-Z])"#, #"\\subset"#),
+        (#"\\supsetneq(?![a-zA-Z])"#, #"\\supset"#),
+        (#"\\(hookrightarrow|rightharpoonup|rightharpoondown|leadsto|twoheadrightarrow)(?![a-zA-Z])"#, #"\\rightarrow"#),
+        (#"\\(hookleftarrow|leftharpoonup|leftharpoondown)(?![a-zA-Z])"#, #"\\leftarrow"#),
+        (#"\\not\s*\\in(?![a-zA-Z])"#, #"\\notin"#),
+        (#"\\not\s*="#, #"\\neq"#),
+        (#"\\iint(?![a-zA-Z])"#, #"\\int\\!\\!\\int"#),
+        (#"\\iiint(?![a-zA-Z])"#, #"\\int\\!\\!\\int\\!\\!\\int"#),
+        (#"\\argmin(?![a-zA-Z])"#, #"\\mathrm{argmin}"#),
+        (#"\\argmax(?![a-zA-Z])"#, #"\\mathrm{argmax}"#),
+        (#"\\:"#, #"\\>"#),
+        (#"\\thinspace(?![a-zA-Z])"#, #"\\,"#),
+        (#"\\medspace(?![a-zA-Z])"#, #"\\>"#),
+        (#"\\(thickspace|enspace)(?![a-zA-Z])"#, #"\\;"#),
+        (#"\\negthinspace(?![a-zA-Z])"#, #"\\!"#),
+        // Environments SwiftMath knows under unstarred / canonical names.
+        (#"\\(?:begin|end)\{equation\*?\}"#, ""),
+        (#"\\(begin|end)\{(?:align\*?|aligned\*|eqnarray\*)\}"#, #"\\$1{aligned}"#),
+        (#"\\(begin|end)\{(?:gather\*|multline\*?)\}"#, #"\\$1{gather}"#),
+        (#"\\(begin|end)\{[dr]cases\}"#, #"\\$1{cases}"#),
+        (#"\\(begin|end)\{smallmatrix\}"#, #"\\$1{matrix}"#),
+        (#"\\(begin|end)\{psmallmatrix\}"#, #"\\$1{pmatrix}"#),
+        (#"\\(begin|end)\{bsmallmatrix\}"#, #"\\$1{bmatrix}"#),
         // SwiftMath's `textcolor` force-unwraps `MTCTLineDisplay`; `color` renders safely.
         (#"\\textcolor(?![a-zA-Z])"#, #"\\color"#),
     ]
@@ -232,7 +456,7 @@ final class ScrollingMathProvider: NSTextAttachmentViewProvider {
 /// stall under the pointer; so does everything when the content fits, which
 /// leaves a sideways swipe over a narrow table to the article's gestures. A
 /// trackpad gesture keeps the direction it started with.
-final class SidewaysScrollView: NSScrollView {
+class SidewaysScrollView: NSScrollView {
     private var passesOn = false
 
     override func scrollWheel(with event: NSEvent) {
@@ -310,11 +534,16 @@ final class ImageAttachment: NSTextAttachment {
     }
 }
 
-/// Tables as a hosted SwiftUI grid inside the text, in a box the width of
-/// the line. A table wider than that scrolls sideways in the box.
+/// Tables as a hosted SwiftUI grid inside the text, styled in Eddy's flat
+/// two-tone language. Narrow tables distribute extra padding evenly to fill
+/// the column edge to edge; wide tables (including multi-panel figure grids)
+/// scroll sideways inside the frame.
 final class TableAttachment: NSTextAttachment {
     let rows: [TableRowView]
     let style: ReaderStyle
+    var loadImage: ((String) async -> NSImage?)?
+
+    private var availableWidth: CGFloat = 0
 
     init(rows: [TableRowView], style: ReaderStyle) {
         self.rows = rows
@@ -324,30 +553,58 @@ final class TableAttachment: NSTextAttachment {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The grid at its own size, whatever the line's width.
-    private func makeGrid() -> NSView {
-        let grid = NSHostingView(rootView: TableGrid(rows: rows, fontSize: style.fontSize * 0.85))
-        grid.frame = CGRect(origin: .zero, size: grid.fittingSize)
-        return grid
+    private lazy var columnCount: Int = {
+        max(1, rows.map { $0.cells.reduce(0) { $0 + max(1, Int($1.colspan)) } }.max() ?? 1)
+    }()
+
+    /// Natural size of the exact `TableGrid` with zero extra padding.
+    private lazy var naturalSize: CGSize = {
+        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: 0, loadImage: nil))
+        let fit = host.fittingSize
+        return CGSize(width: ceil(fit.width), height: min(ceil(fit.height), 2400))
+    }()
+
+    private func extraColPadding(for boxWidth: CGFloat) -> CGFloat {
+        let inner = max(100, boxWidth - 2)
+        guard naturalSize.width < inner else { return 0 }
+        return (inner - naturalSize.width) / CGFloat(columnCount * 2)
     }
 
     func makeView() -> NSView {
+        let boxWidth = availableWidth > 0 ? availableWidth : max(naturalSize.width + 2, 100)
+        let extra = extraColPadding(for: boxWidth)
+        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: extra, loadImage: loadImage))
+        let fit = host.fittingSize
+        let docSize = CGSize(
+            width: max(ceil(fit.width), boxWidth - 2),
+            height: min(max(ceil(fit.height), naturalSize.height), 2400)
+        )
+        host.sizingOptions = []
+        host.frame = CGRect(origin: .zero, size: docSize)
+
         // An AppKit scroll view, not SwiftUI's: that one keeps every scroll
         // under the pointer, and the article stops when it reaches a table.
         let scroll = SidewaysScrollView()
         scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = false
+        scroll.hasHorizontalScroller = true
         scroll.hasVerticalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         scroll.verticalScrollElasticity = .none
-        scroll.documentView = makeGrid()
+        scroll.documentView = host
+        scroll.contentView.scroll(to: .zero)
+
         let box = NSBox()
         box.boxType = .custom
         box.titlePosition = .noTitle
-        box.cornerRadius = 8
+        box.cornerRadius = Theme.Radius.panel
         box.borderWidth = 1
-        box.borderColor = NSColor.secondaryLabelColor.withAlphaComponent(0.25)
-        box.fillColor = .clear
+        box.borderColor = NSColor(Theme.outline)
+        box.fillColor = NSColor(Theme.page)
         box.contentViewMargins = .zero
+        box.wantsLayer = true
+        box.layer?.cornerRadius = Theme.Radius.panel
+        box.layer?.masksToBounds = true
         box.contentView = scroll
         return box
     }
@@ -358,9 +615,6 @@ final class TableAttachment: NSTextAttachment {
         return provider
     }
 
-    /// The grid's own height: its text doesn't wrap, so no width changes it.
-    private lazy var height: CGFloat = min(makeGrid().frame.height, 2000)
-
     override func attachmentBounds(
         for attributes: [NSAttributedString.Key: Any],
         location: any NSTextLocation,
@@ -368,7 +622,9 @@ final class TableAttachment: NSTextAttachment {
         proposedLineFragment: CGRect,
         position: CGPoint
     ) -> CGRect {
-        CGRect(x: 0, y: 0, width: max(100, proposedLineFragment.width - 4), height: height)
+        let width = max(100, proposedLineFragment.width - 4)
+        availableWidth = width
+        return CGRect(x: 0, y: 0, width: width, height: naturalSize.height + 2)
     }
 }
 
@@ -378,27 +634,296 @@ final class HostedViewProvider: NSTextAttachmentViewProvider {
     }
 }
 
+private struct TableHeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 private struct TableGrid: View {
     let rows: [TableRowView]
-    let fontSize: CGFloat
+    let style: ReaderStyle
+    let extraColPadding: CGFloat
+    let loadImage: ((String) async -> NSImage?)?
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var headerHeight: CGFloat = 0
 
-    var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                GridRow {
-                    ForEach(Array(row.cells.enumerated()), id: \.offset) { _, cell in
-                        Text(cell.runs.map { $0.math ? "$\($0.text)$" : $0.text }.joined())
-                            .font(.system(size: fontSize, weight: cell.header ? .semibold : .regular))
-                            .gridCellColumns(Int(cell.colspan))
-                            .frame(minWidth: 50, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                }
-                Divider()
+    private var fontSize: CGFloat { style.fontSize * 0.84 }
+    private var headerFontSize: CGFloat { style.fontSize * 0.80 }
+
+    private var hasImages: Bool {
+        rows.contains { $0.cells.contains { !$0.images.isEmpty } }
+    }
+
+    private var imageColumns: Int {
+        rows.map { $0.cells.filter { !$0.images.isEmpty }.count }.max() ?? 0
+    }
+
+    /// Number of contiguous leading header rows (rows whose non-empty cells are all `<th>`).
+    private var headerRowCount: Int {
+        var count = 0
+        for row in rows {
+            let nonEmpty = row.cells.filter { !$0.runs.isEmpty || !$0.images.isEmpty }
+            if !nonEmpty.isEmpty && nonEmpty.allSatisfy({ $0.header && $0.images.isEmpty }) {
+                count += 1
+            } else {
+                break
             }
         }
-        .padding(10)
-        .fixedSize()
+        return count
+    }
+
+    /// Columns whose body cells are images or short numeric/symbolic values center cleanly.
+    private var centeredColumns: Set<Int> {
+        var cols: [Int: (total: Int, centerable: Int, hasImg: Bool)] = [:]
+        for (rIdx, row) in rows.enumerated() where rIdx >= headerRowCount {
+            var col = 0
+            for cell in row.cells {
+                let span = max(1, Int(cell.colspan))
+                if span == 1 && col > 0 {
+                    var entry = cols[col] ?? (0, 0, false)
+                    if !cell.images.isEmpty {
+                        entry.hasImg = true
+                        entry.total += 1
+                        entry.centerable += 1
+                    } else if !cell.runs.isEmpty {
+                        let text = cell.runs.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            entry.total += 1
+                            if Self.looksCompactValue(text, hasMath: cell.runs.contains(where: \.math)) {
+                                entry.centerable += 1
+                            }
+                        }
+                    }
+                    cols[col] = entry
+                }
+                col += span
+            }
+        }
+        var out = Set<Int>()
+        for (col, stats) in cols where stats.hasImg || (stats.total > 0 && stats.centerable == stats.total) {
+            out.insert(col)
+        }
+        return out
+    }
+
+    /// Maximum rendered width of images in each column, used to keep headers and
+    /// captions aligned to the image column width without blowing out the grid.
+    private var imageColumnWidths: [Int: CGFloat] {
+        var widths: [Int: CGFloat] = [:]
+        for row in rows {
+            var col = 0
+            for cell in row.cells {
+                let span = max(1, Int(cell.colspan))
+                if span == 1, !cell.images.isEmpty {
+                    let maxW = cell.images.map { cellImageSize($0).width }.max() ?? 102
+                    widths[col] = max(widths[col] ?? 0, maxW)
+                }
+                col += span
+            }
+        }
+        return widths
+    }
+
+    var body: some View {
+        let headerCount = headerRowCount
+        let centered = centeredColumns
+        let imgColWidths = imageColumnWidths
+        let baseHPad: CGFloat = hasImages ? 5 : 12
+        let hPad = baseHPad + extraColPadding
+
+        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                let isHeaderRow = rIdx < headerCount
+                let rowHasImages = row.cells.contains { !$0.images.isEmpty }
+                let starts = columnStarts(in: row)
+                GridRow {
+                    ForEach(Array(row.cells.enumerated()), id: \.offset) { cIdx, cell in
+                        let col = starts[cIdx]
+                        let span = max(1, Int(cell.colspan))
+                        let isCentered = span > 1 || !cell.images.isEmpty || (span == 1 && centered.contains(col))
+                        let hAlign: HorizontalAlignment = isCentered ? .center : .leading
+                        let vAlign: VerticalAlignment = rowHasImages && !isHeaderRow ? (cell.images.isEmpty ? .center : .top) : .center
+                        let colCap: CGFloat? = {
+                            if span == 1, let imgW = imgColWidths[col] {
+                                return max(imgW, 88)
+                            }
+                            if span > 1, hasImages {
+                                let sum = (col ..< (col + span)).compactMap { imgColWidths[$0] }.reduce(0, +)
+                                return sum > 0 ? sum + CGFloat(span - 1) * (baseHPad * 2) : nil
+                            }
+                            if hasImages && col == 0 {
+                                return 90
+                            }
+                            return nil
+                        }()
+                        cellContent(cell, isHeaderRow: isHeaderRow, alignment: hAlign, maxTextWidth: colCap)
+                            .padding(.horizontal, hPad)
+                            .padding(.vertical, isHeaderRow ? 8 : (rowHasImages ? 8 : 7))
+                            .gridCellAnchor(UnitPoint(
+                                x: hAlign == .center ? 0.5 : 0,
+                                y: vAlign == .top ? 0 : 0.5
+                            ))
+                            .gridCellColumns(span)
+                    }
+                }
+                if rIdx < rows.count - 1 {
+                    let afterHeader = headerCount > 0 && rIdx == headerCount - 1
+                    Rectangle()
+                        .fill(afterHeader ? Theme.outline : Theme.line)
+                        .frame(height: 1)
+                        .gridCellUnsizedAxes(.horizontal)
+                        .background {
+                            if afterHeader {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: TableHeaderHeightKey.self,
+                                        value: geo.frame(in: .named("tableGrid")).minY
+                                    )
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        .coordinateSpace(name: "tableGrid")
+        .background(alignment: .top) {
+            if headerHeight > 0 {
+                Theme.list.frame(height: headerHeight)
+            }
+        }
+        .onPreferenceChange(TableHeaderHeightKey.self) { headerHeight = $0 }
+    }
+
+    @ViewBuilder
+    private func cellContent(_ cell: TableCellView, isHeaderRow: Bool, alignment: HorizontalAlignment, maxTextWidth: CGFloat?) -> some View {
+        let textAlign: TextAlignment = alignment == .center ? .center : .leading
+        if !cell.images.isEmpty {
+            VStack(alignment: alignment, spacing: 5) {
+                ForEach(Array(cell.images.enumerated()), id: \.offset) { _, img in
+                    CellImageView(image: img, size: cellImageSize(img), loadImage: loadImage)
+                }
+                if !cell.runs.isEmpty {
+                    let capSize = style.fontSize * 0.70
+                    cellText(cell.runs, size: capSize, bold: false)
+                        .font(.system(size: capSize))
+                        .foregroundStyle(Theme.text2)
+                        .multilineTextAlignment(textAlign)
+                        .frame(width: maxTextWidth ?? 120, alignment: Alignment(horizontal: alignment, vertical: .top))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        } else {
+            let size = isHeaderRow ? headerFontSize : fontSize
+            let bold = isHeaderRow || cell.header
+            let text = cellText(cell.runs, size: size, bold: bold)
+                .font(.system(size: size, weight: bold ? .semibold : .regular))
+                .monospacedDigit()
+                .foregroundStyle(Theme.text1)
+                .multilineTextAlignment(textAlign)
+                .textSelection(.enabled)
+            if let maxTextWidth {
+                text
+                    .frame(width: maxTextWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                text.fixedSize(horizontal: true, vertical: true)
+            }
+        }
+    }
+
+    private func cellImageSize(_ img: TableImageView) -> CGSize {
+        guard let rawW = img.width, let rawH = img.height, rawW > 0, rawH > 0 else {
+            return CGSize(width: 140, height: 94)
+        }
+        let w = CGFloat(rawW)
+        let h = CGFloat(rawH)
+        let cols = max(1, imageColumns)
+        let maxW: CGFloat = if cols >= 6 {
+            // 6-column comparison matrices (like Figure 4) fit comfortably inside a
+            // standard 700 pt reader column without clipping or forcing a scroll.
+            88
+        } else if cols >= 4 {
+            132
+        } else if cols == 3 {
+            205
+        } else {
+            300
+        }
+        let targetW = min(w, maxW)
+        let targetH = max(24, (h * targetW / w).rounded())
+        return CGSize(width: targetW.rounded(), height: targetH)
+    }
+
+    private func columnStarts(in row: TableRowView) -> [Int] {
+        var starts: [Int] = []
+        var col = 0
+        for cell in row.cells {
+            starts.append(col)
+            col += max(1, Int(cell.colspan))
+        }
+        return starts
+    }
+
+    private static func looksCompactValue(_ text: String, hasMath: Bool) -> Bool {
+        if hasMath { return text.count <= 20 }
+        if text.count > 12 { return false }
+        let allowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "✓✔✗✘✕×+-−–—()[].,%±≤≥<>≈~°/ "))
+        return text.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private func cellText(_ runs: [RunView], size: CGFloat, bold: Bool) -> Text {
+        let appearance = colorScheme.drawingAppearance
+        return runs.reduce(Text("")) { acc, run in
+            if run.math, let (image, descent) = MathRenderer.image(run.text, size: size, display: false, appearance: appearance) {
+                return acc + Text(Image(nsImage: image)).baselineOffset(-descent)
+            }
+            var piece = Text(run.text)
+            if run.style & 4 != 0 {
+                piece = piece.font(.system(size: size * 0.92, weight: bold || (run.style & 1 != 0) ? .semibold : .regular, design: .monospaced))
+            } else if run.style & 1 != 0 {
+                piece = piece.bold()
+            }
+            if run.style & 2 != 0 { piece = piece.italic() }
+            if run.style & 8 != 0 { piece = piece.strikethrough() }
+            if run.style & 16 != 0 { piece = piece.underline() }
+            if run.style & 32 != 0 { piece = piece.font(.system(size: size * 0.72)).baselineOffset(size * 0.3) }
+            if run.style & 64 != 0 { piece = piece.font(.system(size: size * 0.72)).baselineOffset(-size * 0.14) }
+            return acc + piece
+        }
+    }
+}
+
+private struct CellImageView: View {
+    let image: TableImageView
+    let size: CGSize
+    let loadImage: ((String) async -> NSImage?)?
+    @State private var loaded: NSImage?
+
+    var body: some View {
+        Group {
+            if let loaded {
+                Image(nsImage: loaded)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Theme.track)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(Theme.line, lineWidth: 0.5)
+        )
+        .task(id: image.src) {
+            guard loaded == nil, let loadImage else { return }
+            loaded = await loadImage(image.src)
+        }
     }
 }
 

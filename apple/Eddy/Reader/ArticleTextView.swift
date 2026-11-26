@@ -203,6 +203,9 @@ struct ArticleTextView: NSViewRepresentable {
             for attachment in article.images where !attachment.isLoaded {
                 if let image = loadedImages[attachment.url] { attachment.loaded(image) }
             }
+            for table in article.tables {
+                table.loadImage = loadImage
+            }
             textView.textStorage?.setAttributedString(article.text)
             textView.updateInsets()
             hasShown = true

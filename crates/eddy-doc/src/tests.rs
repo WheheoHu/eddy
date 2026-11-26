@@ -469,3 +469,133 @@ fn a_translation_keeps_its_formulas_as_math_runs() {
         .collect();
     assert!(text.contains("花费 $5 或 $10。"), "{text}");
 }
+
+#[test]
+fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
+    let html = r#"
+        <figure class="ltx_figure">
+          <table class="ltx_tabular ltx_guessed_headers">
+            <tr><th>Before</th><th>After</th></tr>
+            <tr>
+              <td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/a.png" width="340" height="185" alt="A"></foreignObject></svg><svg class="ltx_picture" width="40" height="12"><foreignObject width="40" height="12"><span>0.24 px</span></foreignObject></svg></td>
+              <td><svg width="340" height="185"><foreignObject width="340" height="185"><img src="2611.25265v2/fig/b.png" width="340" height="185" alt="B"></foreignObject></svg></td>
+            </tr>
+          </table>
+          <figcaption>Figure 1: Comparison.</figcaption>
+        </figure>
+        <figure class="ltx_figure">
+          <svg viewBox="0 0 320 180" width="320" height="180">
+            <path d="M 0 0 L 100 100"/>
+            <foreignObject width="20" height="10" transform="matrix(1 0 0 -1 0 10)">
+              <math><semantics><msup><mi>π</mi><mrow><mo>−</mo><mn>1</mn></mrow></msup><annotation encoding="application/x-tex">\pi^{-1}</annotation></semantics></math>
+            </foreignObject>
+          </svg>
+          <figcaption>Figure 2: Diagram.</figcaption>
+        </figure>
+        <table class="ltx_equation ltx_eqn_table">
+          <tr>
+            <td class="ltx_eqn_center_padleft"></td>
+            <td class="ltx_eqn_cell"><math display="block"><semantics><mi>x</mi><annotation encoding="application/x-tex">\Phi(\bm{u})\coloneqq 1</annotation></semantics></math></td>
+            <td class="ltx_eqn_cell ltx_eqn_eqno"><span class="ltx_tag_equation">(1)</span></td>
+          </tr>
+        </table>
+        <table class="ltx_equationgroup ltx_eqn_align ltx_eqn_table">
+          <tr>
+            <td class="ltx_eqn_center_padleft"></td>
+            <td class="ltx_td ltx_eqn_cell"><math display="inline"><semantics><mi>x</mi><annotation encoding="application/x-tex">\displaystyle x_d</annotation></semantics></math></td>
+            <td class="ltx_td ltx_eqn_cell"><math display="inline"><semantics><mi>y</mi><annotation encoding="application/x-tex">\displaystyle = a</annotation></semantics></math></td>
+            <td class="ltx_eqn_center_padright"></td>
+            <td class="ltx_eqn_cell ltx_eqn_eqno">(2)</td>
+          </tr>
+          <tr>
+            <td class="ltx_eqn_center_padleft"></td>
+            <td class="ltx_td ltx_eqn_cell"><math display="inline"><semantics><mi>y</mi><annotation encoding="application/x-tex">\displaystyle y_d</annotation></semantics></math></td>
+            <td class="ltx_td ltx_eqn_cell"><math display="inline"><semantics><mi>b</mi><annotation encoding="application/x-tex">\displaystyle = b</annotation></semantics></math></td>
+            <td class="ltx_eqn_center_padright"></td>
+          </tr>
+        </table>
+        <table>
+          <tr><th>Lens</th><th>Aperture</th></tr>
+          <tr><td>Sigma</td><td>\(f/4\)</td></tr>
+        </table>
+    "#;
+    let d = html_to_document(
+        html,
+        &ConvertOptions {
+            base_url: Some("https://arxiv.org/html/2611.25265v2"),
+            title: None,
+        },
+    );
+    let images: Vec<(&str, String)> = d
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::Image { src, caption, .. } => {
+                Some((src.as_str(), eddy_model::runs_plain_text(caption)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert!(images[0].0.starts_with("data:image/svg+xml;base64,"));
+    assert_eq!(images[0].1, "Figure 2: Diagram.");
+    // Decoded SVG replaces foreignObject with readable text and drops TeX annotation.
+    let raw_svg = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        images[0]
+            .0
+            .strip_prefix("data:image/svg+xml;base64,")
+            .unwrap(),
+    )
+    .unwrap();
+    let svg_str = String::from_utf8(raw_svg).unwrap();
+    assert!(svg_str.contains("π⁻¹"), "{svg_str}");
+    assert!(!svg_str.contains("\\pi^{-1}"), "{svg_str}");
+
+    let maths: Vec<&str> = d
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::Math { tex } => Some(tex.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        maths,
+        vec![
+            r"\Phi(\bm{u})\coloneqq 1\tag*{(1)}",
+            r"\begin{aligned} \displaystyle x_d & \displaystyle = a \\ \displaystyle y_d & \displaystyle = b \end{aligned}\tag*{(2)}",
+        ]
+    );
+
+    // Figure 1's 2x2 comparison grid stays a Table with images and overlay labels.
+    let tables: Vec<_> = d
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::Table { rows } => Some(rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tables.len(), 2);
+    assert_eq!(
+        tables[0][1].cells[0].images[0].src,
+        "https://arxiv.org/html/2611.25265v2/fig/a.png"
+    );
+    assert_eq!(
+        eddy_model::runs_plain_text(&tables[0][1].cells[0].runs),
+        "0.24 px"
+    );
+    assert_eq!(
+        tables[0][1].cells[1].images[0].src,
+        "https://arxiv.org/html/2611.25265v2/fig/b.png"
+    );
+    assert!(
+        tables[1][1].cells[1]
+            .runs
+            .iter()
+            .any(|r| r.math && r.text == "f/4"),
+        "{:?}",
+        tables[1][1].cells[1].runs
+    );
+}

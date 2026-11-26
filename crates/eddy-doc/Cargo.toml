@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64 = { workspace = true }
 eddy-model = { workspace = true }
 regex = { workspace = true }
 scraper = { workspace = true }

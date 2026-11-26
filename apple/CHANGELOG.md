@@ -122,5 +122,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Articles from sites that guard their pictures against hotlinking (少数派 among them) show their images in Reader. A picture that can't be loaded is noted in the log.
 - Opening an unread article and turning to its web page straight away no longer stops in the middle of the slide. The lists used to be counted again on the main thread a moment after an article was marked read, a fifth of a second in a large library; they are now read in the background and redrawn once the slide is over. The first web page of a session no longer starts with a pause either.
 - Settings: the line between the categories and the page no longer shows the window behind the panel through it.
+- Reader: arXiv HTML papers and other scientific articles render more LaTeX formulas natively (including `\coloneqq`, `\eqqcolon`, `\mathop`, `\dots`, `\underbrace`, `\overbrace`, `\cancel`, `\hskip`, `\boldsymbol`, `\cal*` macros, and `align*`/`array` environments) instead of falling back to raw TeX.
+- Reader: tables now follow the flat two-tone design with full-width rows and dividers, a tinted header band, no trailing bottom divider, tabular digits, inline run styles and rendered math, and support for multi-panel image comparison grids (such as arXiv figures).
+- Double-clicking the empty space of any column's top bar (or the media viewer's top bar) now performs the system title-bar double-click action: filling the screen (and restoring the previous size on the next double-click) by default, or minimizing / doing nothing according to macOS Desktop & Dock settings.
 
 [Unreleased]: https://github.com/WheheoHu/eddy/commits/dev

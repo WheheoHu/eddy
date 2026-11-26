@@ -63,5 +63,6 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 - Articles stored but not published when the server stopped are ingested again.
 - Live sync no longer stacks up connections, times out and pings, and uploads waiting changes when it reconnects.
 - Images on hosts that refuse requests without a `Referer` (sspai's among them) load: a refused image is asked for once more the way a browser showing the article would.
+- arXiv HTML (LaTeXML) papers keep their figures, vector diagrams, tables, and multi-line equations: pages wrapped in `article.ltx_document` are extracted intact instead of losing tables and figures to Readability, raster images inside `<svg><foreignObject>` and standalone vector `<svg>` diagrams are extracted as figure images, multi-panel figure comparison tables keep their grid layout with images and sub-figure labels in their cells, and `ltx_eqn_table` / `ltx_equationgroup` tables convert into displayed equations with their equation numbers instead of tables or orphaned labels. Document schema goes to 15 so previously saved papers regenerate from their stored HTML.
 
 [Unreleased]: https://github.com/WheheoHu/eddy/commits/dev
