@@ -170,6 +170,68 @@ pub struct RemoteVideoJob {
     pub cache_bytes: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVideoToolchain {
+    pub ffmpeg_path: Option<String>,
+    pub ffprobe_path: Option<String>,
+    pub yt_dlp_path: Option<String>,
+    pub ffmpeg_version: Option<String>,
+    pub yt_dlp_version: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVideoStageStatus {
+    pub protocol: String,
+    pub url: String,
+    pub model: String,
+    pub key_mask: Option<String>,
+    pub key_source: String,
+    pub configured: bool,
+    pub inherited_from_stage2: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVideoStatus {
+    pub capable: bool,
+    pub has_asr: bool,
+    pub toolchain: RemoteVideoToolchain,
+    pub target_language: String,
+    pub pipeline: String,
+    pub transcript_policy: String,
+    pub chapter_concurrency: u32,
+    pub stage1: RemoteVideoStageStatus,
+    pub vlm: RemoteVideoStageStatus,
+    pub stage2: RemoteVideoStageStatus,
+    pub asr: RemoteVideoStageStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestVideoStageRequest {
+    pub role: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestVideoStageResponse {
+    pub latency_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeVideoRequest {
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVideoProbe {
+    pub video_id: String,
+    pub source_url: Option<String>,
+    pub title: String,
+    pub author: Option<String>,
+    pub duration_ms: u64,
+    pub chapters_count: u32,
+    pub manual_sub_langs: Vec<String>,
+    pub auto_sub_langs: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairRequest {
     pub code: String,
@@ -571,6 +633,34 @@ impl SyncClient {
         self.send(self.http.delete(self.url(&format!("video-jobs/{id}"))))
             .await
             .map(|_| ())
+    }
+
+    pub async fn video_status(&self) -> Result<RemoteVideoStatus> {
+        self.json(self.http.get(self.url("video/status"))).await
+    }
+
+    pub async fn test_video_stage(&self, role: &str) -> Result<TestVideoStageResponse> {
+        self.json(
+            self.http
+                .post(self.url("video/test"))
+                .timeout(Duration::from_secs(90))
+                .json(&TestVideoStageRequest {
+                    role: role.to_string(),
+                }),
+        )
+        .await
+    }
+
+    pub async fn probe_video(&self, source: &str) -> Result<RemoteVideoProbe> {
+        self.json(
+            self.http
+                .post(self.url("video/probe"))
+                .timeout(Duration::from_secs(90))
+                .json(&ProbeVideoRequest {
+                    source: source.to_string(),
+                }),
+        )
+        .await
     }
 
     /// Opens the live channel and calls `on_change` with the server cursor

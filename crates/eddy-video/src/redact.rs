@@ -32,3 +32,20 @@ pub fn redact_text(value: &str, secrets: &[&str]) -> String {
     let out = URL_QUERY_SECRET_RE.replace_all(&out, format!("${{1}}{REDACTED}"));
     AIZA_RE.replace_all(&out, REDACTED).into_owned()
 }
+
+/// Returns a display-safe masked preview of an API key (e.g. `sk-p…9f2a`),
+/// never returning the full secret. Keys of 10 characters or fewer collapse to
+/// `••••` so short tokens are not leaked.
+pub fn mask_api_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 10 {
+        return Some("••••".to_string());
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    Some(format!("{prefix}…{suffix}"))
+}

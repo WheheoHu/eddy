@@ -25,8 +25,9 @@ use eddy_model::ids::sha256_hex;
 use eddy_store::Store;
 use eddy_sync::{
     AccountInfo, AccountRequest, ConfigEntry, CreateVideoJobRequest, ErrorBody, MIN_PROTOCOL,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, PairRequest, PairResponse, PullResponse, PushResponse,
-    RawPushRequest, RejectedOp, RemoteVideoJob, RetryVideoJobRequest, SearchHit, ServerInfo,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, PairRequest, PairResponse, ProbeVideoRequest, PullResponse,
+    PushResponse, RawPushRequest, RejectedOp, RemoteVideoJob, RemoteVideoProbe, RemoteVideoStatus,
+    RetryVideoJobRequest, SearchHit, ServerInfo, TestVideoStageRequest, TestVideoStageResponse,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
@@ -263,6 +264,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/config", get(config))
         .route("/v1/config/{key}", put(put_config).delete(delete_config))
         .route("/v1/search", get(search))
+        .route("/v1/video/status", get(video_status))
+        .route("/v1/video/test", post(test_video_stage))
+        .route("/v1/video/probe", post(probe_video))
         .route(
             "/v1/video-jobs",
             get(list_video_jobs).post(create_video_job),
@@ -685,6 +689,53 @@ async fn ws(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     upgrade.on_upgrade(move |socket| live(socket, s, device))
+}
+
+async fn video_status(
+    State(s): State<Arc<AppState>>,
+    _d: Device,
+) -> Result<Json<RemoteVideoStatus>, ApiError> {
+    let state = s.clone();
+    let status = blocking(move || state.engine.server_video_remote_status()).await?;
+    Ok(Json(status))
+}
+
+async fn test_video_stage(
+    State(s): State<Arc<AppState>>,
+    _d: Device,
+    Json(req): Json<TestVideoStageRequest>,
+) -> Result<Json<TestVideoStageResponse>, ApiError> {
+    let role = eddy_core::VideoStageRole::parse_opt(&req.role).ok_or_else(|| {
+        ApiError::bad("Unknown video stage role (expected stage1, vlm, stage2, or asr).")
+    })?;
+    let latency_ms = s
+        .engine
+        .server_test_video_stage(role, None)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(TestVideoStageResponse { latency_ms }))
+}
+
+async fn probe_video(
+    State(s): State<Arc<AppState>>,
+    _d: Device,
+    Json(req): Json<ProbeVideoRequest>,
+) -> Result<Json<RemoteVideoProbe>, ApiError> {
+    let probe = s
+        .engine
+        .server_probe_video(&req.source)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(RemoteVideoProbe {
+        video_id: probe.video_id,
+        source_url: probe.source_url,
+        title: probe.title,
+        author: probe.author,
+        duration_ms: probe.duration_ms,
+        chapters_count: probe.chapters.len() as u32,
+        manual_sub_langs: probe.manual_sub_langs,
+        auto_sub_langs: probe.auto_sub_langs,
+    }))
 }
 
 async fn list_video_jobs(

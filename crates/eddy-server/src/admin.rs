@@ -22,9 +22,10 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use eddy_core::{ServerVideoConfigView, ServerVideoOverrideUpdate, VideoStageRole};
 use eddy_model::ids::sha256_hex;
 use eddy_model::now_ms;
-use eddy_sync::{AccountRequest, CreateVideoJobRequest, RemoteVideoJob};
+use eddy_sync::{AccountRequest, CreateVideoJobRequest, RemoteVideoJob, TestVideoStageResponse};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -158,6 +159,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/api/devices/{id}", delete(revoke_device))
         .route("/admin/api/refresh", post(refresh))
         .route("/admin/api/account", post(set_account))
+        .route("/admin/api/video-config", post(save_video_config))
+        .route("/admin/api/video-config/reset", post(reset_video_config))
+        .route("/admin/api/video-config/test", post(test_video_config))
         .route("/admin/api/video-jobs", post(create_video_job))
         .route("/admin/api/video-jobs/{id}/retry", post(retry_video_job))
         .route("/admin/api/video-jobs/{id}/cancel", post(cancel_video_job))
@@ -298,6 +302,7 @@ struct AccountView {
 struct VideoView {
     /// Models and tools are configured: jobs can run here.
     capable: bool,
+    config: ServerVideoConfigView,
     jobs: Vec<RemoteVideoJob>,
 }
 
@@ -332,6 +337,10 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
         .sum();
     let cursor = s.engine.server_cursor().map_err(ApiError::internal)?;
     let ops_count = s.store.count_ops_since(0).map_err(ApiError::internal)?;
+    let video_config = s
+        .engine
+        .server_video_config_view()
+        .map_err(ApiError::internal)?;
     Ok(Json(StateView {
         service: ServiceView {
             version: eddy_core::core_version(),
@@ -383,7 +392,8 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
             articles: overview.articles,
         },
         video: VideoView {
-            capable: s.engine.server_video_capable(),
+            capable: video_config.capable,
+            config: video_config,
             jobs: s.video_jobs()?,
         },
     }))
@@ -465,6 +475,54 @@ async fn set_account(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn save_video_config(
+    State(s): State<Arc<AppState>>,
+    _a: Session,
+    Json(req): Json<ServerVideoOverrideUpdate>,
+) -> Result<Json<ServerVideoConfigView>, ApiError> {
+    let view = s
+        .engine
+        .set_server_video_overrides(req)
+        .map_err(ApiError::bad)?;
+    tracing::info!("admin updated server video configuration overrides");
+    Ok(Json(view))
+}
+
+async fn reset_video_config(
+    State(s): State<Arc<AppState>>,
+    _a: Session,
+) -> Result<Json<ServerVideoConfigView>, ApiError> {
+    let view = s
+        .engine
+        .reset_server_video_overrides()
+        .map_err(ApiError::internal)?;
+    tracing::info!("admin reset all server video configuration overrides to ENV");
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct AdminTestVideoRequest {
+    role: String,
+    #[serde(default)]
+    draft: Option<ServerVideoOverrideUpdate>,
+}
+
+async fn test_video_config(
+    State(s): State<Arc<AppState>>,
+    _a: Session,
+    Json(req): Json<AdminTestVideoRequest>,
+) -> Result<Json<TestVideoStageResponse>, ApiError> {
+    let role = VideoStageRole::parse_opt(&req.role).ok_or_else(|| {
+        ApiError::bad("Unknown video stage role (expected stage1, vlm, stage2, or asr).")
+    })?;
+    let latency_ms = s
+        .engine
+        .server_test_video_stage(role, req.draft)
+        .await
+        .map_err(ApiError::bad)?;
+    Ok(Json(TestVideoStageResponse { latency_ms }))
+}
+
 async fn create_video_job(
     State(s): State<Arc<AppState>>,
     _a: Session,
@@ -472,7 +530,7 @@ async fn create_video_job(
 ) -> Result<Json<RemoteVideoJob>, ApiError> {
     if !s.engine.server_video_capable() {
         return Err(ApiError::bad(
-            "Video jobs are not set up on this server (EDDY_VIDEO_* in .env).",
+            "Video jobs are not set up on this server (configure Stage 2 via ENV or the admin page).",
         ));
     }
     Ok(Json(s.create_video_job(req)?))

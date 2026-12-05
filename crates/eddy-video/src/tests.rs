@@ -1146,3 +1146,154 @@ async fn resynthesizes_saved_plan_overview_with_new_writer_model() {
         "Explains the core architecture and goals."
     );
 }
+
+#[test]
+fn mask_api_key_never_exposes_plaintext() {
+    assert_eq!(crate::mask_api_key(""), None);
+    assert_eq!(crate::mask_api_key("   "), None);
+    assert_eq!(crate::mask_api_key("short"), Some("••••".to_string()));
+    assert_eq!(crate::mask_api_key("1234567890"), Some("••••".to_string()));
+    let secret = "sk-proj-1234567890abcdef";
+    let masked = crate::mask_api_key(secret).unwrap();
+    assert_eq!(masked, "sk-p…cdef");
+    assert!(!masked.contains("1234567890"));
+}
+
+#[test]
+fn server_video_overrides_layer_over_env_and_fallback_when_cleared() {
+    use std::collections::HashMap;
+    let env_map: HashMap<&str, &str> = HashMap::from([
+        ("EDDY_VIDEO_TARGET_LANGUAGE", "简体中文"),
+        ("EDDY_VIDEO_PIPELINE", "auto"),
+        ("EDDY_VIDEO_TRANSCRIPT_POLICY", "prefer_any_subtitles"),
+        ("EDDY_VIDEO_CHAPTER_CONCURRENCY", "3"),
+        ("EDDY_VIDEO_DEFAULT_URL", "https://env.example.com/v1"),
+        ("EDDY_VIDEO_DEFAULT_KEY", "sk-env-default-9999"),
+        ("EDDY_VIDEO_STAGE2_MODEL", "env-writer-model"),
+        ("EDDY_VIDEO_STAGE1_PROTOCOL", "gemini"),
+        (
+            "EDDY_VIDEO_STAGE1_URL",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
+        ("EDDY_VIDEO_STAGE1_MODEL", "gemini-env-flash"),
+        ("EDDY_VIDEO_STAGE1_KEY", "AIzaEnvStage1SecretKey1234"),
+        ("EDDY_VIDEO_ASR_MODEL", "qwen3-asr-flash"),
+    ]);
+    let env = crate::ServerVideoEnvSnapshot::from_lookup(|k| env_map.get(k).map(|v| (*v).into()));
+    let toolchain = crate::ToolchainStatus {
+        ffmpeg_path: Some("/usr/bin/ffmpeg".into()),
+        ffprobe_path: Some("/usr/bin/ffprobe".into()),
+        yt_dlp_path: Some("/usr/local/bin/yt-dlp".into()),
+        ffmpeg_version: Some("ffmpeg 6.1".into()),
+        yt_dlp_version: Some("2026.01.01".into()),
+    };
+
+    // Pure ENV baseline.
+    let base_view = crate::inspect_server_video_config(
+        &env,
+        &crate::ServerVideoOverrides::default(),
+        &crate::ServerVideoSecrets::default(),
+        toolchain.clone(),
+    );
+    assert!(base_view.capable);
+    assert!(base_view.has_asr);
+    assert_eq!(base_view.target_language.effective, "简体中文");
+    assert_eq!(
+        base_view.target_language.source,
+        crate::ConfigValueSource::Env
+    );
+    assert_eq!(base_view.stage2.model.effective, "env-writer-model");
+    assert_eq!(
+        base_view.stage2.url.source,
+        crate::ConfigValueSource::Inherited
+    );
+    assert_eq!(
+        base_view.stage2.key.effective_mask.as_deref(),
+        Some("sk-e…9999")
+    );
+    assert!(base_view.vlm.inherited_from_stage2);
+    assert!(!base_view.stage1.inherited_from_stage2);
+
+    // Override only Stage 2 model + Stage 2 key + language; URL stays inherited from ENV default.
+    let mut ov = crate::ServerVideoOverrides {
+        target_language: Some("English".into()),
+        ..Default::default()
+    };
+    ov.stage2.model = Some("override-writer-model".into());
+    let mut sec = crate::ServerVideoSecrets::default();
+    sec.set(
+        crate::ServerVideoKeySlot::Stage2,
+        Some("sk-ov-stage2-4321".into()),
+    );
+
+    let ov_view = crate::inspect_server_video_config(&env, &ov, &sec, toolchain.clone());
+    assert_eq!(ov_view.target_language.env.as_deref(), Some("简体中文"));
+    assert_eq!(
+        ov_view.target_language.override_value.as_deref(),
+        Some("English")
+    );
+    assert_eq!(ov_view.target_language.effective, "English");
+    assert_eq!(
+        ov_view.target_language.source,
+        crate::ConfigValueSource::Override
+    );
+    assert_eq!(
+        ov_view.stage2.model.env.as_deref(),
+        Some("env-writer-model")
+    );
+    assert_eq!(ov_view.stage2.model.effective, "override-writer-model");
+    assert_eq!(ov_view.stage2.url.effective, "https://env.example.com/v1");
+    assert_eq!(
+        ov_view.stage2.key.override_mask.as_deref(),
+        Some("sk-o…4321")
+    );
+    assert_eq!(
+        ov_view.stage2.key.source,
+        crate::ConfigValueSource::Override
+    );
+    // VLM inherits the overridden Stage 2 model and key.
+    assert!(ov_view.vlm.inherited_from_stage2);
+    assert_eq!(ov_view.vlm.model.effective, "override-writer-model");
+    // Serialized inspection view never exposes any plaintext secret.
+    let dumped = serde_json::to_string(&ov_view).unwrap();
+    for secret in [
+        "sk-env-default-9999",
+        "AIzaEnvStage1SecretKey1234",
+        "sk-ov-stage2-4321",
+    ] {
+        assert!(!dumped.contains(secret), "leaked {secret}");
+    }
+
+    // Clearing the override falls right back to ENV.
+    let update = crate::ServerVideoOverrideUpdate {
+        overrides: crate::ServerVideoOverrides::default(),
+        stage2_key: crate::KeyOverridePatch::Clear,
+        ..Default::default()
+    };
+    let cleared_sec = update.apply_secrets(&sec);
+    let runtime =
+        crate::resolve_server_video_config(&env, &update.overrides, &cleared_sec).unwrap();
+    assert_eq!(runtime.target_language, "简体中文");
+    assert_eq!(runtime.stage2.model, "env-writer-model");
+    assert_eq!(runtime.stage2.api_key, "sk-env-default-9999");
+
+    // Draft test can resolve ASR independently even when Stage 2 is unset.
+    let empty_env = crate::ServerVideoEnvSnapshot::default();
+    let mut asr_only = crate::ServerVideoOverrides::default();
+    asr_only.asr.url = Some("https://asr.example.com/v1".into());
+    asr_only.asr.model = Some("qwen3-asr-flash".into());
+    let mut asr_sec = crate::ServerVideoSecrets::default();
+    asr_sec.set(
+        crate::ServerVideoKeySlot::Asr,
+        Some("sk-asr-only-0001".into()),
+    );
+    let ep = crate::resolve_server_stage_for_test(
+        &empty_env,
+        &asr_only,
+        &asr_sec,
+        crate::VideoStageRole::Asr,
+    )
+    .unwrap();
+    assert_eq!(ep.model, "qwen3-asr-flash");
+    assert_eq!(ep.api_key, "sk-asr-only-0001");
+}

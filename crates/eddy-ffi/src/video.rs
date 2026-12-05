@@ -295,6 +295,87 @@ impl From<core::VideoProbe> for VideoProbeView {
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct ServerVideoStageView {
+    pub protocol: String,
+    pub url: String,
+    pub model: String,
+    pub key_mask: Option<String>,
+    pub key_source: String,
+    pub configured: bool,
+    pub inherited_from_stage2: bool,
+}
+
+impl From<core::RemoteVideoStageStatus> for ServerVideoStageView {
+    fn from(s: core::RemoteVideoStageStatus) -> Self {
+        ServerVideoStageView {
+            protocol: s.protocol,
+            url: s.url,
+            model: s.model,
+            key_mask: s.key_mask,
+            key_source: s.key_source,
+            configured: s.configured,
+            inherited_from_stage2: s.inherited_from_stage2,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct ServerVideoStatusView {
+    pub capable: bool,
+    pub has_asr: bool,
+    pub toolchain: VideoToolchainView,
+    pub target_language: String,
+    pub pipeline: String,
+    pub transcript_policy: String,
+    pub chapter_concurrency: u32,
+    pub stage1: ServerVideoStageView,
+    pub vlm: ServerVideoStageView,
+    pub stage2: ServerVideoStageView,
+    pub asr: ServerVideoStageView,
+}
+
+impl From<core::RemoteVideoStatus> for ServerVideoStatusView {
+    fn from(s: core::RemoteVideoStatus) -> Self {
+        ServerVideoStatusView {
+            capable: s.capable,
+            has_asr: s.has_asr,
+            toolchain: VideoToolchainView {
+                ffmpeg_path: s.toolchain.ffmpeg_path,
+                ffprobe_path: s.toolchain.ffprobe_path,
+                yt_dlp_path: s.toolchain.yt_dlp_path,
+                ffmpeg_version: s.toolchain.ffmpeg_version,
+                yt_dlp_version: s.toolchain.yt_dlp_version,
+            },
+            target_language: s.target_language,
+            pipeline: s.pipeline,
+            transcript_policy: s.transcript_policy,
+            chapter_concurrency: s.chapter_concurrency,
+            stage1: s.stage1.into(),
+            vlm: s.vlm.into(),
+            stage2: s.stage2.into(),
+            asr: s.asr.into(),
+        }
+    }
+}
+
+impl From<core::RemoteVideoProbe> for VideoProbeView {
+    fn from(p: core::RemoteVideoProbe) -> Self {
+        VideoProbeView {
+            video_id: p.video_id,
+            source_url: p.source_url,
+            local_video_path: None,
+            is_local_file: false,
+            title: p.title,
+            author: p.author,
+            duration_ms: p.duration_ms,
+            chapters_count: p.chapters_count,
+            has_manual_subs: !p.manual_sub_langs.is_empty(),
+            has_auto_subs: !p.auto_sub_langs.is_empty(),
+        }
+    }
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct StartVideoJobRequestView {
     pub source: String,
     pub target: VideoJobTargetView,
@@ -454,6 +535,18 @@ impl EddyEngine {
             .probe_video(&source, cookies_from_browser.as_deref())
             .await?
             .into())
+    }
+
+    pub async fn server_video_status(&self) -> R<Option<ServerVideoStatusView>> {
+        Ok(self.engine.server_video_status().await?.map(Into::into))
+    }
+
+    pub async fn test_server_video_stage(&self, role: VideoStageRoleView) -> R<u64> {
+        Ok(self.engine.test_server_video_stage(role.into()).await?)
+    }
+
+    pub async fn probe_server_video(&self, source: String) -> R<VideoProbeView> {
+        Ok(self.engine.probe_server_video(&source).await?.into())
     }
 
     pub async fn start_video_job(&self, request: StartVideoJobRequestView) -> R<VideoJobView> {

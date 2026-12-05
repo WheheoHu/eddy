@@ -386,3 +386,163 @@ async fn freshrss_is_set_up_refreshed_and_watched_from_the_page() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn video_config_overrides_encrypt_keys_test_drafts_and_serve_device_status() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-draft-secret-9999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "OK" } }]
+        })))
+        .mount(&llm)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-saved-secret-1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "OK" } }]
+        })))
+        .mount(&llm)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-bad-secret-7777"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_string("invalid api key sk-bad-secret-7777"),
+        )
+        .mount(&llm)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with_admin(dir.path(), PASSWORD).await;
+    let browser = Browser::new(&server);
+    browser.sign_in().await;
+
+    // 1. Draft test works BEFORE saving, and does not persist the draft.
+    let draft_res = browser
+        .post(
+            "video-config/test",
+            json!({
+                "role": "stage2",
+                "draft": {
+                    "overrides": {
+                        "stage2": {
+                            "protocol": "openai",
+                            "url": format!("{}/v1", llm.uri()),
+                            "model": "draft-model"
+                        }
+                    },
+                    "stage2_key": { "action": "set", "value": "sk-draft-secret-9999" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(draft_res.status(), StatusCode::OK);
+    let draft_body: Value = draft_res.json().await.unwrap();
+    assert!(draft_body["latency_ms"].is_u64());
+    let state_before = browser.state().await;
+    assert_eq!(
+        state_before["video"]["config"]["stage2"]["configured"],
+        false
+    );
+
+    // Error responses redact secrets.
+    let fail_res = browser
+        .post(
+            "video-config/test",
+            json!({
+                "role": "stage2",
+                "draft": {
+                    "overrides": {
+                        "stage2": {
+                            "protocol": "openai",
+                            "url": format!("{}/v1", llm.uri()),
+                            "model": "bad-model"
+                        }
+                    },
+                    "stage2_key": { "action": "set", "value": "sk-bad-secret-7777" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(fail_res.status(), StatusCode::BAD_REQUEST);
+    let fail_text = fail_res.text().await.unwrap();
+    assert!(!fail_text.contains("sk-bad-secret-7777"));
+
+    // 2. Save overrides: encrypted at rest, masked in admin state.
+    let save_res = browser
+        .post(
+            "video-config",
+            json!({
+                "overrides": {
+                    "target_language": "English",
+                    "pipeline": "local_frames_two_stage",
+                    "transcript_policy": "always_asr",
+                    "chapter_concurrency": 4,
+                    "stage2": {
+                        "protocol": "openai",
+                        "url": format!("{}/v1", llm.uri()),
+                        "model": "saved-writer"
+                    }
+                },
+                "stage2_key": { "action": "set", "value": "sk-saved-secret-1234" }
+            }),
+        )
+        .await;
+    assert_eq!(save_res.status(), StatusCode::OK);
+    let saved_view: Value = save_res.json().await.unwrap();
+    assert_eq!(saved_view["target_language"]["effective"], "English");
+    assert_eq!(saved_view["stage2"]["model"]["effective"], "saved-writer");
+    assert_eq!(saved_view["stage2"]["key"]["override_mask"], "sk-s…1234");
+    assert_eq!(saved_view["stage2"]["key"]["source"], "override");
+    assert!(!saved_view.to_string().contains("sk-saved-secret-1234"));
+
+    let secrets_file = std::fs::read_to_string(dir.path().join("secrets.json")).unwrap();
+    assert!(
+        !secrets_file.contains("sk-saved-secret-1234"),
+        "override keys are encrypted in secrets.json"
+    );
+
+    // 3. Paired device inspects server status and runs stage test through the server.
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = client(dir_a.path());
+    a.connect_server(&server.url, &server.code(), "Mac A")
+        .await
+        .unwrap();
+    let remote = a.server_video_status().await.unwrap().unwrap();
+    assert_eq!(remote.target_language, "English");
+    assert_eq!(remote.chapter_concurrency, 4);
+    assert_eq!(remote.stage2.model, "saved-writer");
+    assert_eq!(remote.stage2.key_mask.as_deref(), Some("sk-s…1234"));
+    assert_eq!(remote.stage2.key_source, "override");
+    assert!(remote.stage2.configured);
+    assert!(remote.vlm.inherited_from_stage2);
+    let latency = a
+        .test_server_video_stage(eddy_core::VideoStageRole::Stage2)
+        .await
+        .unwrap();
+    assert!(latency < 30_000);
+    // Server probe rejects local filesystem paths.
+    assert!(a.probe_server_video("/etc/passwd").await.is_err());
+
+    // 4. Reset all overrides falls back cleanly to ENV (unconfigured in this test).
+    let reset_res = browser
+        .send(reqwest::Method::POST, "video-config/reset", None)
+        .await;
+    assert_eq!(reset_res.status(), StatusCode::OK);
+    let reset_view: Value = reset_res.json().await.unwrap();
+    assert_eq!(reset_view["stage2"]["key"]["has_override"], false);
+    assert_eq!(reset_view["target_language"]["override_value"], Value::Null);
+    assert_eq!(reset_view["stage2"]["configured"], false);
+    assert!(
+        a.test_server_video_stage(eddy_core::VideoStageRole::Stage2)
+            .await
+            .is_err()
+    );
+    server.stop().await;
+}
