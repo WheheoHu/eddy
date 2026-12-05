@@ -1,5 +1,5 @@
 use eddy_model::{Entity, Hlc, Item, Locator, Op, fields};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::{Result, Store, StoreError};
@@ -82,7 +82,7 @@ impl Store {
     /// marks changes that the direct upstream (FreshRSS) still has to receive.
     pub fn record_local(&self, op: &Op, upstream_pending: bool) -> Result<()> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             apply(&tx, op, OpOrigin::Local, upstream_pending, None)?;
             tx.commit()?;
             Ok(())
@@ -104,7 +104,7 @@ impl Store {
         upstream_pending: bool,
     ) -> Result<bool> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let applied = apply(&tx, op, OpOrigin::Remote, upstream_pending, device)?;
             tx.commit()?;
             Ok(applied)
@@ -116,7 +116,10 @@ impl Store {
     /// without holding up the rest of the batch.
     pub fn apply_remote_batch(&self, device: &str, ops: &[Op]) -> Result<BatchApplied> {
         self.with(|c| {
-            let mut tx = c.transaction()?;
+            // BEGIN IMMEDIATE acquires the write lock up front so SQLite waits
+            // on busy_timeout instead of throwing SQLITE_BUSY on a deferred
+            // read-to-write lock upgrade when another connection writes concurrently.
+            let mut tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut out = BatchApplied::default();
             for op in ops {
                 let upstream_pending = op.entity == Entity::Item
@@ -163,7 +166,7 @@ impl Store {
         cursor: Option<(&str, &str)>,
     ) -> Result<Vec<RemoteApplied>> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut out = Vec::with_capacity(ops.len());
             for op in ops {
                 let known = op.entity == Entity::Item
@@ -322,7 +325,7 @@ impl Store {
     /// new server pulls ordinary FreshRSS articles from FreshRSS directly.
     pub fn reset_uploaded(&self) -> Result<()> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 &format!(
                     "UPDATE ops SET uploaded = CASE WHEN ({SKIPPABLE_REMOTE_FEED_BODY}) THEN 1 ELSE 0 END"
