@@ -253,6 +253,7 @@ struct ServiceView {
     now: i64,
     healthy: bool,
     cursor: i64,
+    ops_count: i64,
     /// Bytes on disk: database, content, search index.
     database_bytes: u64,
     content_bytes: u64,
@@ -330,6 +331,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
         .map(|m| m.len())
         .sum();
     let cursor = s.engine.server_cursor().map_err(ApiError::internal)?;
+    let ops_count = s.store.count_ops_since(0).map_err(ApiError::internal)?;
     Ok(Json(StateView {
         service: ServiceView {
             version: eddy_core::core_version(),
@@ -340,6 +342,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
             now: now_ms(),
             healthy: s.engine.server_healthy(),
             cursor,
+            ops_count,
             database_bytes,
             content_bytes: overview.content_bytes,
             index_bytes: dir_bytes(&s.data_dir.join("index")),
@@ -352,16 +355,20 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
             .into_iter()
             .map(|d| {
                 let position = s.sync_log.position(&d.id);
-                DeviceView {
-                    behind: position.map(|p| (cursor - p.cursor).max(0)),
+                let behind = position
+                    .map(|p| s.store.count_ops_since(p.cursor))
+                    .transpose()
+                    .map_err(ApiError::internal)?;
+                Ok(DeviceView {
+                    behind,
                     synced_at: position.map(|p| p.at),
                     id: d.id,
                     name: d.name,
                     created_at: d.created_at,
                     last_seen: d.last_seen,
-                }
+                })
             })
-            .collect(),
+            .collect::<Result<Vec<_>, ApiError>>()?,
         freshrss: FreshRssView {
             account: s.engine.server_account().map(|a| AccountView {
                 base_url: a.base_url,

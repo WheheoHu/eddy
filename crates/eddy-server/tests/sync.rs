@@ -423,3 +423,87 @@ async fn unauthenticated_and_tampered_requests_are_rejected() {
     assert_eq!(device.get_blob(&key).await.unwrap().unwrap().0, b"content");
     assert!(device.put_config("../etc/passwd", "x").await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_to_a_new_server_compacts_history_and_skips_plain_freshrss_bodies() {
+    let (fresh, fresh_state) = stateful_freshrss().await;
+    let first_dir = tempfile::tempdir().unwrap();
+    let first = TestServer::start(first_dir.path()).await;
+
+    // A starts standalone with FreshRSS, pairs with Server 1 (OrbStack).
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = client(dir_a.path());
+    a.configure_freshrss(&fresh.uri(), "me", "pw")
+        .await
+        .unwrap();
+    a.connect_server(&first.url, &first.code(), "Mac A")
+        .await
+        .unwrap();
+    // Server 1 has synced 3 FreshRSS articles ("Old post" starred, "New post", "Unread elsewhere").
+    assert_eq!(a.items(&ItemQuery::default()).unwrap().len(), 3);
+
+    // Mark "New post" read+finished, save a note, and record 15 progress updates on it.
+    let new_post = find(&a, "New post");
+    a.mark_read(std::slice::from_ref(&new_post.item.id))
+        .unwrap();
+    let note = a
+        .save_text(
+            Some("Switch note"),
+            "Paragraph one.\n\nParagraph two.\n\nParagraph three.",
+            eddy_core::TextFormat::Markdown,
+            None,
+        )
+        .await
+        .unwrap();
+    let note_doc = a.document(&note.item.id).await.unwrap().unwrap().document;
+    for i in 0..15usize {
+        let block = &note_doc.blocks[i % note_doc.blocks.len()].id;
+        a.record_progress(&note.item.id, block, 0, false, true)
+            .unwrap();
+    }
+    a.refresh().await.unwrap();
+    assert_eq!(a.status().unwrap().pending_uploads, 0);
+    first.stop().await;
+
+    // Switch A from Server 1 to a brand-new empty Server 2 (NAS).
+    let second_dir = tempfile::tempdir().unwrap();
+    let second = TestServer::start(second_dir.path()).await;
+    a.disconnect_server().await.unwrap();
+    a.pair_server(&second.url, &second.code(), "Mac A")
+        .await
+        .unwrap();
+
+    // Right after pairing (before syncing), verify the pending queue stayed compact:
+    // - 15 progress updates collapsed into 1 op
+    // - The 2 plain FreshRSS items' 8 remote body ops (4 each) are NOT queued for re-upload
+    // - Total pending is far smaller than raw history + all 3 feed bodies
+    let pending_before = a.status().unwrap().pending_uploads;
+    assert!(
+        pending_before < 20,
+        "expected compact pending queue, got {pending_before}"
+    );
+
+    // Sync A with Server 2; Server 2 pulls FreshRSS and merges A's state.
+    a.refresh().await.unwrap();
+    assert_eq!(a.status().unwrap().pending_uploads, 0);
+
+    // A second device B joins Server 2 and sees the complete converged state:
+    // all 3 FreshRSS articles, New post read+finished, Old post starred, and the saved note.
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = client(dir_b.path());
+    b.connect_server(&second.url, &second.code(), "Mac B")
+        .await
+        .unwrap();
+    assert_eq!(b.items(&ItemQuery::default()).unwrap().len(), 4);
+    let b_new = find(&b, "New post");
+    assert!(b_new.item.read && b_new.item.finished);
+    assert!(find(&b, "Old post").item.starred);
+    assert!(!find(&b, "Unread elsewhere").item.read);
+    let b_note = find(&b, "Switch note");
+    assert!(b.resume_point(&b_note.item.id).unwrap().is_some());
+    assert!(
+        eventually(|| !fresh_state.lock().unwrap().unread.contains(&2)).await,
+        "New post read state stays reflected in FreshRSS"
+    );
+    second.stop().await;
+}

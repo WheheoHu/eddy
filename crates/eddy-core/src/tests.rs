@@ -1881,14 +1881,15 @@ async fn progress_is_throttled_finishes_and_feeds_continue_reading() {
         .unwrap()
         .document;
     let paras = para_ids(&doc);
-    let ops = |e: &Engine| {
+    let locator_ops = |e: &Engine| -> Vec<i64> {
         e.inner
             .store
             .unuploaded_ops(10_000)
             .unwrap()
-            .iter()
+            .into_iter()
             .filter(|o| o.op.field == "locator")
-            .count()
+            .map(|o| o.seq)
+            .collect()
     };
 
     let mid = engine
@@ -1900,18 +1901,26 @@ async fn progress_is_throttled_finishes_and_feeds_continue_reading() {
         "{}",
         mid.progression
     );
+    let first = locator_ops(&engine);
+    assert_eq!(first.len(), 1);
     engine
         .record_progress(&row.item.id, &paras[paras.len() / 2 + 1], 0, false, false)
         .unwrap();
     assert_eq!(
-        ops(&engine),
-        1,
+        locator_ops(&engine),
+        first,
         "scrolling within the interval is throttled"
     );
     engine
         .record_progress(&row.item.id, &paras[paras.len() / 2 + 1], 0, false, true)
         .unwrap();
-    assert_eq!(ops(&engine), 2);
+    let forced = locator_ops(&engine);
+    assert_eq!(
+        forced.len(),
+        1,
+        "forced progress replaces the older locator op in place"
+    );
+    assert!(forced[0] > first[0]);
     let shelf = engine
         .items(&ItemQuery {
             filter: ItemFilter::ContinueReading,

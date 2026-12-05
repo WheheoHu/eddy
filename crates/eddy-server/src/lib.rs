@@ -524,13 +524,14 @@ async fn pull(
         sent: page.ops.len(),
         cursor: page.cursor,
         more: page.more,
-        head: page.head,
+        remaining: page.remaining,
     });
     Ok(Json(PullResponse {
         ops: page.ops,
         cursor: page.cursor,
         more: page.more,
         head: Some(page.head),
+        remaining: Some(page.remaining),
     }))
 }
 

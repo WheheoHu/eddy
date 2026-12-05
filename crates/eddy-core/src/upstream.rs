@@ -145,6 +145,11 @@ impl Upstream for DirectUpstream {
         // Local changes first, so upstream state already includes them.
         let push_error = self.push(inner).await.err();
         let summary = self.pull(inner, true).await?;
+        // An out-of-order client read/star op may have matched a newly ingested
+        // FreshRSS item during pull; push it back right away.
+        if inner.options.server_role && !inner.store.upstream_pending()?.is_empty() {
+            let _ = self.push(inner).await;
+        }
         if let Some(e) = push_error {
             return Err(e);
         }
@@ -629,6 +634,9 @@ impl Engine {
                 }
             };
             self.settle()?;
+            if inner.options.server_role && !inner.store.upstream_pending()?.is_empty() {
+                let _ = direct.push(inner).await;
+            }
             if page > 0 {
                 added += page;
                 if let Some(on_page) = &on_page {

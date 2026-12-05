@@ -32,7 +32,7 @@ const ARTIFACT_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// After a failed request the server counts as offline this long before
 /// interactive features (search, video jobs) try it again.
 const OFFLINE_GRACE: Duration = Duration::from_secs(60);
-const PUSH_BATCH: u32 = 500;
+const PUSH_BATCH: u32 = 2000;
 /// The most a server hands out in one page; it also cuts a page short by
 /// size.
 const PULL_BATCH: u32 = 5000;
@@ -86,6 +86,9 @@ impl HubUpstream {
                 .into_iter()
                 .flatten()
             {
+                if !inner.store.has_blob(key)? {
+                    continue;
+                }
                 if self.client.has_blob(key).await? {
                     continue;
                 }
@@ -353,6 +356,7 @@ impl Upstream for HubUpstream {
         let _progress = ProgressGuard(inner);
         let start = cursor;
         let mut pages = 0;
+        let mut downloaded = 0u64;
         // The next page downloads while this one is applied, so a long
         // catch-up is not the sum of the network's time and the database's.
         let fetch = |since: i64| {
@@ -404,16 +408,24 @@ impl Upstream for HubUpstream {
                 }
             }
             cursor = page.cursor;
+            downloaded += page.ops.len() as u64;
             pages += 1;
             if !page.more {
                 break;
             }
             // More than one page: show how far it is, and let what has
             // arrived appear instead of waiting for the end.
+            let (done, total) = match page.remaining {
+                Some(rem) => (downloaded, Some(downloaded + rem.max(0) as u64)),
+                None => (
+                    (cursor - start).max(0) as u64,
+                    page.head.map(|head| (head - start).max(0) as u64),
+                ),
+            };
             inner.set_sync_progress(Some(SyncProgress {
                 phase: SyncPhase::Downloading,
-                done: (cursor - start).max(0) as u64,
-                total: page.head.map(|head| (head - start).max(0) as u64),
+                done,
+                total,
             }));
             if pages > 1 {
                 inner.notify_changed_during_sync();

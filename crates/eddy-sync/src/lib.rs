@@ -219,6 +219,9 @@ pub struct PullResponse {
     /// go. Older servers do not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<i64>,
+    /// Live (compacted) ops remaining after `cursor`. Older servers do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<i64>,
 }
 
 /// A push as the server reads it: ops it cannot parse (from a newer client)
@@ -238,6 +241,8 @@ pub struct PulledPage {
     pub skipped: u32,
     /// The newest change the server has, when it says.
     pub head: Option<i64>,
+    /// Live ops remaining after `cursor`, when the server reports it.
+    pub remaining: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +252,8 @@ struct RawPullResponse {
     more: bool,
     #[serde(default)]
     head: Option<i64>,
+    #[serde(default)]
+    remaining: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -418,6 +425,7 @@ impl SyncClient {
             cursor: raw.cursor,
             more: raw.more,
             head: raw.head,
+            remaining: raw.remaining,
         })
     }
 
