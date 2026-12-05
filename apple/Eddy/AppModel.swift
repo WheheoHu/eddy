@@ -334,6 +334,8 @@ final class AppModel {
     var activeExport: ActiveExportState?
     var videoJobs: [VideoJobView] = []
     var serverVideoCapable = false
+    var serverVideoStatus: ServerVideoStatusView?
+    var serverAdminURL: URL?
     var showingVideoJobs = false
     private var completedJobIDs: Set<String> = []
     private var videoJobsRefreshTask: Task<Void, Never>?
@@ -1374,9 +1376,24 @@ final class AppModel {
     func refreshServerCapability() async {
         guard let engine, status?.mode == .server else {
             serverVideoCapable = false
+            serverVideoStatus = nil
+            serverAdminURL = nil
             return
         }
-        serverVideoCapable = (try? await engine.serverStatus())?.videoCapable ?? false
+        let srvStatus = try? await engine.serverStatus()
+        if let base = srvStatus?.url.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+            let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+            serverAdminURL = URL(string: "\(trimmed)/admin")
+        } else {
+            serverAdminURL = nil
+        }
+        if let videoStatus = (try? await engine.serverVideoStatus()) ?? nil {
+            serverVideoStatus = videoStatus
+            serverVideoCapable = videoStatus.capable
+        } else {
+            serverVideoStatus = nil
+            serverVideoCapable = srvStatus?.videoCapable ?? false
+        }
     }
 
     func scheduleVideoJobsRefresh() {

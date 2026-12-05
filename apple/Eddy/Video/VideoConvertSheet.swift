@@ -20,6 +20,7 @@ struct VideoConvertSheet: View {
     @State private var probeError: String?
     @State private var pickingFile = false
     @State private var probeTask: Task<Void, Never>?
+    @State private var capabilityLoaded = false
 
     private var isLocalFile: Bool {
         !source.isEmpty && isVideoFile(path: source) && FileManager.default.fileExists(atPath: source)
@@ -39,7 +40,9 @@ struct VideoConvertSheet: View {
                     TextField("https://www.youtube.com/watch?v=… or local video path", text: $source)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: source) { _, newValue in
-                            scheduleProbe(newValue)
+                            if capabilityLoaded {
+                                scheduleProbe(newValue)
+                            }
                         }
                     Button("Choose File…") { pickingFile = true }
                 }
@@ -56,6 +59,11 @@ struct VideoConvertSheet: View {
                         Text("This Mac").tag(VideoJobTargetView.local)
                     }
                     .pickerStyle(.radioGroup)
+                    .onChange(of: target) { _, _ in
+                        if !source.isEmpty {
+                            scheduleProbe(source)
+                        }
+                    }
                 } else {
                     LabeledContent("Run on", value: isLocalFile ? "This Mac (local hardware decode)" : "This Mac")
                 }
@@ -198,9 +206,10 @@ struct VideoConvertSheet: View {
             if canRunOnServer {
                 target = .server
             }
-        }
-        if !source.isEmpty {
-            scheduleProbe(source)
+            capabilityLoaded = true
+            if !source.isEmpty {
+                scheduleProbe(source)
+            }
         }
     }
 
@@ -223,16 +232,23 @@ struct VideoConvertSheet: View {
         }
         probing = true
         probeError = nil
-        let cookies = (useCookies && !isLocalFile) ? cookieBrowser : nil
+        let useServerProbe = !isLocalFile && canRunOnServer && target == .server
+        let cookies = (!useServerProbe && useCookies && !isLocalFile) ? cookieBrowser : nil
+        let serverHasAsr = model.serverVideoStatus?.hasAsr == true
         probeTask = Task {
             try? await Task.sleep(for: .milliseconds(350))
             if Task.isCancelled { return }
             do {
-                let result = try await model.engine?.probeVideo(source: trimmed, cookiesFromBrowser: cookies)
+                let result: VideoProbeView? = if useServerProbe {
+                    try await model.engine?.probeServerVideo(source: trimmed)
+                } else {
+                    try await model.engine?.probeVideo(source: trimmed, cookiesFromBrowser: cookies)
+                }
                 if Task.isCancelled { return }
                 probe = result
-                // Default to ASR when no manual subtitles exist and ASR key is configured
-                if let result, !result.hasManualSubs, model.engine?.hasVideoStageKey(role: .asr) == true {
+                // Default to ASR when no manual subtitles exist and ASR is configured on the active runner
+                let hasAsr = useServerProbe ? serverHasAsr : (model.engine?.hasVideoStageKey(role: .asr) == true)
+                if let result, !result.hasManualSubs, hasAsr {
                     transcriptPolicy = .alwaysAsr
                 }
             } catch {

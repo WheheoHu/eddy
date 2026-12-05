@@ -24,10 +24,14 @@ pub use pipeline::{
     ProgressCallback, dir_size_bytes, inspect_job_checkpoints, prepare_job_dir_for_retry,
     run_video_pipeline,
 };
-pub use redact::{REDACTED, redact_text};
+pub use redact::{REDACTED, mask_api_key, redact_text};
 pub use settings::{
-    ProtocolKind, ResolvedProtocol, RuntimeVideoConfig, StageEndpoint, StageEndpointSettings,
-    TranscriptPolicy, VideoPipelineMode, VideoSettings, VideoStageRole,
+    ConfigValueSource, FieldInspection, KeyInspection, KeyOverridePatch, ProtocolKind,
+    ResolvedProtocol, RuntimeVideoConfig, ServerStageEnv, ServerStageOverride,
+    ServerVideoConfigView, ServerVideoEnvSnapshot, ServerVideoKeySlot, ServerVideoOverrideUpdate,
+    ServerVideoOverrides, ServerVideoSecrets, StageEndpoint, StageEndpointSettings,
+    StageInspection, TranscriptPolicy, VideoPipelineMode, VideoSettings, VideoStageRole,
+    inspect_server_video_config, resolve_server_stage_for_test, resolve_server_video_config,
 };
 pub use toolchain::{ToolchainStatus, detect_toolchain, is_video_file_path, is_video_url};
 

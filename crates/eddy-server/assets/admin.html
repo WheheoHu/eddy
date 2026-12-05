@@ -83,6 +83,22 @@ td.empty { text-align: left; white-space: normal; }
 details { margin-top: 12px; }
 summary { cursor: pointer; color: var(--muted); }
 details .row { margin-top: 10px; }
+.stage-box {
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-top: 12px;
+  background: var(--bg);
+}
+.stage-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.stage-head h3 { font-size: 14px; margin: 0; }
+.field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px 12px; }
+.field-col { display: grid; gap: 4px; align-content: start; min-width: 0; }
+.field-col label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.env-hint { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.env-hint code { font-size: 11px; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+button.mini { font-size: 12px; padding: 2px 8px; border-radius: 6px; }
+.test-note { font-size: 13px; margin-top: 8px; overflow-wrap: anywhere; }
+.test-note.good { color: var(--good); }
+.test-note.bad { color: var(--bad); }
+.config-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 #toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: calc(100vw - 32px);
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; display: none;
@@ -176,17 +192,81 @@ details .row { margin-top: 10px; }
         <h2 id="h-video">Video to Book</h2>
         <span id="video-pill" class="pill"></span>
       </div>
+      <dl id="video-facts" class="facts" style="margin-bottom:12px"></dl>
       <form id="video-form" class="row">
         <label>Video link <input id="video-url" type="url" placeholder="https://www.youtube.com/watch?v=…" required></label>
         <button class="primary" type="submit">Convert</button>
       </form>
-      <p id="video-note" class="muted small" hidden>Video jobs are not set up on this server. Set <code>EDDY_VIDEO_STAGE2_*</code> in <code>.env</code> and restart it.</p>
+      <p id="video-note" class="muted small" hidden>Video jobs are not set up on this server. Set <code>EDDY_VIDEO_STAGE2_*</code> in <code>.env</code> or configure Stage 2 overrides below.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Video</th><th>Status</th><th>Updated</th><th></th></tr></thead>
           <tbody id="jobs"></tbody>
         </table>
       </div>
+      <details id="video-config-details">
+        <summary id="video-config-summary">Configuration &amp; Stage Testing (ENV / Overrides)</summary>
+        <form id="video-config-form">
+          <p class="muted small" style="margin:10px 0 0">Leave any field blank (or choose <em>Inherit ENV</em>) to fall back to the container's <code>EDDY_VIDEO_*</code> environment variables. API keys are stored encrypted and never returned in plaintext. Clicking <strong>Test</strong> tests your current form values before saving.</p>
+
+          <div class="stage-box">
+            <div class="stage-head">
+              <h3>Defaults &amp; Shared Endpoint</h3>
+              <span class="grow"></span>
+              <span id="vc-dirty-pill" class="pill warn" hidden>Unsaved changes</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-col">
+                <label>Book language <input id="vc-lang" type="text" placeholder="Inherit ENV (简体中文)"></label>
+                <div id="vc-lang-hint" class="env-hint"></div>
+              </div>
+              <div class="field-col">
+                <label>Visual pipeline
+                  <select id="vc-pipeline">
+                    <option value="">Inherit ENV</option>
+                    <option value="auto">Automatic</option>
+                    <option value="gemini_two_stage">Gemini Native Video + HD Capture</option>
+                    <option value="local_frames_two_stage">Local Scene Detection + VLM</option>
+                  </select>
+                </label>
+                <div id="vc-pipeline-hint" class="env-hint"></div>
+              </div>
+              <div class="field-col">
+                <label>Transcript policy
+                  <select id="vc-policy">
+                    <option value="">Inherit ENV</option>
+                    <option value="prefer_any_subtitles">Prefer Any Subtitles, Fallback to ASR</option>
+                    <option value="prefer_manual_subtitles">Prefer Manual Subtitles Only</option>
+                    <option value="always_asr">Always Run ASR</option>
+                  </select>
+                </label>
+                <div id="vc-policy-hint" class="env-hint"></div>
+              </div>
+              <div class="field-col">
+                <label>Concurrent chapters <input id="vc-conc" type="number" min="1" max="6" placeholder="Inherit ENV (2)"></label>
+                <div id="vc-conc-hint" class="env-hint"></div>
+              </div>
+              <div class="field-col">
+                <label>Default API URL <input id="vc-def-url" type="url" placeholder="Inherit ENV"></label>
+                <div id="vc-def-url-hint" class="env-hint"></div>
+              </div>
+              <div class="field-col">
+                <label>Default API Key <input id="vc-def-key" type="password" autocomplete="new-password" placeholder="Keep current"></label>
+                <div id="vc-def-key-hint" class="env-hint"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="vc-stages"></div>
+
+          <div class="config-actions">
+            <button id="vc-save" class="primary" type="submit">Save Overrides</button>
+            <button id="vc-discard" type="button" disabled>Discard Unsaved</button>
+            <span class="grow"></span>
+            <button id="vc-reset-all" class="danger" type="button">Reset All to ENV</button>
+          </div>
+        </form>
+      </details>
     </section>
   </div>
 </main>
@@ -199,6 +279,17 @@ let state = null;
 let timer = null;
 let lastOk = 0;
 let codeExpires = 0;
+let videoFormInitialized = false;
+let videoFormDirty = false;
+let videoDetailsAutoOpened = false;
+const clearedKeySlots = new Set();
+
+const VIDEO_STAGES = [
+  { key: "stage1", title: "Stage 1A — Gemini Video Planner", envPrefix: "EDDY_VIDEO_STAGE1", note: "Blank inherits Stage 2" },
+  { key: "vlm", title: "Stage 1B — Vision Model / VLM", envPrefix: "EDDY_VIDEO_VLM", note: "Blank inherits Stage 2" },
+  { key: "stage2", title: "Stage 2 — Chapter Writer (Required)", envPrefix: "EDDY_VIDEO_STAGE2", note: "Blank inherits Default URL/Key" },
+  { key: "asr", title: "Speech Recognition (ASR, Optional)", envPrefix: "EDDY_VIDEO_ASR", note: "Blank inherits Default URL/Key" },
+];
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -330,12 +421,237 @@ function render() {
   if (!f.account) $("account-details").open = true;
 
   const v = s.video;
+  const vc = v.config;
   pill($("video-pill"), v.capable ? "good" : "", v.capable ? "Ready" : "Not set up");
+  facts($("video-facts"), [
+    ["ffmpeg", vc.toolchain.ffmpeg_version || vc.toolchain.ffmpeg_path || "Not found"],
+    ["yt-dlp", vc.toolchain.yt_dlp_version || vc.toolchain.yt_dlp_path || "Not found"],
+    ["ASR", vc.has_asr ? "Configured" : "Not set"],
+    ["Language", vc.target_language.effective + " (" + vc.target_language.source + ")"],
+  ]);
   $("video-form").hidden = !v.capable;
   $("video-note").hidden = v.capable;
+  if (!videoDetailsAutoOpened && !v.capable) {
+    $("video-config-details").open = true;
+    videoDetailsAutoOpened = true;
+  }
+  renderVideoConfig(vc, !videoFormInitialized);
   const jobs = $("jobs");
   jobs.replaceChildren(...v.jobs.map((j) => jobRow(j, now)));
   if (!v.jobs.length) jobs.append(el("tr", null, el("td", { colspan: "4", class: "empty" }, "No video jobs.")));
+}
+
+function ensureStageBoxes() {
+  const host = $("vc-stages");
+  if (host.childElementCount > 0) return;
+  for (const st of VIDEO_STAGES) {
+    const k = st.key;
+    const box = el("div", { class: "stage-box", id: "vc-box-" + k },
+      el("div", { class: "stage-head" },
+        el("h3", null, st.title),
+        el("span", { class: "pill", id: "vc-pill-" + k }),
+        el("span", { class: "grow" }),
+        el("button", { type: "button", class: "mini", id: "vc-test-" + k, onclick: () => testStage(k) }, "Test"),
+        el("button", { type: "button", class: "mini", id: "vc-reset-" + k, onclick: () => clearStageDraft(k) }, "Use ENV"),
+      ),
+      el("div", { class: "field-grid" },
+        el("div", { class: "field-col" },
+          el("label", null, "Protocol",
+            el("select", { id: "vc-" + k + "-proto" },
+              el("option", { value: "" }, "Inherit ENV"),
+              el("option", { value: "auto" }, "Automatic"),
+              el("option", { value: "openai" }, "OpenAI (/v1)"),
+              el("option", { value: "gemini" }, "Gemini (/v1beta)"),
+            ),
+          ),
+          el("div", { class: "env-hint", id: "vc-" + k + "-proto-hint" }),
+        ),
+        el("div", { class: "field-col" },
+          el("label", null, "API URL", el("input", { id: "vc-" + k + "-url", type: "url", placeholder: st.note })),
+          el("div", { class: "env-hint", id: "vc-" + k + "-url-hint" }),
+        ),
+        el("div", { class: "field-col" },
+          el("label", null, "Model", el("input", { id: "vc-" + k + "-model", type: "text", placeholder: st.note })),
+          el("div", { class: "env-hint", id: "vc-" + k + "-model-hint" }),
+        ),
+        el("div", { class: "field-col" },
+          el("label", null, "API Key", el("input", { id: "vc-" + k + "-key", type: "password", autocomplete: "new-password", placeholder: "Keep current" })),
+          el("div", { class: "env-hint", id: "vc-" + k + "-key-hint" }),
+        ),
+      ),
+      el("div", { class: "test-note muted", id: "vc-note-" + k, hidden: true }),
+    );
+    host.append(box);
+  }
+}
+
+function setDirty(dirty) {
+  videoFormDirty = dirty;
+  $("vc-dirty-pill").hidden = !dirty;
+  $("vc-discard").disabled = !dirty;
+}
+
+function fieldHint(node, info, inputId) {
+  const parts = [
+    "ENV: ",
+    el("code", null, info.env || "(not set)"),
+    " · Active: ",
+    el("code", null, info.effective || "(unset)"),
+    " (" + info.source + ")",
+  ];
+  if (info.override_value != null) {
+    parts.push(el("button", {
+      type: "button",
+      class: "mini",
+      onclick: () => {
+        $(inputId).value = "";
+        setDirty(true);
+      },
+    }, "Clear override"));
+  }
+  node.replaceChildren(...parts);
+}
+
+function keyHint(node, info, slot, inputId) {
+  const envLabel = info.has_env ? (info.env_mask || "set") : "(not set)";
+  const parts = ["ENV: ", el("code", null, envLabel)];
+  if (clearedKeySlots.has(slot)) {
+    parts.push(" · Will clear override on save");
+  } else if (info.has_override) {
+    parts.push(" · Override: ", el("code", null, info.override_mask || "set"));
+    parts.push(el("button", {
+      type: "button",
+      class: "mini",
+      onclick: () => {
+        clearedKeySlots.add(slot);
+        $(inputId).value = "";
+        setDirty(true);
+        if (state) renderVideoConfig(state.video.config, false);
+      },
+    }, "Clear key override"));
+  } else if (info.effective_mask) {
+    parts.push(" · Active: ", el("code", null, info.effective_mask), " (" + info.source + ")");
+  }
+  node.replaceChildren(...parts);
+  const input = $(inputId);
+  if (clearedKeySlots.has(slot)) input.placeholder = "Cleared — will fall back to ENV";
+  else if (info.has_override) input.placeholder = "Overridden (" + (info.override_mask || "set") + ")";
+  else if (info.has_env) input.placeholder = "ENV (" + (info.env_mask || "set") + ")";
+  else input.placeholder = "Enter override key";
+}
+
+function renderVideoConfig(vc, populateInputs) {
+  ensureStageBoxes();
+  if (populateInputs) {
+    clearedKeySlots.clear();
+    $("vc-lang").value = vc.target_language.override_value || "";
+    $("vc-pipeline").value = vc.pipeline.override_value || "";
+    $("vc-policy").value = vc.transcript_policy.override_value || "";
+    $("vc-conc").value = vc.chapter_concurrency.override_value || "";
+    $("vc-def-url").value = vc.default_url.override_value || "";
+    $("vc-def-key").value = "";
+    for (const st of VIDEO_STAGES) {
+      const k = st.key;
+      const info = vc[k];
+      $("vc-" + k + "-proto").value = info.protocol.override_value || "";
+      $("vc-" + k + "-url").value = info.url.override_value || "";
+      $("vc-" + k + "-model").value = info.model.override_value || "";
+      $("vc-" + k + "-key").value = "";
+    }
+    videoFormInitialized = true;
+    setDirty(false);
+  }
+  fieldHint($("vc-lang-hint"), vc.target_language, "vc-lang");
+  fieldHint($("vc-pipeline-hint"), vc.pipeline, "vc-pipeline");
+  fieldHint($("vc-policy-hint"), vc.transcript_policy, "vc-policy");
+  fieldHint($("vc-conc-hint"), vc.chapter_concurrency, "vc-conc");
+  fieldHint($("vc-def-url-hint"), vc.default_url, "vc-def-url");
+  keyHint($("vc-def-key-hint"), vc.default_key, "default", "vc-def-key");
+  for (const st of VIDEO_STAGES) {
+    const k = st.key;
+    const info = vc[k];
+    const hasOverride = info.protocol.override_value != null
+      || info.url.override_value != null
+      || info.model.override_value != null
+      || info.key.has_override;
+    const badge = $("vc-pill-" + k);
+    if (!info.configured) pill(badge, "", "Not set");
+    else if (hasOverride) pill(badge, "good", "Override");
+    else if (info.inherited_from_stage2) pill(badge, "good", "Inherited from Stage 2");
+    else pill(badge, "good", "ENV");
+    fieldHint($("vc-" + k + "-proto-hint"), info.protocol, "vc-" + k + "-proto");
+    fieldHint($("vc-" + k + "-url-hint"), info.url, "vc-" + k + "-url");
+    fieldHint($("vc-" + k + "-model-hint"), info.model, "vc-" + k + "-model");
+    keyHint($("vc-" + k + "-key-hint"), info.key, k, "vc-" + k + "-key");
+  }
+}
+
+function keyPatchFor(slot, inputId) {
+  const val = $(inputId).value.trim();
+  if (val) return { action: "set", value: val };
+  if (clearedKeySlots.has(slot)) return { action: "clear" };
+  return { action: "keep" };
+}
+
+function collectVideoDraft() {
+  const optStr = (id) => {
+    const v = $(id).value.trim();
+    return v ? v : null;
+  };
+  const concRaw = $("vc-conc").value.trim();
+  const conc = concRaw ? Number(concRaw) : null;
+  const stageOv = (k) => ({
+    protocol: optStr("vc-" + k + "-proto"),
+    url: optStr("vc-" + k + "-url"),
+    model: optStr("vc-" + k + "-model"),
+  });
+  return {
+    overrides: {
+      target_language: optStr("vc-lang"),
+      pipeline: optStr("vc-pipeline"),
+      transcript_policy: optStr("vc-policy"),
+      chapter_concurrency: Number.isFinite(conc) ? conc : null,
+      default_url: optStr("vc-def-url"),
+      stage1: stageOv("stage1"),
+      vlm: stageOv("vlm"),
+      stage2: stageOv("stage2"),
+      asr: stageOv("asr"),
+    },
+    default_key: keyPatchFor("default", "vc-def-key"),
+    stage1_key: keyPatchFor("stage1", "vc-stage1-key"),
+    vlm_key: keyPatchFor("vlm", "vc-vlm-key"),
+    stage2_key: keyPatchFor("stage2", "vc-stage2-key"),
+    asr_key: keyPatchFor("asr", "vc-asr-key"),
+  };
+}
+
+function clearStageDraft(k) {
+  $("vc-" + k + "-proto").value = "";
+  $("vc-" + k + "-url").value = "";
+  $("vc-" + k + "-model").value = "";
+  $("vc-" + k + "-key").value = "";
+  clearedKeySlots.add(k);
+  setDirty(true);
+  if (state) renderVideoConfig(state.video.config, false);
+}
+
+async function testStage(role) {
+  const btn = $("vc-test-" + role);
+  const note = $("vc-note-" + role);
+  btn.disabled = true;
+  note.hidden = false;
+  note.className = "test-note muted";
+  note.textContent = "Testing…";
+  try {
+    const res = await api("POST", "video-config/test", { role, draft: collectVideoDraft() });
+    note.className = "test-note good";
+    note.textContent = "Connected (" + res.latency_ms + " ms)";
+  } catch (e) {
+    note.className = "test-note bad";
+    note.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 const JOB_STATUS = {
@@ -399,6 +715,10 @@ function schedule() {
 function showLogin() {
   clearTimeout(timer);
   state = null;
+  videoFormInitialized = false;
+  videoFormDirty = false;
+  videoDetailsAutoOpened = false;
+  clearedKeySlots.clear();
   $("app").hidden = true;
   $("login").hidden = false;
   $("code-box").hidden = true;
@@ -492,6 +812,37 @@ $("video-form").addEventListener("submit", (e) => {
     await api("POST", "video-jobs", { source: $("video-url").value.trim() });
     $("video-url").value = "";
   }, "Video queued.");
+});
+
+$("video-config-form").addEventListener("input", (e) => {
+  const id = e.target && e.target.id;
+  if (id === "vc-def-key") clearedKeySlots.delete("default");
+  else if (id && id.endsWith("-key")) clearedKeySlots.delete(id.slice(3, -4));
+  setDirty(true);
+});
+
+$("video-config-form").addEventListener("change", () => setDirty(true));
+
+$("video-config-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  act(async () => {
+    const updated = await api("POST", "video-config", collectVideoDraft());
+    if (state) state.video.config = updated;
+    renderVideoConfig(updated, true);
+  }, "Video configuration overrides saved.");
+});
+
+$("vc-discard").addEventListener("click", () => {
+  if (state) renderVideoConfig(state.video.config, true);
+});
+
+$("vc-reset-all").addEventListener("click", () => {
+  if (!confirm("Reset all server Video-to-Book overrides and fall back to container ENV variables?")) return;
+  act(async () => {
+    const updated = await api("POST", "video-config/reset");
+    if (state) state.video.config = updated;
+    renderVideoConfig(updated, true);
+  }, "Video configuration reset to ENV.");
 });
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("app").hidden) load(); });

@@ -41,8 +41,23 @@ struct VideoSettingsPage: View {
     @State private var asrNote = ""
 
     @State private var toolchain: VideoToolchainView?
+    @State private var targetTab: TargetTab = .local
+    @State private var userPickedTab = false
+    @State private var checkingServer = false
+    @State private var serverStage1Testing = false
+    @State private var serverStage1Note = ""
+    @State private var serverVlmTesting = false
+    @State private var serverVlmNote = ""
+    @State private var serverStage2Testing = false
+    @State private var serverStage2Note = ""
+    @State private var serverAsrTesting = false
+    @State private var serverAsrNote = ""
     @State private var loaded = false
     @FocusState private var focus: Field?
+
+    private enum TargetTab: Hashable {
+        case server, local
+    }
 
     private enum Field: Hashable {
         case targetLanguage, ffmpegPath, ytDlpPath
@@ -52,14 +67,60 @@ struct VideoSettingsPage: View {
         case asrURL, asrModel, asrKey
     }
 
+    private var isServerMode: Bool {
+        model.status?.mode == .server
+    }
+
     var body: some View {
         Form {
-            toolchainSection
-            generalSection
-            stage1Section
-            vlmSection
-            stage2Section
-            asrSection
+            if isServerMode {
+                targetSection
+            }
+            if isServerMode && targetTab == .server {
+                serverToolchainSection
+                if let sv = model.serverVideoStatus {
+                    serverDefaultsSection(sv)
+                    serverStageSection(
+                        title: "Stage 1A — Gemini Video Planner",
+                        footer: "Configured via EDDY_VIDEO_STAGE1_* or overridden on the server admin page.",
+                        role: .stage1,
+                        stage: sv.stage1,
+                        testing: $serverStage1Testing,
+                        note: $serverStage1Note
+                    )
+                    serverStageSection(
+                        title: "Stage 1B — Vision Model / VLM",
+                        footer: "Configured via EDDY_VIDEO_VLM_* or overridden on the server admin page.",
+                        role: .vlm,
+                        stage: sv.vlm,
+                        testing: $serverVlmTesting,
+                        note: $serverVlmNote
+                    )
+                    serverStageSection(
+                        title: "Stage 2 — Chapter Writer",
+                        footer: "Configured via EDDY_VIDEO_STAGE2_* or overridden on the server admin page.",
+                        role: .stage2,
+                        stage: sv.stage2,
+                        testing: $serverStage2Testing,
+                        note: $serverStage2Note
+                    )
+                    serverStageSection(
+                        title: "Speech Recognition (ASR)",
+                        footer: "Configured via EDDY_VIDEO_ASR_* or overridden on the server admin page.",
+                        role: .asr,
+                        stage: sv.asr,
+                        testing: $serverAsrTesting,
+                        note: $serverAsrNote
+                    )
+                }
+            } else {
+                toolchainSection
+                generalSection
+                stage1Section
+                vlmSection
+                stage2Section
+                asrSection
+            }
         }
         .onSubmit {
             commitPendingKeys()
@@ -95,6 +156,128 @@ struct VideoSettingsPage: View {
         }
     }
 
+    private var targetSection: some View {
+        Section {
+            SettingsChoice("Inspect & test", selection: Binding(
+                get: { targetTab },
+                set: {
+                    userPickedTab = true
+                    targetTab = $0
+                }
+            ), options: [
+                (TargetTab.server, String(localized: "Eddy Server")),
+                (TargetTab.local, String(localized: "This Mac")),
+            ])
+        } footer: {
+            Text(targetTab == .server
+                ? "Online video links can run in the background on Eddy Server. Edit server overrides and API keys on the server's /admin page."
+                : "Local video files always run on This Mac using hardware-accelerated decoding, and this configuration also serves as offline fallback.")
+                .foregroundStyle(Theme.text2)
+        }
+    }
+
+    private var serverToolchainSection: some View {
+        Section {
+            if let sv = model.serverVideoStatus {
+                LabeledContent("Eddy Server offload") {
+                    StatusValue(
+                        text: sv.capable ? String(localized: "Ready") : String(localized: "Not configured (set Stage 2 on server)"),
+                        good: sv.capable
+                    )
+                }
+                LabeledContent("Server ffmpeg") {
+                    if let ver = sv.toolchain.ffmpegVersion ?? sv.toolchain.ffmpegPath {
+                        StatusValue(text: ver, good: true)
+                    } else {
+                        StatusValue(text: String(localized: "Not found on server"), good: false)
+                    }
+                }
+                LabeledContent("Server yt-dlp") {
+                    if let ver = sv.toolchain.ytDlpVersion ?? sv.toolchain.ytDlpPath {
+                        StatusValue(text: ver, good: true)
+                    } else {
+                        StatusValue(text: String(localized: "Not found on server"), good: false)
+                    }
+                }
+                LabeledContent("Server ASR") {
+                    StatusValue(
+                        text: sv.hasAsr ? String(localized: "Configured") : String(localized: "Not set"),
+                        good: sv.hasAsr
+                    )
+                }
+            } else {
+                LabeledContent("Eddy Server offload") {
+                    StatusValue(
+                        text: model.serverVideoCapable
+                            ? String(localized: "Ready (update eddy-server to inspect details & test)")
+                            : String(localized: "Unavailable (server offline or needs update)"),
+                        good: model.serverVideoCapable
+                    )
+                }
+            }
+            HStack(spacing: 10) {
+                Button("Re-check Server") {
+                    Task { await refreshServerStatus() }
+                }
+                .disabled(checkingServer)
+                if checkingServer { ProgressView().controlSize(.small) }
+                if let adminURL = model.serverAdminURL {
+                    Button("Open Server Admin") {
+                        NSWorkspace.shared.open(adminURL)
+                    }
+                }
+            }
+        } header: {
+            Text("Server Toolchain")
+        } footer: {
+            Text("Toolchain checks and stage tests in this tab run on your paired Eddy Server. API keys stay on the server and are never sent to this Mac.")
+                .foregroundStyle(Theme.text2)
+        }
+    }
+
+    private func serverDefaultsSection(_ sv: ServerVideoStatusView) -> some View {
+        Section {
+            LabeledContent("Visual pipeline", value: pipelineDisplayName(sv.pipeline))
+            LabeledContent("Transcript policy", value: policyDisplayName(sv.transcriptPolicy))
+            LabeledContent("Book language", value: sv.targetLanguage)
+            LabeledContent("Concurrent chapters", value: "\(sv.chapterConcurrency)")
+        } header: {
+            Text("Server Defaults")
+        }
+    }
+
+    private func serverStageSection(
+        title: LocalizedStringKey,
+        footer: LocalizedStringKey,
+        role: VideoStageRoleView,
+        stage: ServerVideoStageView,
+        testing: Binding<Bool>,
+        note: Binding<String>
+    ) -> some View {
+        Section {
+            LabeledContent("Status") {
+                StatusValue(
+                    text: stage.configured
+                        ? (stage.inheritedFromStage2 ? String(localized: "Inherited from Stage 2") : String(localized: "Configured"))
+                        : String(localized: "Not configured"),
+                    good: stage.configured
+                )
+            }
+            LabeledContent("Protocol", value: protocolDisplayName(stage.protocol))
+            LabeledContent("API URL", value: stage.url.isEmpty ? "—" : stage.url)
+            LabeledContent("Model", value: stage.model.isEmpty ? "—" : stage.model)
+            LabeledContent("API key", value: keyDisplayValue(stage))
+            testRow(testing: testing.wrappedValue, note: note.wrappedValue, disabled: !stage.configured) {
+                await runServerTest(role: role, testing: testing, note: note)
+            }
+        } header: {
+            Text(title)
+        } footer: {
+            Text(footer)
+                .foregroundStyle(Theme.text2)
+        }
+    }
+
     private var toolchainSection: some View {
         Section {
             LabeledContent("ffmpeg") {
@@ -113,8 +296,8 @@ struct VideoSettingsPage: View {
             }
             if model.status?.mode == .server {
                 LabeledContent("Eddy Server offload") {
-                    Text(model.serverVideoCapable ? "Ready (configured via server .env)" : "Off (server .env not configured)")
-                        .foregroundStyle(.secondary)
+                    Text(model.serverVideoCapable ? "Ready (configured on server)" : "Off (not configured on server)")
+                        .foregroundStyle(Theme.text2)
                 }
             }
             SettingsField("Custom ffmpeg path (optional)", text: $ffmpegPath, prompt: Text("/opt/homebrew/bin/ffmpeg"))
@@ -296,8 +479,73 @@ struct VideoSettingsPage: View {
         asrModel = vs.asr.model
 
         refreshToolchain()
-        Task { await model.refreshServerCapability() }
+        if isServerMode && !userPickedTab && (model.serverVideoCapable || model.serverVideoStatus != nil) {
+            targetTab = .server
+        }
+        Task { await refreshServerStatus() }
         loaded = true
+    }
+
+    private func refreshServerStatus() async {
+        checkingServer = true
+        defer { checkingServer = false }
+        await model.refreshServerCapability()
+        if isServerMode && !userPickedTab && (model.serverVideoCapable || model.serverVideoStatus != nil) {
+            targetTab = .server
+        }
+    }
+
+    private func runServerTest(
+        role: VideoStageRoleView,
+        testing: Binding<Bool>,
+        note: Binding<String>
+    ) async {
+        testing.wrappedValue = true
+        note.wrappedValue = ""
+        defer { testing.wrappedValue = false }
+        do {
+            let ms = try await model.engine?.testServerVideoStage(role: role) ?? 0
+            note.wrappedValue = "Connected on server (\(ms) ms)"
+        } catch {
+            note.wrappedValue = error.localizedDescription
+        }
+    }
+
+    private func protocolDisplayName(_ raw: String) -> String {
+        switch raw {
+        case "openai": return String(localized: "OpenAI Compatible (/v1)")
+        case "gemini": return String(localized: "Gemini Native (/v1beta)")
+        default: return String(localized: "Automatic")
+        }
+    }
+
+    private func pipelineDisplayName(_ raw: String) -> String {
+        switch raw {
+        case "gemini_two_stage": return String(localized: "Gemini Native Video + Local HD Capture")
+        case "local_frames_two_stage": return String(localized: "Local Scene Detection + VLM")
+        default: return String(localized: "Automatic")
+        }
+    }
+
+    private func policyDisplayName(_ raw: String) -> String {
+        switch raw {
+        case "prefer_manual_subtitles": return String(localized: "Prefer Manual Subtitles Only")
+        case "always_asr": return String(localized: "Always Run ASR")
+        default: return String(localized: "Prefer Any Subtitles, Fallback to ASR")
+        }
+    }
+
+    private func keyDisplayValue(_ stage: ServerVideoStageView) -> String {
+        let sourceLabel: String = switch stage.keySource {
+        case "override": String(localized: "Override")
+        case "env": String(localized: "ENV")
+        case "inherited": String(localized: "Inherited")
+        default: ""
+        }
+        if let mask = stage.keyMask, !mask.isEmpty {
+            return sourceLabel.isEmpty ? mask : "\(mask) (\(sourceLabel))"
+        }
+        return String(localized: "Not set")
     }
 
     private func refreshToolchain() {

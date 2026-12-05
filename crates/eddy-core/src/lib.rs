@@ -43,8 +43,13 @@ pub use eddy_doc::{
 pub use eddy_extract::{ChapterLink, SeriesProposal};
 pub use eddy_fetch::WebRenderer;
 pub use eddy_media::{MediaItem, MediaSet, MediaStatus, MediaType, is_media_url};
+pub use eddy_sync::{
+    RemoteVideoProbe, RemoteVideoStageStatus, RemoteVideoStatus, RemoteVideoToolchain,
+};
 pub use eddy_video::{
-    JobCheckpointStatus, PipelinePhase, ProtocolKind, RetryFromStage, StageEndpointSettings,
+    ConfigValueSource, FieldInspection, JobCheckpointStatus, KeyInspection, KeyOverridePatch,
+    PipelinePhase, ProtocolKind, RetryFromStage, ServerStageOverride, ServerVideoConfigView,
+    ServerVideoOverrideUpdate, ServerVideoOverrides, StageEndpointSettings, StageInspection,
     ToolchainStatus, TranscriptPolicy, VideoPipelineMode, VideoProbe, VideoSettings,
     VideoStageRole, is_video_file_path, is_video_url,
 };

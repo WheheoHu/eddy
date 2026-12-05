@@ -5,19 +5,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eddy_model::{Entity, fields, ids, now_ms};
 use eddy_store::VideoJobRecord;
-use eddy_sync::{CreateVideoJobRequest, RemoteVideoJob};
+use eddy_sync::{
+    CreateVideoJobRequest, RemoteVideoJob, RemoteVideoProbe, RemoteVideoStageStatus,
+    RemoteVideoStatus, RemoteVideoToolchain, SyncError,
+};
 use eddy_video::{
-    JobCheckpointStatus, PipelinePhase, PipelineProgress, ProtocolKind, RetryFromStage,
-    RuntimeVideoConfig, StageEndpoint, ToolchainStatus, TranscriptPolicy, VideoError,
+    JobCheckpointStatus, KeyOverridePatch, PipelinePhase, PipelineProgress, ProtocolKind,
+    RetryFromStage, RuntimeVideoConfig, ServerVideoConfigView, ServerVideoEnvSnapshot,
+    ServerVideoKeySlot, ServerVideoOverrideUpdate, ServerVideoOverrides, ServerVideoSecrets,
+    StageEndpoint, StageInspection, ToolchainStatus, TranscriptPolicy, VideoError,
     VideoPipelineMode, VideoProbe, VideoSettings, VideoStageRole, detect_toolchain, dir_size_bytes,
-    inspect_job_checkpoints, prepare_job_dir_for_retry, probe_video, redact_text,
-    run_video_pipeline, test_stage_endpoint,
+    inspect_job_checkpoints, inspect_server_video_config, prepare_job_dir_for_retry, probe_video,
+    redact_text, resolve_server_stage_for_test, resolve_server_video_config, run_video_pipeline,
+    test_stage_endpoint,
 };
 
 use crate::engine::{Engine, Inner};
 use crate::{EngineError, LogLevel, Result};
 
 const VIDEO_SETTINGS_KEY: &str = "video";
+const SERVER_VIDEO_OVERRIDE_META: &str = "server_video_override";
 
 pub type VideoJobCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -225,8 +232,26 @@ impl Inner {
         Ok(None)
     }
 
+    pub(crate) fn server_video_overrides(&self) -> Result<ServerVideoOverrides> {
+        let mut overrides = match self.store.meta_get(SERVER_VIDEO_OVERRIDE_META)? {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+            _ => ServerVideoOverrides::default(),
+        };
+        overrides.normalize();
+        Ok(overrides)
+    }
+
+    pub(crate) fn server_video_override_secrets(&self) -> ServerVideoSecrets {
+        let mut secrets = ServerVideoSecrets::default();
+        for slot in ServerVideoKeySlot::ALL {
+            secrets.set(slot, self.platform.secret_get(slot.secret_key()));
+        }
+        secrets
+    }
+
     /// Resolves a complete `RuntimeVideoConfig` on the client (combining `VideoSettings` with
-    /// fallback `AiSettings` and Keychain keys) or on `eddy-server` (from `EDDY_VIDEO_*` env vars).
+    /// fallback `AiSettings` and Keychain keys) or on `eddy-server` (layering Admin Page
+    /// overrides on top of `EDDY_VIDEO_*` env vars).
     pub(crate) fn resolve_runtime_video_config(
         &self,
         pipeline_override: Option<VideoPipelineMode>,
@@ -235,12 +260,17 @@ impl Inner {
         cookies_from_browser: Option<String>,
     ) -> Result<RuntimeVideoConfig> {
         if self.options.server_role {
-            let mut cfg = RuntimeVideoConfig::from_env().ok_or_else(|| {
-                EngineError::Invalid(
-                    "Server video pipeline is not configured (set EDDY_VIDEO_STAGE2_* in deploy/.env)."
-                        .into(),
-                )
-            })?;
+            let env = ServerVideoEnvSnapshot::from_process_env();
+            let overrides = self.server_video_overrides()?;
+            let secrets = self.server_video_override_secrets();
+            let mut cfg = resolve_server_video_config(&env, &overrides, &secrets).ok_or_else(
+                || {
+                    EngineError::Invalid(
+                        "Server video pipeline is not configured (set EDDY_VIDEO_STAGE2_* in .env or override it on /admin)."
+                            .into(),
+                    )
+                },
+            )?;
             if let Some(p) = pipeline_override {
                 cfg.pipeline = p;
             }
@@ -618,10 +648,10 @@ impl Engine {
 
     pub fn check_video_toolchain(&self) -> Result<ToolchainStatus> {
         if self.inner.options.server_role {
-            let cfg = RuntimeVideoConfig::from_env();
+            let env = ServerVideoEnvSnapshot::from_process_env();
             return Ok(detect_toolchain(
-                cfg.as_ref().and_then(|c| c.ffmpeg_path.as_deref()),
-                cfg.as_ref().and_then(|c| c.yt_dlp_path.as_deref()),
+                env.ffmpeg_path.as_deref(),
+                env.yt_dlp_path.as_deref(),
             ));
         }
         let vs = self.video_settings()?;
@@ -631,12 +661,192 @@ impl Engine {
         ))
     }
 
-    /// True when running inside `eddy-server` with valid `EDDY_VIDEO_*` credentials and `ffmpeg`/`yt-dlp`.
+    /// True when running inside `eddy-server` with valid `EDDY_VIDEO_*` or admin
+    /// override credentials and `ffmpeg`/`yt-dlp`.
     pub fn server_video_capable(&self) -> bool {
-        RuntimeVideoConfig::from_env().is_some()
+        let env = ServerVideoEnvSnapshot::from_process_env();
+        let Ok(overrides) = self.inner.server_video_overrides() else {
+            return false;
+        };
+        let secrets = self.inner.server_video_override_secrets();
+        resolve_server_video_config(&env, &overrides, &secrets).is_some()
             && self
                 .check_video_toolchain()
                 .is_ok_and(|t| t.can_process_remote_urls())
+    }
+
+    /// Display-safe inspection of the server's ENV values, overrides, masked keys,
+    /// and detected toolchain (for `/admin` and `/v1/video/status`).
+    pub fn server_video_config_view(&self) -> Result<ServerVideoConfigView> {
+        let env = ServerVideoEnvSnapshot::from_process_env();
+        let overrides = self.inner.server_video_overrides()?;
+        let secrets = self.inner.server_video_override_secrets();
+        let toolchain = self.check_video_toolchain()?;
+        Ok(inspect_server_video_config(
+            &env, &overrides, &secrets, toolchain,
+        ))
+    }
+
+    /// Display-safe summary returned to paired devices over `/v1/video/status`.
+    pub fn server_video_remote_status(&self) -> Result<RemoteVideoStatus> {
+        let view = self.server_video_config_view()?;
+        let to_stage = |s: StageInspection| RemoteVideoStageStatus {
+            protocol: s.protocol.effective,
+            url: s.url.effective,
+            model: s.model.effective,
+            key_mask: s.key.effective_mask,
+            key_source: s.key.source.as_str().to_string(),
+            configured: s.configured,
+            inherited_from_stage2: s.inherited_from_stage2,
+        };
+        Ok(RemoteVideoStatus {
+            capable: view.capable,
+            has_asr: view.has_asr,
+            toolchain: RemoteVideoToolchain {
+                ffmpeg_path: view.toolchain.ffmpeg_path,
+                ffprobe_path: view.toolchain.ffprobe_path,
+                yt_dlp_path: view.toolchain.yt_dlp_path,
+                ffmpeg_version: view.toolchain.ffmpeg_version,
+                yt_dlp_version: view.toolchain.yt_dlp_version,
+            },
+            target_language: view.target_language.effective,
+            pipeline: view.pipeline.effective,
+            transcript_policy: view.transcript_policy.effective,
+            chapter_concurrency: view
+                .chapter_concurrency
+                .effective
+                .parse::<u32>()
+                .unwrap_or(2)
+                .clamp(1, 6),
+            stage1: to_stage(view.stage1),
+            vlm: to_stage(view.vlm),
+            stage2: to_stage(view.stage2),
+            asr: to_stage(view.asr),
+        })
+    }
+
+    /// Persists server-side Video-to-Book overrides (non-secret fields in `meta`,
+    /// override keys encrypted via `Platform::secret_set`).
+    pub fn set_server_video_overrides(
+        &self,
+        mut update: ServerVideoOverrideUpdate,
+    ) -> Result<ServerVideoConfigView> {
+        update.overrides.normalize();
+        let raw = serde_json::to_string(&update.overrides)?;
+        self.inner
+            .store
+            .meta_set(SERVER_VIDEO_OVERRIDE_META, &raw)?;
+        for slot in ServerVideoKeySlot::ALL {
+            match update.key_patch(slot) {
+                KeyOverridePatch::Keep => {}
+                KeyOverridePatch::Clear => self.inner.platform.secret_delete(slot.secret_key()),
+                KeyOverridePatch::Set(value) => {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        self.inner.platform.secret_delete(slot.secret_key());
+                    } else if !self.inner.platform.secret_set(slot.secret_key(), trimmed) {
+                        return Err(EngineError::Invalid(
+                            "Could not save the encrypted API key override.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        self.server_video_config_view()
+    }
+
+    /// Clears every persisted server-side Video-to-Book override so the server
+    /// falls back completely to `EDDY_VIDEO_*` environment variables.
+    pub fn reset_server_video_overrides(&self) -> Result<ServerVideoConfigView> {
+        self.inner.store.meta_delete(SERVER_VIDEO_OVERRIDE_META)?;
+        for slot in ServerVideoKeySlot::ALL {
+            self.inner.platform.secret_delete(slot.secret_key());
+        }
+        self.server_video_config_view()
+    }
+
+    /// Tests a Video-to-Book stage on the server, optionally overlaying an unsaved
+    /// Admin Page draft in memory without persisting it.
+    pub async fn server_test_video_stage(
+        &self,
+        role: VideoStageRole,
+        draft: Option<ServerVideoOverrideUpdate>,
+    ) -> Result<u64> {
+        let env = ServerVideoEnvSnapshot::from_process_env();
+        let stored_overrides = self.inner.server_video_overrides()?;
+        let stored_secrets = self.inner.server_video_override_secrets();
+        let (effective_overrides, effective_secrets) = match draft {
+            Some(mut d) => {
+                d.overrides.normalize();
+                let next_secrets = d.apply_secrets(&stored_secrets);
+                (d.overrides, next_secrets)
+            }
+            None => (stored_overrides, stored_secrets),
+        };
+        let ep =
+            resolve_server_stage_for_test(&env, &effective_overrides, &effective_secrets, role)?;
+        let mut secrets = env.all_secrets();
+        secrets.extend(effective_secrets.all_secrets());
+        test_stage_endpoint(&ep, role == VideoStageRole::Asr)
+            .await
+            .map_err(|e| EngineError::Invalid(redact_text(&e.to_string(), &secrets)))
+    }
+
+    /// Probes a remote HTTP(S) video URL using the server's `yt-dlp`.
+    pub async fn server_probe_video(&self, source: &str) -> Result<VideoProbe> {
+        let trimmed = source.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return Err(EngineError::Invalid(
+                "Server video probing only accepts http:// or https:// URLs.".into(),
+            ));
+        }
+        let toolchain = self.check_video_toolchain()?;
+        Ok(probe_video(trimmed, &toolchain, None).await?)
+    }
+
+    /// Client-side: fetches the paired server's Video-to-Book status, toolchain,
+    /// and masked stage summary. Returns `Ok(None)` when not in server mode or
+    /// talking to an older server without `/v1/video/status`.
+    pub async fn server_video_status(&self) -> Result<Option<RemoteVideoStatus>> {
+        let Some(client) = self.inner.hub_client() else {
+            return Ok(None);
+        };
+        match client.video_status().await {
+            Ok(status) => Ok(Some(status)),
+            Err(SyncError::Http(404, _)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Client-side: asks the paired server to run a connectivity test for `role`.
+    pub async fn test_server_video_stage(&self, role: VideoStageRole) -> Result<u64> {
+        let client = self.inner.hub_client().ok_or(EngineError::NotConfigured)?;
+        match client.test_video_stage(role.as_str()).await {
+            Ok(res) => Ok(res.latency_ms),
+            Err(SyncError::Http(404, _)) => Err(EngineError::UpgradeRequired(
+                "Update eddy-server to test video stages on the server.".into(),
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Client-side: asks the paired server to probe a remote video URL using
+    /// its own `yt-dlp` and network.
+    pub async fn probe_server_video(&self, source: &str) -> Result<RemoteVideoProbe> {
+        let trimmed = source.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return Err(EngineError::Invalid(
+                "Enter an http:// or https:// video URL.".into(),
+            ));
+        }
+        let client = self.inner.hub_client().ok_or(EngineError::NotConfigured)?;
+        match client.probe_video(trimmed).await {
+            Ok(probe) => Ok(probe),
+            Err(SyncError::Http(404, _)) => Err(EngineError::UpgradeRequired(
+                "Update eddy-server to probe video links on the server.".into(),
+            )),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn probe_video(

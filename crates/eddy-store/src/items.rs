@@ -266,7 +266,7 @@ impl Store {
     /// Inserts an item if it does not exist yet. Returns whether it was new.
     pub fn insert_item(&self, item: &Item) -> Result<bool> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let inserted = insert_item(&tx, item)? > 0;
             if inserted {
                 crate::ops::reapply_existing_item_ops(&tx, item, item.upstream_id.is_some())?;
