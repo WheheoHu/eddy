@@ -22,7 +22,11 @@ public extension BlockKindView {
     /// Plain text of a block, for debugging and simple renderers.
     var plainText: String {
         func join(_ runs: [RunView]) -> String {
-            runs.map { $0.math ? "$\($0.text)$" : $0.text }.joined()
+            runs.map {
+                if $0.math { return "$\($0.text)$" }
+                if $0.image != nil { return $0.text.isEmpty ? "" : "[\($0.text)]" }
+                return $0.text
+            }.joined()
         }
         switch self {
         case let .heading(_, runs), let .paragraph(runs): return join(runs)
@@ -32,6 +36,13 @@ public extension BlockKindView {
         case let .image(src, alt, _, _, caption): return "[image \(alt.isEmpty ? src : alt)] \(join(caption))"
         case let .table(rows): return rows.map { $0.cells.map { join($0.runs) }.joined(separator: " | ") }.joined(separator: "\n")
         case let .media(_, src, _, _): return "[media \(src)]"
+        case let .commentHeader(author, isOp, floor, time, score):
+            var parts: [String] = []
+            if let floor, !floor.isEmpty { parts.append(floor) }
+            if !author.isEmpty { parts.append(isOp ? "\(author) (OP)" : author) } else if isOp { parts.append("OP") }
+            if let time, !time.isEmpty { parts.append(time) }
+            if let score, !score.isEmpty { parts.append(score) }
+            return parts.joined(separator: " · ")
         case .rule: return "———"
         }
     }

@@ -25,6 +25,7 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
     private let settleDelay: TimeInterval
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<String?, Never>?
+    private var pollTask: Task<Void, Never>?
 
     init(timeout: TimeInterval, settleDelay: TimeInterval) {
         self.timeout = timeout
@@ -45,6 +46,8 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
     }
 
     private func finish(_ html: String?) {
+        pollTask?.cancel()
+        pollTask = nil
         guard let continuation else { return }
         self.continuation = nil
         webView?.stopLoading()
@@ -52,33 +55,58 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
         continuation.resume(returning: html)
     }
 
+    nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        Task { @MainActor in
+            // A JS redirect started a newer navigation; wait for that one to finish.
+            pollTask?.cancel()
+            pollTask = nil
+        }
+    }
+
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
-            // Bot checks ("Checking your browser…") resolve themselves after a
-            // few seconds and navigate on; keep waiting until the real page is
-            // there or time runs out.
-            for _ in 0..<12 {
-                try? await Task.sleep(for: .seconds(settleDelay))
-                guard continuation != nil else { return }
-                let html = try? await webView.evaluateJavaScript("'<!doctype html>\\n' + document.documentElement.outerHTML") as? String
-                if let html, !Self.looksLikeChallenge(html) {
-                    finish(html)
-                    return
+            pollTask?.cancel()
+            pollTask = Task { @MainActor [weak self, weak webView] in
+                // Bot checks ("Checking your browser…") and guest/ad redirects
+                // resolve themselves after a moment and navigate on; keep
+                // waiting until the real page is there or time runs out.
+                for _ in 0..<12 {
+                    guard let self, let webView, !Task.isCancelled, self.continuation != nil else { return }
+                    try? await Task.sleep(for: .seconds(self.settleDelay))
+                    guard !Task.isCancelled, self.continuation != nil else { return }
+                    if webView.isLoading { continue }
+                    let html = try? await webView.evaluateJavaScript("'<!doctype html>\\n' + document.documentElement.outerHTML") as? String
+                    if let html, !Self.looksLikeChallenge(html) {
+                        self.finish(html)
+                        return
+                    }
                 }
+                self?.finish(nil)
             }
-            finish(nil)
         }
     }
 
     private static func looksLikeChallenge(_ html: String) -> Bool {
-        ["Checking your browser", "Just a moment...", "challenge-platform", "cf-browser-verification", "captcha-delivery.com", "name=\"js_challenge\""].contains { html.contains($0) }
+        [
+            "Checking your browser",
+            "Just a moment...",
+            "challenge-platform",
+            "cf-browser-verification",
+            "captcha-delivery.com",
+            "name=\"js_challenge\"",
+            "访客不能直接访问",
+            "加载中 请稍候",
+            "adpage_insert",
+        ].contains { html.contains($0) }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor in finish(nil) }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor in finish(nil) }
     }
 }

@@ -93,6 +93,10 @@ struct ReaderPane: View {
     /// Bumped when a code block's language is changed, so the text is
     /// rebuilt from the re-highlighted document.
     @State private var codeEdits = 0
+    /// Discussion threads: show only main post + OP's replies.
+    @State private var opOnly = false
+    /// Discussion threads: block IDs of collapsed `CommentHeader`s.
+    @State private var collapsedComments: Set<String> = []
     @State private var paneHeight: CGFloat = 600
     @State private var paneWidth: CGFloat = 800
     /// Where the next renderer slides in from.
@@ -252,14 +256,16 @@ struct ReaderPane: View {
                 WebPageView(url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape, focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance, translator: webTranslator, onLink: openLinksInApp ? openLink : nil)
                     .transition(.push(from: rendererArrival))
             } else if let document {
-                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)"
+                let threadKey = "\(opOnly)|\(collapsedComments.sorted().joined(separator: ","))"
+                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)|\(threadKey)"
                 let article = cache.article(version) {
                     // Formulas are images drawn now, in the content's colors.
                     var built: BuiltArticle!
                     scheme.drawingAppearance.performAsCurrentDrawingAppearance {
                         built = ArticleBuilder.build(
                             doc: document, item: item, translations: translations, mode: mode, style: style,
-                            translatedRuns: { text in model.engine?.translatedRuns(text: text) ?? [RunView(text: text, style: 0, link: nil, math: false)] }
+                            thread: ThreadViewOptions(opOnly: opOnly, collapsed: collapsedComments),
+                            translatedRuns: { text in model.engine?.translatedRuns(text: text) ?? [RunView(text: text, style: 0, link: nil, math: false, image: nil)] }
                         )
                     }
                     return built
@@ -290,6 +296,7 @@ struct ReaderPane: View {
                     appearance: appearance.nsAppearance,
                     codeLanguages: model.codeLanguages,
                     onCodeLanguage: setCodeLanguage,
+                    onToggleComment: toggleComment,
                     arrival: arrival,
                     arriving: arriving
                 )
@@ -554,6 +561,9 @@ struct ReaderPane: View {
                     .help("Convert this presentation video into an illustrated multi-chapter book")
                 }
             } else if !compact {
+                if hasComments, rendererID == RendererRegistry.article.id {
+                    threadMenu
+                }
                 languageMenu($mode)
                 Button { toggleSummary(!showSummary) } label: { Label("Summary", systemImage: "sparkles") }
                     .buttonStyle(FlatButtonStyle(on: showSummary))
@@ -588,6 +598,10 @@ struct ReaderPane: View {
             }
             if compact, !showingMedia {
                 FlatMenu("More", symbol: "ellipsis", help: "Translation, summary, text style and more") {
+                    if hasComments, rendererID == RendererRegistry.article.id {
+                        threadMenuItems
+                        Divider()
+                    }
                     Picker("Language", selection: $mode) {
                         ForEach(ReadingMode.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -606,6 +620,74 @@ struct ReaderPane: View {
                 }
             }
         }
+    }
+
+    /// Discussion thread controls: OP-only filter and reply folding.
+    private var hasComments: Bool {
+        document?.blocks.contains { $0.commentDepth > 0 } == true
+    }
+
+    private var hasNestedComments: Bool {
+        document?.blocks.contains { $0.commentDepth >= 2 } == true
+    }
+
+    private var opReplyCount: Int {
+        guard let blocks = document?.blocks else { return 0 }
+        return blocks.reduce(0) { count, block in
+            if case let .commentHeader(_, isOp, _, _, _) = block.kind, isOp { return count + 1 }
+            return count
+        }
+    }
+
+    private var threadMenu: some View {
+        FlatMenu(
+            "Thread",
+            symbol: "bubble.left.and.bubble.right",
+            help: "Filter OP replies or collapse comment branches",
+            on: opOnly || !collapsedComments.isEmpty
+        ) {
+            threadMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private var threadMenuItems: some View {
+        let opLabel = opReplyCount > 0 ? "OP Only (\(opReplyCount))" : "OP Only"
+        Toggle(opLabel, isOn: $opOnly)
+        Divider()
+        if collapsedComments.isEmpty {
+            Button("Collapse All Replies") { collapseAllReplies() }
+        } else {
+            Button("Expand All Replies") { collapsedComments.removeAll() }
+            Button("Collapse All Replies") { collapseAllReplies() }
+        }
+        if hasNestedComments {
+            Button("Collapse Nested Replies") { collapseNestedReplies() }
+        }
+    }
+
+    private func toggleComment(_ blockID: String) {
+        if collapsedComments.contains(blockID) {
+            collapsedComments.remove(blockID)
+        } else {
+            collapsedComments.insert(blockID)
+        }
+    }
+
+    private func collapseAllReplies() {
+        guard let blocks = document?.blocks else { return }
+        collapsedComments = Set(blocks.compactMap { block in
+            if case .commentHeader = block.kind, block.commentDepth == 1 { return block.id }
+            return nil
+        })
+    }
+
+    private func collapseNestedReplies() {
+        guard let blocks = document?.blocks else { return }
+        collapsedComments = Set(blocks.compactMap { block in
+            if case .commentHeader = block.kind, block.commentDepth == 2 { return block.id }
+            return nil
+        })
     }
 
     /// Original, both, or the translation alone.
@@ -671,6 +753,8 @@ struct ReaderPane: View {
         lastPosition = nil
         lastPage = nil
         scrollTarget = nil
+        opOnly = false
+        collapsedComments = []
         rendererID = RendererRegistry.preferred(for: item, inGallery: inGallery).id
         webTranslator?.cancel()
         webTranslator = WebTranslator(model: model, itemID: itemID)

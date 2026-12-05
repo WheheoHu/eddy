@@ -71,6 +71,17 @@ extension NSAttributedString.Key {
     /// still inside its quote.
     static let eddyQuote = NSAttributedString.Key("eddy.quote")
     static let eddyQuoteNext = NSAttributedString.Key("eddy.quoteNext")
+    /// Comment thread depth (0 = main post, 1 = top-level reply, 2+ = nested).
+    static let eddyCommentDepth = NSAttributedString.Key("eddy.commentDepth")
+    static let eddyCommentNextDepth = NSAttributedString.Key("eddy.commentNextDepth")
+    /// Marks a comment header paragraph for divider drawing and collapse clicks.
+    static let eddyCommentHeader = NSAttributedString.Key("eddy.commentHeader")
+}
+
+/// Interactive view state for discussion threads.
+struct ThreadViewOptions: Equatable {
+    var opOnly = false
+    var collapsed: Set<String> = []
 }
 
 /// The article as one attributed string plus where each source block lives
@@ -134,20 +145,110 @@ enum ArticleBuilder {
         translations: [String: String],
         mode: ReadingMode,
         style: ReaderStyle,
-        translatedRuns: @escaping (String) -> [RunView] = { [RunView(text: $0, style: 0, link: nil, math: false)] }
+        thread: ThreadViewOptions = ThreadViewOptions(),
+        translatedRuns: @escaping (String) -> [RunView] = { [RunView(text: $0, style: 0, link: nil, math: false, image: nil)] }
     ) -> BuiltArticle {
         var b = Builder(style: style, translations: mode == .original ? [:] : translations, mode: mode, translatedRuns: translatedRuns)
         if let item { b.header(item, translatedTitle: mode == .original ? nil : b.translation("title", original: item.title)) }
-        for (i, block) in doc.blocks.enumerated() {
+        let totalReplies = doc.blocks.reduce(0) { count, block in
+            if case .commentHeader = block.kind { return count + 1 }
+            return count
+        }
+        let opReplies = doc.blocks.reduce(0) { count, block in
+            if case let .commentHeader(_, isOp, _, _, _) = block.kind, isOp { return count + 1 }
+            return count
+        }
+        let visible = filterVisibleBlocks(doc.blocks, thread: thread)
+        var seenReplies = false
+        for (i, entry) in visible.enumerated() {
+            let block = entry.block
+            let commentDepth = Int(block.commentDepth)
+            let isFirstReply: Bool
+            if commentDepth > 0, !seenReplies {
+                seenReplies = true
+                isFirstReply = true
+                let shownCount = thread.opOnly ? opReplies : totalReplies
+                let label = thread.opOnly
+                    ? (shownCount == 1 ? "1 OP REPLY" : "\(shownCount) OP REPLIES")
+                    : (shownCount == 1 ? "1 REPLY" : "\(shownCount) REPLIES")
+                b.repliesSectionHeader(label)
+            } else {
+                isFirstReply = false
+            }
             let start = b.out.length
-            b.block(block)
-            // Everything the block put in, markers and translations too.
+            b.block(block, collapsedHiddenReplies: entry.hiddenReplies, isFirstReply: isFirstReply)
+            guard b.out.length > start else { continue }
+            let range = NSRange(location: start, length: b.out.length - start)
+            let nextBlock = i + 1 < visible.count ? visible[i + 1].block : nil
             let quote = Int(block.quoteDepth)
-            guard quote > 0, b.out.length > start else { continue }
-            let next = i + 1 < doc.blocks.count ? Int(doc.blocks[i + 1].quoteDepth) : 0
-            b.out.addAttributes([.eddyQuote: quote, .eddyQuoteNext: next], range: NSRange(location: start, length: b.out.length - start))
+            if quote > 0 {
+                let nextQuote = nextBlock.map { Int($0.quoteDepth) } ?? 0
+                b.out.addAttributes([.eddyQuote: quote, .eddyQuoteNext: nextQuote], range: range)
+            }
+            if commentDepth > 0 {
+                let nextComment = nextBlock.map { Int($0.commentDepth) } ?? 0
+                b.out.addAttributes([.eddyCommentDepth: commentDepth, .eddyCommentNextDepth: nextComment], range: range)
+            }
         }
         return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, tables: b.tables)
+    }
+
+    private struct VisibleBlock {
+        let block: EddyKit.BlockView
+        /// Non-nil when this block is a collapsed `CommentHeader` (value is skipped descendant replies).
+        let hiddenReplies: Int?
+    }
+
+    /// Applies OP-only filtering and branch folding while keeping stable block IDs.
+    private static func filterVisibleBlocks(_ blocks: [EddyKit.BlockView], thread: ThreadViewOptions) -> [VisibleBlock] {
+        var afterOpFilter: [EddyKit.BlockView]
+        if thread.opOnly {
+            afterOpFilter = []
+            var inOpReply = false
+            for block in blocks {
+                if block.commentDepth == 0 {
+                    inOpReply = false
+                    afterOpFilter.append(block)
+                } else if case let .commentHeader(_, isOp, _, _, _) = block.kind {
+                    inOpReply = isOp
+                    if inOpReply { afterOpFilter.append(block) }
+                } else if inOpReply {
+                    afterOpFilter.append(block)
+                }
+            }
+        } else {
+            afterOpFilter = blocks
+        }
+
+        guard !thread.collapsed.isEmpty else {
+            return afterOpFilter.map { VisibleBlock(block: $0, hiddenReplies: nil) }
+        }
+
+        var result: [VisibleBlock] = []
+        var i = 0
+        while i < afterOpFilter.count {
+            let block = afterOpFilter[i]
+            if case .commentHeader = block.kind, thread.collapsed.contains(block.id) {
+                let depth = block.commentDepth
+                var j = i + 1
+                var hiddenReplies = 0
+                while j < afterOpFilter.count {
+                    let next = afterOpFilter[j]
+                    if next.commentDepth == 0 { break }
+                    if case .commentHeader = next.kind {
+                        if next.commentDepth <= depth { break }
+                        hiddenReplies += 1
+                    }
+                    j += 1
+                }
+                result.append(VisibleBlock(block: block, hiddenReplies: hiddenReplies))
+                i = j
+            } else {
+                result.append(VisibleBlock(block: block, hiddenReplies: nil))
+                i += 1
+            }
+        }
+        return result
     }
 }
 
@@ -226,44 +327,58 @@ private struct Builder {
 
     // MARK: Blocks
 
-    mutating func block(_ block: EddyKit.BlockView) {
+    mutating func repliesSectionHeader(_ label: String) {
+        let p = paragraph(spacingBefore: style.fontSize * 1.4, spacing: style.fontSize * 0.5)
+        let small = NSFont.systemFont(ofSize: style.fontSize * 0.72, weight: .semibold)
+        out.append(NSAttributedString(string: label + "\n", attributes: [
+            .font: small,
+            .foregroundColor: NSColor(Theme.text3),
+            .kern: 0.9,
+            .paragraphStyle: p,
+        ]))
+    }
+
+    mutating func block(_ block: EddyKit.BlockView, collapsedHiddenReplies: Int? = nil, isFirstReply: Bool = false) {
+        let threadNest = min(max(0, Int(block.commentDepth) - 1), DecoratedFragment.maxThreadNest)
+        let threadIndent = CGFloat(threadNest) * DecoratedFragment.threadStep
         let quote = Int(block.quoteDepth)
-        let quoteIndent = CGFloat(quote) * 20
+        let baseIndent = threadIndent + CGFloat(quote) * 20
         switch block.kind {
         case let .heading(level, runs):
             let scale: CGFloat = [1.6, 1.38, 1.2, 1.08, 1.0, 1.0][Int(min(max(level, 1), 6)) - 1]
             let font = style.font(size: style.fontSize * scale, weight: .bold)
-            textBlock(block.id, runs, font: font, p: paragraph(spacingBefore: style.fontSize * (level <= 2 ? 1.2 : 0.7), spacing: style.fontSize * 0.45, indent: quoteIndent, lineHeight: 1.2))
+            textBlock(block.id, runs, font: font, p: paragraph(spacingBefore: style.fontSize * (level <= 2 ? 1.2 : 0.7), spacing: style.fontSize * 0.45, indent: baseIndent, lineHeight: 1.2))
         case let .paragraph(runs):
-            textBlock(block.id, runs, font: style.font(), p: paragraph(indent: quoteIndent, align: bodyAlignment(runs)))
+            let spacing = block.commentDepth > 0 ? style.fontSize * 0.55 : nil
+            textBlock(block.id, runs, font: style.font(), p: paragraph(spacing: spacing, indent: baseIndent, align: bodyAlignment(runs)))
         case let .listItem(ordered, depth, index, marker, runs):
-            let indent = quoteIndent + CGFloat(depth + 1) * 26
+            let indent = baseIndent + CGFloat(depth + 1) * 26
             let p = paragraph(spacing: style.fontSize * 0.35, indent: indent, firstIndent: indent - 22, align: bodyAlignment(runs))
             let prefix = marker ? (ordered ? "\(index).\t" : "•\t") : "\t"
             out.append(NSAttributedString(string: prefix, attributes: base(style.font(), p, color: .secondaryLabelColor)))
             textBlock(block.id, runs, font: style.font(), p: p)
         case let .code(language, text, highlights):
-            codeBlock(block.id, language: language, text: text, highlights: highlights, indent: quoteIndent)
+            codeBlock(block.id, language: language, text: text, highlights: highlights, indent: baseIndent)
         case let .math(tex):
             let start = out.length
             let attachment = MathRenderer.attachment(tex, size: style.fontSize * 1.15, display: true)
             let s = NSMutableAttributedString(attachment: attachment)
-            s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: style.fontSize * 0.9, indent: quoteIndent, align: .center)], range: NSRange(location: 0, length: s.length))
+            s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: style.fontSize * 0.9, indent: baseIndent, align: .center)], range: NSRange(location: 0, length: s.length))
             out.append(s)
-            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: quoteIndent, align: .center)]))
+            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: baseIndent, align: .center)]))
             ranges.append((block.id, NSRange(location: start, length: 1)))
         case let .image(src, alt, width, height, caption):
             let start = out.length
             let attachment = ImageAttachment(url: src, alt: alt, width: width.map { CGFloat($0) }, height: height.map { CGFloat($0) })
             images.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
-            s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: caption.isEmpty ? style.fontSize : 6, indent: quoteIndent, align: .center)], range: NSRange(location: 0, length: s.length))
+            s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: caption.isEmpty ? style.fontSize : 6, indent: baseIndent, align: .center)], range: NSRange(location: 0, length: s.length))
             out.append(s)
-            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: quoteIndent, align: .center)]))
+            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: baseIndent, align: .center)]))
             ranges.append((block.id, NSRange(location: start, length: 1)))
             if !caption.isEmpty {
                 let captionFont = style.font(size: style.fontSize * 0.8)
-                let captionStyle = paragraph(spacing: style.fontSize, indent: quoteIndent, align: .center)
+                let captionStyle = paragraph(spacing: style.fontSize, indent: baseIndent, align: .center)
                 out.append(inline(caption, font: captionFont, color: .secondaryLabelColor, p: captionStyle))
                 out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: captionStyle]))
                 if let text = translation("\(block.id)#caption", original: caption) {
@@ -275,9 +390,9 @@ private struct Builder {
             let attachment = TableAttachment(rows: rows, style: style)
             tables.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
-            s.addAttributes([.paragraphStyle: paragraph(spacing: style.fontSize, indent: quoteIndent)], range: NSRange(location: 0, length: s.length))
+            s.addAttributes([.paragraphStyle: paragraph(spacing: style.fontSize, indent: baseIndent)], range: NSRange(location: 0, length: s.length))
             out.append(s)
-            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(spacing: style.fontSize, indent: quoteIndent)]))
+            out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(spacing: style.fontSize, indent: baseIndent)]))
             ranges.append((block.id, NSRange(location: start, length: 1)))
         case let .media(kind, src, poster, title):
             let start = out.length
@@ -288,23 +403,113 @@ private struct Builder {
                 let attachment = ImageAttachment(url: poster, alt: label, width: nil, height: nil)
                 images.append(attachment)
                 let s = NSMutableAttributedString(attachment: attachment)
-                var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph(spacingBefore: 4, spacing: 4, indent: quoteIndent, align: .center)]
+                var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph(spacingBefore: 4, spacing: 4, indent: baseIndent, align: .center)]
                 if let link { attrs[.link] = link }
                 s.addAttributes(attrs, range: NSRange(location: 0, length: s.length))
                 out.append(s)
-                out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: quoteIndent, align: .center)]))
+                out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: baseIndent, align: .center)]))
             }
-            var attrs = base(style.font(weight: .medium), paragraph(indent: quoteIndent, align: kind != .audio && poster != nil ? .center : .natural))
+            var attrs = base(style.font(weight: .medium), paragraph(indent: baseIndent, align: kind != .audio && poster != nil ? .center : .natural))
             if let link { attrs[.link] = link }
             let line = NSMutableAttributedString(string: label + "\n", attributes: attrs)
             style.fonts.typeset(line)
             out.append(line)
             ranges.append((block.id, NSRange(location: start, length: out.length - start - 1)))
+        case let .commentHeader(author, isOp, floor, time, score):
+            commentHeaderBlock(
+                block.id,
+                depth: Int(block.commentDepth),
+                author: author,
+                isOp: isOp,
+                floor: floor,
+                time: time,
+                score: score,
+                indent: threadIndent,
+                collapsedHiddenReplies: collapsedHiddenReplies,
+                isFirstReply: isFirstReply
+            )
         case .rule:
             let start = out.length
-            out.append(NSAttributedString(string: "⁂\n", attributes: base(style.font(), paragraph(spacingBefore: 6, spacing: style.fontSize, indent: quoteIndent, align: .center), color: .tertiaryLabelColor)))
+            out.append(NSAttributedString(string: "⁂\n", attributes: base(style.font(), paragraph(spacingBefore: 6, spacing: style.fontSize, indent: baseIndent, align: .center), color: .tertiaryLabelColor)))
             ranges.append((block.id, NSRange(location: start, length: 1)))
         }
+    }
+
+    mutating func commentHeaderBlock(
+        _ id: String,
+        depth: Int,
+        author: String,
+        isOp: Bool,
+        floor: String?,
+        time: String?,
+        score: String?,
+        indent: CGFloat,
+        collapsedHiddenReplies: Int?,
+        isFirstReply: Bool
+    ) {
+        let collapsed = collapsedHiddenReplies != nil
+        let spacingBefore: CGFloat = depth <= 1 ? (isFirstReply ? 2 : 18) : 10
+        let spacingAfter: CGFloat = collapsed ? style.fontSize * 0.45 : style.fontSize * 0.3
+        let p = paragraph(spacingBefore: spacingBefore, spacing: spacingAfter, indent: indent, lineHeight: 1.25)
+        let mark = CommentHeaderMark(blockID: id, depth: depth, isCollapsed: collapsed, isFirstReply: isFirstReply)
+
+        let line = NSMutableAttributedString()
+        let metaFont = NSFont.monospacedDigitSystemFont(ofSize: style.fontSize * 0.78, weight: .regular)
+        let authorFont = NSFont.systemFont(ofSize: style.fontSize * 0.84, weight: .semibold)
+        let badgeFont = NSFont.systemFont(ofSize: style.fontSize * 0.68, weight: .semibold)
+
+        line.append(NSAttributedString(string: collapsed ? "▸ " : "▾ ", attributes: [
+            .font: metaFont, .foregroundColor: NSColor(Theme.text3), .paragraphStyle: p, .eddyCommentHeader: mark,
+        ]))
+
+        if let floor, !floor.isEmpty {
+            line.append(NSAttributedString(string: floor + "  ", attributes: [
+                .font: metaFont, .foregroundColor: NSColor(Theme.text2), .paragraphStyle: p, .eddyCommentHeader: mark,
+            ]))
+        }
+
+        let displayAuthor = author.isEmpty ? "Anonymous" : author
+        line.append(NSAttributedString(string: displayAuthor, attributes: [
+            .font: authorFont,
+            .foregroundColor: isOp ? NSColor(Theme.accent) : NSColor(Theme.text1),
+            .paragraphStyle: p,
+            .eddyCommentHeader: mark,
+        ]))
+
+        if isOp {
+            line.append(NSAttributedString(string: " ", attributes: [.font: metaFont, .paragraphStyle: p, .eddyCommentHeader: mark]))
+            line.append(NSAttributedString(string: " OP ", attributes: [
+                .font: badgeFont,
+                .foregroundColor: NSColor(Theme.accent),
+                .backgroundColor: NSColor(Theme.accent).withAlphaComponent(0.14),
+                .paragraphStyle: p,
+                .eddyCommentHeader: mark,
+            ]))
+        }
+
+        var metaParts: [String] = []
+        if let time, !time.isEmpty { metaParts.append(time) }
+        if let score, !score.isEmpty { metaParts.append(score) }
+        if !metaParts.isEmpty {
+            line.append(NSAttributedString(string: "  ·  " + metaParts.joined(separator: "  ·  "), attributes: [
+                .font: metaFont, .foregroundColor: NSColor(Theme.text2), .paragraphStyle: p, .eddyCommentHeader: mark,
+            ]))
+        }
+
+        if let hidden = collapsedHiddenReplies {
+            let note = hidden > 0
+                ? "  ·  \(hidden) \(hidden == 1 ? "reply" : "replies") hidden"
+                : "  ·  collapsed"
+            line.append(NSAttributedString(string: note, attributes: [
+                .font: metaFont, .foregroundColor: NSColor(Theme.text3), .paragraphStyle: p, .eddyCommentHeader: mark,
+            ]))
+        }
+
+        style.fonts.typeset(line)
+        let start = out.length
+        out.append(line)
+        ranges.append((id, NSRange(location: start, length: out.length - start)))
+        out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: p, .eddyCommentHeader: mark]))
     }
 
     /// An `eddy-media:` link the reader hands to the media viewer.
@@ -378,9 +583,20 @@ private struct Builder {
         out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: p, .eddyCode: mark]))
     }
 
-    func inline(_ runs: [RunView], font: NSFont, color: NSColor, p: NSParagraphStyle) -> NSAttributedString {
+    mutating func inline(_ runs: [RunView], font: NSFont, color: NSColor, p: NSParagraphStyle) -> NSAttributedString {
         let s = NSMutableAttributedString()
         for run in runs {
+            if let src = run.image {
+                let h = ceil(font.pointSize * 1.4)
+                let attachment = ImageAttachment(url: src, alt: run.text, width: nil, height: nil, inlineHeight: h)
+                images.append(attachment)
+                let a = NSMutableAttributedString(attachment: attachment)
+                var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: p, .font: font]
+                if let link = run.link, let url = URL(string: link) { attrs[.link] = url }
+                a.addAttributes(attrs, range: NSRange(location: 0, length: a.length))
+                s.append(a)
+                continue
+            }
             if run.math {
                 let a = NSMutableAttributedString(attachment: MathRenderer.attachment(run.text, size: font.pointSize, display: false))
                 a.addAttributes([.paragraphStyle: p, .font: font], range: NSRange(location: 0, length: a.length))

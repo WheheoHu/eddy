@@ -599,3 +599,55 @@ fn latexml_figures_svgs_and_equation_tables_convert_cleanly() {
         tables[1][1].cells[1].runs
     );
 }
+
+#[test]
+fn comment_sections_and_inline_smilies_preserve_structure() {
+    let d = doc(r##"
+        <p>Opening post<img class="smile_ac" src="https://img4.nga.cn/ngabbs/post/smile/ac15.png" alt="哭笑">end.<br><br>Second paragraph.</p>
+        <section data-eddy-comment="1" data-depth="1" data-author="Alice" data-op="1" data-floor="#1" data-time="12:00" data-score="+3">
+            <blockquote><p>Quoted text</p></blockquote>
+            <p>Reply body</p>
+        </section>
+        <section data-eddy-comment="1" data-depth="2" data-author="Bob">
+            <p>Nested reply</p>
+        </section>
+    "##);
+    assert_eq!(d.blocks[0].comment_depth, 0);
+    assert_eq!(d.blocks[0].plain_text(), "Opening post[哭笑]end.");
+    assert_eq!(d.blocks[1].plain_text(), "Second paragraph.");
+
+    let BlockKind::CommentHeader {
+        author,
+        is_op,
+        floor,
+        time,
+        score,
+    } = &d.blocks[2].kind
+    else {
+        panic!("expected CommentHeader, got {:?}", d.blocks[2].kind);
+    };
+    assert_eq!(d.blocks[2].comment_depth, 1);
+    assert_eq!(author, "Alice");
+    assert!(*is_op);
+    assert_eq!(floor.as_deref(), Some("#1"));
+    assert_eq!(time.as_deref(), Some("12:00"));
+    assert_eq!(score.as_deref(), Some("+3"));
+
+    assert_eq!(d.blocks[3].comment_depth, 1);
+    assert_eq!(d.blocks[3].quote_depth, 1);
+    assert_eq!(d.blocks[4].comment_depth, 1);
+    assert_eq!(d.blocks[4].quote_depth, 0);
+
+    assert_eq!(d.blocks[5].comment_depth, 2);
+    assert!(matches!(d.blocks[5].kind, BlockKind::CommentHeader { .. }));
+    assert_eq!(d.blocks[6].comment_depth, 2);
+    assert_eq!(d.blocks[6].plain_text(), "Nested reply");
+
+    // Translation skips CommentHeader blocks.
+    let segs = translation_segments(&d);
+    assert!(
+        !segs
+            .iter()
+            .any(|s| s.id == d.blocks[2].id || s.id == d.blocks[5].id)
+    );
+}

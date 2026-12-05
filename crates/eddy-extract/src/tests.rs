@@ -383,3 +383,259 @@ fn latexml_arxiv_articles_keep_figures_tables_and_mathml() {
     assert!(out.content_html.contains("ltx_guessed_headers"));
     assert!(out.content_html.contains("<math"));
 }
+
+#[test]
+fn nga_thread_extracts_op_floors_quotes_smilies_and_scores() {
+    let page = r#"<!doctype html><html><head><title>这猪术也太没脑子了吧 NGA玩家社区</title></head><body>
+    <div id="mainmenu">开始 登录</div>
+    <div id="m_nav"><div class="nav"><a class="nav_root">N G A</a><a href="/read.php?tid=47987217" class="nav_link">这猪术也太没脑子了吧</a></div></div>
+    <div id="m_posts"><div id="m_posts_c">
+      <table class="forumbox postbox"><tbody>
+        <tr id="post1strow0" class="postrow row2">
+          <td class="c1"></td>
+          <td class="c2" id="postcontainer0">
+            <span id="posterinfo0" class="posterInfoLine">
+              <img src="data:image/svg+xml,abc" class="avatar">
+              <a href="nuke.php?func=ucp&amp;uid=62831279" id="postauthor0" class="userlink author b">UID:6283<b class="block_txt">1279</b></a>
+              <span class="usercol nobr">声望 <span class="userval">持盾卫士</span></span>
+            </span>
+            <div class="postInfo" id="postInfo0">
+              <a class="postinfot postoptswb stxt" id="postoptswb0">#0</a>
+              <span id="postdate0" class="postinfot postdatec stxt">2026-11-26 12:16</span>
+            </div>
+            <span id="postcontentandsubject0">
+              <div><h3 id="postsubject0">这猪术也太没脑子了吧</h3></div>
+              <p id="postcontent0" class="postcontent ubbcode">我是玩脏牧的<img class="smile_ac" src="https://img4.nga.cn/ngabbs/post/smile/ac18.png" alt="喷"><img src="https://img.nga.cn/attachments/mon_202611/26/a.jpg" alt=""></p>
+            </span>
+            <h4 class="silver subtitle postbodysubtitle">附件</h4>
+            <span id="postattach0"><a class="contentFullWidthButton">显示全部附件</a></span>
+          </td>
+        </tr>
+      </tbody></table>
+      <table class="forumbox postbox"><tbody>
+        <tr id="post1strow2" class="postrow row1">
+          <td class="c1"></td>
+          <td class="c2" id="postcontainer2">
+            <span id="posterinfo2" class="posterInfoLine">
+              <a href="nuke.php?func=ucp&amp;uid=62831279" id="postauthor2" class="userlink author b">UID:6283<b>1279</b></a>
+            </span>
+            <div class="postInfo" id="postInfo2">
+              <a class="postinfot postoptswb stxt" id="postoptswb2">#2</a>
+              <span id="postdate2" class="postinfot postdatec stxt">2026-11-26 12:25</span>
+            </div>
+            <span id="postcontentandsubject2">
+              <span id="postcontent2" class="postcontent ubbcode">
+                <div class="quote">
+                  <a href="/read.php?tid=47987217#pid1" class="block_txt block_txt_c2">+</a>
+                  <a href="javascript:void(0)" class="block_txt block_txt_c0">R</a>
+                  by <a href="/nuke.php?func=ucp&amp;uid=41290211" class="userlink b">[<b class="block_txt">未</b>央之界]</a>
+                  <span class="xtxt silver">(2026-11-26 12:24)</span>不然怎么叫轮椅
+                </div>有个手指头就能玩，胜率还高
+              </span>
+            </span>
+            <div class="posterInfoLine posterInfoLineB"><span class="recommendvalue">2</span></div>
+          </td>
+        </tr>
+      </tbody></table>
+    </div></div></body></html>"#;
+
+    let out = extract(page, "https://bbs.nga.cn/read.php?tid=47987217", None).unwrap();
+    assert_eq!(out.title.as_deref(), Some("这猪术也太没脑子了吧"));
+    assert_eq!(out.byline.as_deref(), Some("UID:62831279"));
+    assert!(!out.content_html.contains("持盾卫士"));
+    assert!(!out.content_html.contains("显示全部附件"));
+
+    let doc = html_to_document(
+        &out.content_html,
+        &ConvertOptions {
+            base_url: Some("https://bbs.nga.cn/read.php?tid=47987217"),
+            title: out.title.as_deref(),
+        },
+    );
+    // Main post keeps inline smiley inside the paragraph and attachment image as block image.
+    let op_para = doc
+        .blocks
+        .iter()
+        .find(|b| b.comment_depth == 0 && matches!(b.kind, eddy_model::BlockKind::Paragraph { .. }))
+        .unwrap();
+    let eddy_model::BlockKind::Paragraph { runs } = &op_para.kind else {
+        panic!()
+    };
+    assert!(
+        runs.iter().any(|r| r.image.as_deref()
+            == Some("https://img4.nga.cn/ngabbs/post/smile/ac18.png")
+            && r.text == "喷"),
+        "{runs:?}"
+    );
+    assert!(doc.blocks.iter().any(|b| b.comment_depth == 0
+        && matches!(&b.kind, eddy_model::BlockKind::Image { src, .. } if src == "https://img.nga.cn/attachments/mon_202611/26/a.jpg")));
+
+    // Floor #2 is marked OP with floor, time, and +2 score; quote has quote_depth=1 without "+ R".
+    let header = doc
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, eddy_model::BlockKind::CommentHeader { .. }))
+        .unwrap();
+    assert_eq!(header.comment_depth, 1);
+    assert_eq!(
+        header.kind,
+        eddy_model::BlockKind::CommentHeader {
+            author: "UID:62831279".into(),
+            is_op: true,
+            floor: Some("#2".into()),
+            time: Some("2026-11-26 12:25".into()),
+            score: Some("+2".into()),
+        }
+    );
+    assert!(doc.blocks.iter().any(|b| b.comment_depth == 1
+        && b.quote_depth == 1
+        && b.plain_text().contains("不然怎么叫轮椅")
+        && !b.plain_text().contains("+ R")));
+    assert!(doc.blocks.iter().any(|b| b.comment_depth == 1
+        && b.quote_depth == 0
+        && b.plain_text().contains("有个手指头就能玩")));
+}
+
+#[test]
+fn hacker_news_extracts_nesting_quotes_and_strips_chrome() {
+    let page = r##"<!doctype html><html><head><title>Tell HN: Test | Hacker News</title></head><body>
+    <table class="fatitem"><tbody>
+      <tr class="athing submission" id="100">
+        <td class="title"><span class="titleline"><a href="https://example.org/paper">Tell HN: Test</a></span></td>
+      </tr>
+      <tr><td class="subtext"><span class="subline">
+        <span class="score">249 points</span> by <a href="user?id=dang">dang</a>
+        <span class="age"><a href="item?id=100">7 hours ago</a></span> | <a href="item?id=100">91 comments</a>
+      </span></td></tr>
+      <tr><td><div class="toptext">Opening context paragraph.</div></td></tr>
+    </tbody></table>
+    <table class="comment-tree"><tbody>
+      <tr class="athing comtr" id="101"><td><table><tr>
+        <td class="ind" indent="0"><img src="s.gif" width="0"></td>
+        <td class="default">
+          <div><span class="comhead"><a href="user?id=alice">alice</a> <span class="age"><a href="item?id=101">2 hours ago</a></span><span class="navs"> | <a href="#102">next</a> <a class="togg">[–]</a></span></span></div>
+          <div class="comment"><div class="commtext">Top level comment.<p>Second paragraph.</p></div><div class="reply"><p><font><u><a href="reply?id=101">reply</a></u></font></p></div></div>
+        </td>
+      </tr></table></td></tr>
+      <tr class="athing comtr" id="102"><td><table><tr>
+        <td class="ind" indent="1"><img src="s.gif" width="40"></td>
+        <td class="default">
+          <div><span class="comhead"><a href="user?id=dang">dang</a> <span class="age"><a href="item?id=102">1 hour ago</a></span><span class="navs"> | <a href="#101">parent</a></span></span></div>
+          <div class="comment"><div class="commtext">&gt; Top level comment.<p>OP replies here.</p></div><div class="reply"><a href="reply?id=102">reply</a></div></div>
+        </td>
+      </tr></table></td></tr>
+      <tr class="athing comtr" id="103"><td><table><tr>
+        <td class="ind" indent="2"><img src="s.gif" width="80"></td>
+        <td class="default">
+          <div><span class="comhead"><a href="user?id=bob">bob</a> <span class="age"><a href="item?id=103">30 minutes ago</a></span></span></div>
+          <div class="comment"><div class="commtext">[dead]</div></div>
+        </td>
+      </tr></table></td></tr>
+    </tbody></table></body></html>"##;
+
+    let out = extract(page, "https://news.ycombinator.com/item?id=100", None).unwrap();
+    assert_eq!(out.title.as_deref(), Some("Tell HN: Test"));
+    assert!(!out.content_html.contains("reply?id="));
+    assert!(!out.content_html.contains("[–]"));
+
+    let doc = html_to_document(
+        &out.content_html,
+        &ConvertOptions {
+            base_url: Some("https://news.ycombinator.com/item?id=100"),
+            title: out.title.as_deref(),
+        },
+    );
+    let headers: Vec<_> = doc
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            eddy_model::BlockKind::CommentHeader { author, is_op, .. } => {
+                Some((b.comment_depth, author.as_str(), *is_op))
+            }
+            _ => None,
+        })
+        .collect();
+    // Leaf [dead] comment is skipped; alice is depth 1, dang (OP) is depth 2.
+    assert_eq!(headers, vec![(1, "alice", false), (2, "dang", true)]);
+    // Quoted `>` line in dang's comment became a blockquote at comment_depth=2, quote_depth=1.
+    assert!(doc.blocks.iter().any(|b| b.comment_depth == 2
+        && b.quote_depth == 1
+        && b.plain_text() == "Top level comment."));
+    // Translation skips CommentHeader blocks.
+    let segs = eddy_doc::translation_segments(&doc);
+    assert!(
+        segs.iter()
+            .all(|s| s.text != "alice" && s.text != "dang (OP)")
+    );
+}
+
+#[test]
+fn v2ex_reddit_and_lobsters_threads_extract_structured_comments() {
+    let v2ex = r#"<html><head><title>Rust 问题 - V2EX</title></head><body><div id="Main">
+      <div class="box">
+        <div class="header"><h1>Rust 问题</h1><small class="gray"><a href="/member/alice">alice</a></small></div>
+        <div class="cell"><div class="topic_content"><p>主贴内容在这里。</p></div></div>
+        <div class="subtle"><span class="fade">第 1 条附言</span><div class="topic_content">补充说明。</div></div>
+      </div>
+      <div class="box">
+        <div class="cell" id="r_1"><strong><a class="dark" href="/member/bob">bob</a></strong><span class="ago">10 分钟前</span><span class="small fade">♥ 3</span><span class="no">1</span><div class="reply_content">很好的问题。</div></div>
+      </div>
+    </div></body></html>"#;
+    let out = extract(v2ex, "https://v2ex.com/t/12345", None).unwrap();
+    let doc = html_to_document(&out.content_html, &ConvertOptions::default());
+    assert!(doc.blocks.iter().any(|b| matches!(
+        &b.kind,
+        eddy_model::BlockKind::CommentHeader { author, floor: Some(f), score: Some(s), .. }
+        if author == "bob" && f == "#1" && s == "♥ 3"
+    )));
+
+    let reddit = r#"<html><body>
+      <shreddit-post post-title="Ask Reddit" author="opuser" score="99" comment-count="2">
+        <div slot="text-body"><p>Post body text.</p></div>
+      </shreddit-post>
+      <shreddit-comment author="c1" depth="0" score="12"><div slot="comment"><p>First reply.</p></div>
+        <shreddit-comment author="opuser" depth="1" score="5"><div slot="comment"><p>OP follow-up.</p></div></shreddit-comment>
+      </shreddit-comment>
+    </body></html>"#;
+    let out = extract(
+        reddit,
+        "https://www.reddit.com/r/rust/comments/abc/ask/",
+        None,
+    )
+    .unwrap();
+    let doc = html_to_document(&out.content_html, &ConvertOptions::default());
+    let headers: Vec<_> = doc
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            eddy_model::BlockKind::CommentHeader { author, is_op, .. } => {
+                Some((b.comment_depth, author.as_str(), *is_op))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(headers, vec![(1, "c1", false), (2, "opuser", true)]);
+
+    let lobsters = r#"<html><body>
+      <div class="story_liner"><div class="link"><a class="u-url" href="https://example.com/a">A Story</a></div><div class="byline"><a class="u-author" href="/~carol">carol</a></div></div>
+      <ol class="comments comments1"><li class="comments_subtree">
+        <div class="comment"><div class="byline"><a href="/~dave">dave</a></div><div class="comment_text"><p>Nice post.</p></div></div>
+        <ol class="comments"><li class="comments_subtree">
+          <div class="comment"><div class="byline"><a href="/~carol" class="op">carol</a></div><div class="comment_text"><p>Thanks!</p></div></div>
+        </li></ol>
+      </li></ol>
+    </body></html>"#;
+    let out = extract(lobsters, "https://lobste.rs/s/xyz/a_story", None).unwrap();
+    let doc = html_to_document(&out.content_html, &ConvertOptions::default());
+    let headers: Vec<_> = doc
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            eddy_model::BlockKind::CommentHeader { author, is_op, .. } => {
+                Some((b.comment_depth, author.as_str(), *is_op))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(headers, vec![(1, "dave", false), (2, "carol", true)]);
+}

@@ -18,6 +18,10 @@ pub struct Block {
     pub id: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quote_depth: u8,
+    /// Depth inside a discussion comment tree: 0 = main post / article,
+    /// 1 = top-level comment or forum floor, 2+ = nested reply.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub comment_depth: u8,
     pub kind: BlockKind,
 }
 
@@ -67,6 +71,18 @@ pub enum BlockKind {
         poster: Option<String>,
         title: Option<String>,
     },
+    /// Header of a reply or comment in a discussion thread.
+    CommentHeader {
+        author: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_op: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<String>,
+    },
     Rule,
 }
 
@@ -81,6 +97,7 @@ impl BlockKind {
             BlockKind::Image { .. } => "image",
             BlockKind::Table { .. } => "table",
             BlockKind::Media { .. } => "media",
+            BlockKind::CommentHeader { .. } => "comment_header",
             BlockKind::Rule => "rule",
         }
     }
@@ -131,7 +148,8 @@ pub struct TableCell {
 }
 
 /// Inline text with uniform style. A run with `math == true` holds LaTeX in
-/// `text` and renders as a single attachment character.
+/// `text` and renders as a single attachment character; one with `image` set
+/// holds a small inline image (such as a forum smiley) with `text` as its alt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub text: String,
@@ -141,6 +159,8 @@ pub struct Run {
     pub link: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub math: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 fn is_zero_u16(v: &u16) -> bool {
@@ -166,6 +186,7 @@ impl Run {
             style: 0,
             link: None,
             math: false,
+            image: None,
         }
     }
 
@@ -175,6 +196,17 @@ impl Run {
             style: 0,
             link: None,
             math: true,
+            image: None,
+        }
+    }
+
+    pub fn inline_image(src: impl Into<String>, alt: impl Into<String>) -> Self {
+        Run {
+            text: alt.into(),
+            style: 0,
+            link: None,
+            math: false,
+            image: Some(src.into()),
         }
     }
 }
@@ -210,11 +242,24 @@ pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
 impl Block {
     /// Text whose UTF-16 offsets match what renderers lay out: inline math
-    /// collapses to one attachment character.
+    /// and inline images collapse to one attachment character.
     pub fn layout_text(&self) -> String {
         match &self.kind {
             BlockKind::Code { text, .. } => text.clone(),
             BlockKind::Math { .. } => OBJECT_REPLACEMENT.to_string(),
+            BlockKind::CommentHeader {
+                author,
+                is_op,
+                floor,
+                time,
+                score,
+            } => comment_header_text(
+                author,
+                *is_op,
+                floor.as_deref(),
+                time.as_deref(),
+                score.as_deref(),
+            ),
             BlockKind::Table { rows } => rows
                 .iter()
                 .map(|r| {
@@ -235,6 +280,19 @@ impl Block {
         match &self.kind {
             BlockKind::Code { text, .. } => text.clone(),
             BlockKind::Math { tex } => tex.clone(),
+            BlockKind::CommentHeader {
+                author,
+                is_op,
+                floor,
+                time,
+                score,
+            } => comment_header_text(
+                author,
+                *is_op,
+                floor.as_deref(),
+                time.as_deref(),
+                score.as_deref(),
+            ),
             BlockKind::Table { rows } => rows
                 .iter()
                 .map(|r| {
@@ -259,10 +317,40 @@ impl Block {
     }
 }
 
+pub fn comment_header_text(
+    author: &str,
+    is_op: bool,
+    floor: Option<&str>,
+    time: Option<&str>,
+    score: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(f) = floor.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(f.to_string());
+    }
+    let author = author.trim();
+    if !author.is_empty() {
+        if is_op {
+            parts.push(format!("{author} (OP)"));
+        } else {
+            parts.push(author.to_string());
+        }
+    } else if is_op {
+        parts.push("OP".to_string());
+    }
+    if let Some(t) = time.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(t.to_string());
+    }
+    if let Some(s) = score.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(s.to_string());
+    }
+    parts.join(" · ")
+}
+
 pub fn runs_layout_text(runs: &[Run]) -> String {
     runs.iter()
         .map(|r| {
-            if r.math {
+            if r.math || r.image.is_some() {
                 OBJECT_REPLACEMENT.to_string()
             } else {
                 r.text.clone()
@@ -276,6 +364,13 @@ pub fn runs_plain_text(runs: &[Run]) -> String {
         .map(|r| {
             if r.math {
                 format!("${}$", r.text)
+            } else if r.image.is_some() {
+                let alt = r.text.trim().trim_matches(['[', ']']);
+                if alt.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{alt}]")
+                }
             } else {
                 r.text.clone()
             }
@@ -297,7 +392,12 @@ impl Document {
     pub fn text_len(&self) -> usize {
         self.blocks
             .iter()
-            .filter(|b| !matches!(b.kind, BlockKind::Code { .. }))
+            .filter(|b| {
+                !matches!(
+                    b.kind,
+                    BlockKind::Code { .. } | BlockKind::CommentHeader { .. }
+                )
+            })
             .map(|b| {
                 b.plain_text()
                     .chars()
@@ -323,7 +423,14 @@ impl Document {
             let text: String = runs
                 .iter()
                 .map(|r| {
-                    if !r.math {
+                    if r.image.is_some() {
+                        let alt = r.text.trim().trim_matches(['[', ']']);
+                        if alt.is_empty() {
+                            String::new()
+                        } else {
+                            format!("[{alt}]")
+                        }
+                    } else if !r.math {
                         r.text.clone()
                     } else if r.text.chars().count() <= 12 {
                         r.text

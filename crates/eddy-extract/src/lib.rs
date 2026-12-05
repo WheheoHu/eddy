@@ -3,6 +3,7 @@
 //! (table of contents) detection.
 
 mod series;
+mod thread;
 mod truncation;
 
 use std::sync::LazyLock;
@@ -41,6 +42,11 @@ pub fn extract(html: &str, url: &str, rule: Option<&SiteRule>) -> Result<Extract
     let html = preserve_code_languages(&html);
     if rule.is_none()
         && let Some(extracted) = extract_latexml(&html)
+    {
+        return Ok(extracted);
+    }
+    if rule.is_none()
+        && let Some(extracted) = thread::extract_thread(&html, url)
     {
         return Ok(extracted);
     }

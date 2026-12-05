@@ -171,6 +171,41 @@ hr {
   margin: 1.8em auto;
   width: 40%;
 }
+.comment-thread {
+  border-left: 2px solid #d1d1d6;
+  margin: 0.4em 0 0.4em 0.4em;
+  padding-left: 0.9em;
+}
+.comment-header {
+  font-size: 0.86em;
+  color: #636366;
+  margin-top: 1.1em;
+  margin-bottom: 0.35em;
+}
+.comment-header.comment-top {
+  border-top: 1px solid #e5e5ea;
+  padding-top: 0.85em;
+  margin-top: 1.3em;
+}
+.comment-author {
+  font-weight: 600;
+  color: #1c1c1e;
+}
+.comment-op {
+  font-size: 0.82em;
+  font-weight: 600;
+  color: #1f5fbf;
+  background: rgba(31, 95, 191, 0.12);
+  padding: 0.08em 0.35em;
+  border-radius: 3px;
+  margin-left: 0.3em;
+}
+img.inline-emoji {
+  height: 1.35em;
+  width: auto;
+  vertical-align: -0.22em;
+  display: inline;
+}
 "#;
 
 fn is_valid_xml_char(c: char) -> bool {
@@ -650,6 +685,7 @@ fn render_chapter_body(ch: &PreparedExportChapter, input: &EpubPackageInput<'_>)
         out.push_str("  </aside>\n");
     }
 
+    let mut thread_depth = 0u8;
     let mut quote_depth = 0u8;
     // Stack of open list types (`true` = `<ol>`, `false` = `<ul>`), each holding an open `<li>`.
     let mut list_stack: Vec<bool> = Vec::new();
@@ -669,6 +705,22 @@ fn render_chapter_body(ch: &PreparedExportChapter, input: &EpubPackageInput<'_>)
     };
 
     for block in &ch.document.blocks {
+        let target_thread = block.comment_depth.saturating_sub(1).min(6);
+        if target_thread != thread_depth {
+            close_lists(&mut out, &mut list_stack, &mut li_open);
+            while quote_depth > 0 {
+                out.push_str("  </blockquote>\n");
+                quote_depth -= 1;
+            }
+            while thread_depth > target_thread {
+                out.push_str("  </div>\n");
+                thread_depth -= 1;
+            }
+            while thread_depth < target_thread {
+                out.push_str("  <div class=\"comment-thread\">\n");
+                thread_depth += 1;
+            }
+        }
         if block.quote_depth != quote_depth {
             close_lists(&mut out, &mut list_stack, &mut li_open);
             while quote_depth > block.quote_depth {
@@ -752,6 +804,10 @@ fn render_chapter_body(ch: &PreparedExportChapter, input: &EpubPackageInput<'_>)
     while quote_depth > 0 {
         out.push_str("  </blockquote>\n");
         quote_depth -= 1;
+    }
+    while thread_depth > 0 {
+        out.push_str("  </div>\n");
+        thread_depth -= 1;
     }
 
     (out, has_math)
@@ -980,6 +1036,49 @@ fn render_non_list_block(
                 )
             }
         }
+        BlockKind::CommentHeader {
+            author,
+            is_op,
+            floor,
+            time,
+            score,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(f) = floor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_xml(f));
+            }
+            let author_trimmed = author.trim();
+            if !author_trimmed.is_empty() {
+                let mut a = format!(
+                    "<span class=\"comment-author\">{}</span>",
+                    escape_xml(author_trimmed)
+                );
+                if *is_op {
+                    a.push_str("<span class=\"comment-op\">OP</span>");
+                }
+                parts.push(a);
+            } else if *is_op {
+                parts.push("<span class=\"comment-op\">OP</span>".to_string());
+            }
+            if let Some(t) = time.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_xml(t));
+            }
+            if let Some(s) = score.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_xml(s));
+            }
+            let cls = if block.comment_depth <= 1 {
+                "comment-header comment-top"
+            } else {
+                "comment-header"
+            };
+            (
+                format!(
+                    "  <div id=\"{id_attr}\" class=\"{cls}\">{}</div>\n",
+                    parts.join(" · ")
+                ),
+                false,
+            )
+        }
         BlockKind::Rule => (format!("  <hr id=\"{id_attr}\"/>\n"), false),
         BlockKind::ListItem { .. } => unreachable!("handled in list loop"),
     }
@@ -1052,6 +1151,21 @@ fn render_runs(runs: &[Run], input: &EpubPackageInput<'_>) -> (String, bool) {
     let mut out = String::new();
     let mut has_math = false;
     for run in runs {
+        if let Some(src) = &run.image {
+            if let Some(img) = input.images.get(src) {
+                out.push_str(&format!(
+                    r#"<img class="inline-emoji" src="{}" alt="{}"/>"#,
+                    escape_xml(&img.archive_path),
+                    escape_xml(&run.text),
+                ));
+            } else {
+                let alt = run.text.trim().trim_matches(['[', ']']);
+                if !alt.is_empty() {
+                    out.push_str(&escape_xml(&format!("[{alt}]")));
+                }
+            }
+            continue;
+        }
         if run.math {
             let trimmed = run.text.trim();
             if !trimmed.is_empty() {

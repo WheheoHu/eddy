@@ -36,16 +36,24 @@ impl Document {
             if body.is_empty() {
                 continue;
             }
+            let effective_depth = |b: &Block| b.quote_depth + b.comment_depth.saturating_sub(1);
             if !out.is_empty() {
                 out.push('\n');
-                // A blank line between blocks, inside the quote both are in.
+                // A blank line between blocks, inside the quote/thread both are in.
                 if !continues_list(previous, block) {
-                    let shared = previous.map_or(0, |p| p.quote_depth.min(block.quote_depth));
+                    let shared =
+                        previous.map_or(0, |p| effective_depth(p).min(effective_depth(block)));
                     out.push_str(quote_prefix(shared).trim_end());
                     out.push('\n');
                 }
             }
-            let prefix = quote_prefix(block.quote_depth);
+            if matches!(block.kind, BlockKind::CommentHeader { .. })
+                && block.comment_depth == 1
+                && !out.is_empty()
+            {
+                out.push_str("---\n\n");
+            }
+            let prefix = quote_prefix(effective_depth(block));
             for (i, line) in body.split('\n').enumerate() {
                 if i > 0 {
                     out.push('\n');
@@ -91,9 +99,10 @@ fn quote_prefix(depth: u8) -> String {
 /// follows it without a blank line.
 fn continues_list(previous: Option<&Block>, block: &Block) -> bool {
     match (previous.map(|p| &p.kind), &block.kind) {
-        (Some(BlockKind::ListItem { .. }), BlockKind::ListItem { marker: true, .. }) => {
-            previous.is_some_and(|p| p.quote_depth == block.quote_depth)
-        }
+        (Some(BlockKind::ListItem { .. }), BlockKind::ListItem { marker: true, .. }) => previous
+            .is_some_and(|p| {
+                p.quote_depth == block.quote_depth && p.comment_depth == block.comment_depth
+            }),
         _ => false,
     }
 }
@@ -184,6 +193,35 @@ fn render_block(block: &Block) -> String {
                 None => format!("[{}]({target})", label(title.unwrap_or(src))),
             }
         }
+        BlockKind::CommentHeader {
+            author,
+            is_op,
+            floor,
+            time,
+            score,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(f) = floor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_text(f));
+            }
+            let author = author.trim();
+            if !author.is_empty() {
+                let mut a = format!("**{}**", escape_text(author));
+                if *is_op {
+                    a.push_str(" `[OP]`");
+                }
+                parts.push(a);
+            } else if *is_op {
+                parts.push("`[OP]`".to_string());
+            }
+            if let Some(t) = time.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_text(t));
+            }
+            if let Some(s) = score.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(escape_text(s));
+            }
+            parts.join(" · ")
+        }
         BlockKind::Rule => "---".to_string(),
     }
 }
@@ -266,6 +304,7 @@ enum Piece<'a> {
     Space(&'a str),
     Code(&'a str),
     Math(&'a str),
+    Image { src: &'a str, alt: &'a str },
 }
 
 /// Styles written with delimiters around the text, outermost first when
@@ -293,9 +332,20 @@ fn delimiters(bit: u16) -> (&'static str, &'static str) {
 fn styled(runs: &[Run]) -> String {
     let delimited = DELIMITED.iter().fold(0, |all, d| all | d.0);
     let mut pieces: Vec<(Piece, u16)> = Vec::new();
-    for run in runs.iter().filter(|r| !r.text.is_empty()) {
+    for run in runs
+        .iter()
+        .filter(|r| r.image.is_some() || !r.text.is_empty())
+    {
         let bits = run.style & delimited;
-        if run.math {
+        if let Some(src) = run.image.as_deref() {
+            pieces.push((
+                Piece::Image {
+                    src,
+                    alt: &run.text,
+                },
+                0,
+            ));
+        } else if run.math {
             pieces.push((Piece::Math(&run.text), bits));
         } else if run.style & style::CODE != 0 {
             pieces.push((Piece::Code(&run.text), bits));
@@ -358,6 +408,16 @@ fn styled(runs: &[Run]) -> String {
                 out.push('$');
                 out.push_str(tex);
                 out.push('$');
+            }
+            Piece::Image { src, alt } => {
+                if src.starts_with("data:") {
+                    let alt = alt.trim();
+                    if !alt.is_empty() {
+                        out.push_str(&escape_text(&format!("[{alt}]")));
+                    }
+                } else {
+                    out.push_str(&format!("![{}]({})", label(alt), link_target(src)));
+                }
             }
         }
     }
@@ -542,6 +602,7 @@ mod tests {
         Block {
             id: String::new(),
             quote_depth: 0,
+            comment_depth: 0,
             kind,
         }
     }
@@ -550,6 +611,7 @@ mod tests {
         Block {
             id: String::new(),
             quote_depth: depth,
+            comment_depth: 0,
             kind,
         }
     }
