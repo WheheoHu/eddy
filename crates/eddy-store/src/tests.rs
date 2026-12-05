@@ -99,9 +99,18 @@ fn last_writer_wins_per_field_and_duplicates_are_ignored() {
             .unwrap()
     );
     assert!(s.item("a").unwrap().unwrap().item.read);
-    // Remote ops are not re-uploaded; the local one is.
+    // The superseded local write (`dev1` STARRED) was compacted away by `dev2`'s
+    // newer remote write, so nothing stale is queued for upload.
+    assert!(s.unuploaded_ops(100).unwrap().is_empty());
+    // An unsuperseded local write on another field stays queued, while remote ops do not.
+    s.record_local(
+        &op(30, "dev1", Entity::Item, "a", fields::FINISHED, json!(true)),
+        false,
+    )
+    .unwrap();
     let pending = s.unuploaded_ops(100).unwrap();
     assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].op.field, fields::FINISHED);
     assert_eq!(pending[0].op.hlc.node, "dev1");
 }
 
@@ -934,4 +943,541 @@ fn a_source_that_goes_takes_its_articles_out_of_the_lists() {
     assert_eq!(listed(&s), ["d"]);
     s.remove_sources_not_in("acct", &[]).unwrap();
     assert!(s.source("third").unwrap().is_none());
+}
+
+#[test]
+fn oplog_compacts_superseded_fields_and_ignores_losers() {
+    let (_d, s) = store();
+    s.insert_item(&item("a", 1)).unwrap();
+    let loc = |p: f64| {
+        serde_json::to_value(Locator {
+            content_hash: "h".into(),
+            position: Position::Block {
+                block_id: "b1".into(),
+                offset: 0,
+            },
+            quote: TextQuote::default(),
+            progression: p,
+        })
+        .unwrap()
+    };
+    for i in 1..=50u64 {
+        s.record_local(
+            &op(
+                i,
+                "dev1",
+                Entity::Progress,
+                "a",
+                fields::LOCATOR,
+                loc(i as f64 / 50.0),
+            ),
+            false,
+        )
+        .unwrap();
+    }
+    for i in 51..=60u64 {
+        s.record_local(
+            &op(
+                i,
+                "dev1",
+                Entity::Item,
+                "a",
+                fields::READ,
+                json!(i % 2 == 0),
+            ),
+            false,
+        )
+        .unwrap();
+    }
+    // Stale remote writes never enter the op log.
+    assert!(
+        !s.apply_remote(&op(
+            10,
+            "dev2",
+            Entity::Progress,
+            "a",
+            fields::LOCATOR,
+            loc(0.1)
+        ))
+        .unwrap()
+    );
+    assert_eq!(s.count_ops_since(0).unwrap(), 2);
+    assert!(s.max_op_seq().unwrap() >= 60);
+    let pending = s.unuploaded_ops(100).unwrap();
+    assert_eq!(pending.len(), 2);
+    let progress_op = pending
+        .iter()
+        .find(|o| o.op.entity == Entity::Progress)
+        .unwrap();
+    assert_eq!(progress_op.op.hlc.wall_ms, 50);
+    let read_op = pending.iter().find(|o| o.op.field == fields::READ).unwrap();
+    assert_eq!(read_op.op.hlc.wall_ms, 60);
+    assert_eq!(read_op.op.value, json!(true));
+}
+
+#[test]
+fn reset_uploaded_skips_non_interacted_remote_freshrss_bodies_and_keeps_interacted_ones() {
+    let (_d, s) = store();
+    let feed_body = |id: &str, hlc_base: u64, starred: bool, origin: ContentOrigin| {
+        let mut it = item(id, 100);
+        it.starred = starred;
+        let hash = format!("hash-{id}-{}", origin.as_str());
+        let cv = ContentVersion {
+            hash: hash.clone(),
+            item_id: id.into(),
+            origin,
+            source_url: it.url.clone(),
+            raw_blob: format!("raw-{id}"),
+            raw_mime: "text/html".into(),
+            doc_blob: Some(format!("doc-{id}")),
+            doc_schema: Some(1),
+            text_len: 100,
+            created_at: 100,
+        };
+        s.apply_remote(&op(
+            hlc_base,
+            "srv",
+            Entity::Item,
+            id,
+            fields::CREATE,
+            serde_json::to_value(&it).unwrap(),
+        ))
+        .unwrap();
+        s.apply_remote(&op(
+            hlc_base + 1,
+            "srv",
+            Entity::ContentVersion,
+            &hash,
+            fields::CREATE,
+            serde_json::to_value(&cv).unwrap(),
+        ))
+        .unwrap();
+        s.apply_remote(&op(
+            hlc_base + 2,
+            "srv",
+            Entity::Item,
+            id,
+            fields::VERSION,
+            json!(hash),
+        ))
+        .unwrap();
+        s.apply_remote(&op(
+            hlc_base + 3,
+            "srv",
+            Entity::Item,
+            id,
+            "meta",
+            json!({"excerpt": "ex", "text_len": 100, "lang": "en"}),
+        ))
+        .unwrap();
+    };
+
+    // 1. Plain read+finished RSS item: body skipped, state kept.
+    feed_body("plain", 10, false, ContentOrigin::Feed);
+    s.record_local(
+        &op(20, "me", Entity::Item, "plain", fields::READ, json!(true)),
+        false,
+    )
+    .unwrap();
+    s.record_local(
+        &op(
+            21,
+            "me",
+            Entity::Item,
+            "plain",
+            fields::FINISHED,
+            json!(true),
+        ),
+        false,
+    )
+    .unwrap();
+
+    // 2. Starred RSS item: body kept.
+    feed_body("starred", 30, true, ContentOrigin::Feed);
+
+    // 3. Annotated RSS item: body kept.
+    feed_body("annotated", 40, false, ContentOrigin::Feed);
+    s.record_local(
+        &op(
+            45,
+            "me",
+            Entity::Annotation,
+            "ann-1",
+            fields::CREATE,
+            json!({"item_id": "annotated", "locator": {}, "kind": "highlight", "note": "good"}),
+        ),
+        false,
+    )
+    .unwrap();
+
+    // 4. Tagged RSS item: body kept.
+    feed_body("tagged", 50, false, ContentOrigin::Feed);
+    s.record_local(
+        &op(
+            55,
+            "me",
+            Entity::Tag,
+            "tag-1",
+            fields::CREATE,
+            json!({"name": "Read"}),
+        ),
+        false,
+    )
+    .unwrap();
+    s.record_local(
+        &op(
+            56,
+            "me",
+            Entity::ItemTag,
+            "tagged|tag-1",
+            fields::STATE,
+            json!("manual"),
+        ),
+        false,
+    )
+    .unwrap();
+
+    // 5. In-progress RSS item (progress > 0, not finished): body kept.
+    feed_body("reading", 60, false, ContentOrigin::Feed);
+    s.record_local(
+        &op(
+            65,
+            "me",
+            Entity::Progress,
+            "reading",
+            fields::LOCATOR,
+            serde_json::to_value(Locator {
+                content_hash: "hash-reading-feed".into(),
+                position: Position::Block {
+                    block_id: "b1".into(),
+                    offset: 0,
+                },
+                quote: TextQuote::default(),
+                progression: 0.4,
+            })
+            .unwrap(),
+        ),
+        false,
+    )
+    .unwrap();
+
+    // 6. RSS item with fulltext version fetched: body kept.
+    feed_body("fulltext", 70, false, ContentOrigin::Feed);
+    let ft_cv = ContentVersion {
+        hash: "hash-fulltext-ft".into(),
+        item_id: "fulltext".into(),
+        origin: ContentOrigin::Extracted,
+        source_url: Some("https://example.com/fulltext".into()),
+        raw_blob: "raw-ft".into(),
+        raw_mime: "text/html".into(),
+        doc_blob: Some("doc-ft".into()),
+        doc_schema: Some(1),
+        text_len: 500,
+        created_at: 75,
+    };
+    s.record_local(
+        &op(
+            75,
+            "me",
+            Entity::ContentVersion,
+            &ft_cv.hash,
+            fields::CREATE,
+            serde_json::to_value(&ft_cv).unwrap(),
+        ),
+        false,
+    )
+    .unwrap();
+
+    // 7. RSS item with synced AI artifact: body kept.
+    feed_body("ai", 80, false, ContentOrigin::Feed);
+    s.put_ai_artifact(
+        "k-ai",
+        "ai",
+        "summary",
+        "hash-ai-feed",
+        Some("en"),
+        Some("m"),
+        "{}",
+        true,
+    )
+    .unwrap();
+
+    // 8. Deleted (unsubscribed) starred RSS item: body skipped.
+    feed_body("deleted", 90, true, ContentOrigin::Feed);
+    s.apply_remote(&op(
+        95,
+        "srv",
+        Entity::Item,
+        "deleted",
+        fields::DELETED,
+        json!(true),
+    ))
+    .unwrap();
+
+    // 9. Saved web page (upstream_id = None): always kept.
+    let mut saved = item("saved", 100);
+    saved.kind = ItemKind::Saved;
+    saved.upstream_id = None;
+    saved.account_id = None;
+    s.apply_remote(&op(
+        100,
+        "srv",
+        Entity::Item,
+        "saved",
+        fields::CREATE,
+        serde_json::to_value(&saved).unwrap(),
+    ))
+    .unwrap();
+
+    // Mark everything uploaded, then simulate switching to a new server.
+    let all_seqs: Vec<i64> = s
+        .unuploaded_ops(1000)
+        .unwrap()
+        .iter()
+        .map(|o| o.seq)
+        .collect();
+    s.mark_uploaded(&all_seqs).unwrap();
+    s.reset_uploaded().unwrap();
+
+    let queued = s.unuploaded_ops(1000).unwrap();
+    let has = |entity: Entity, id: &str, field: &str| {
+        queued
+            .iter()
+            .any(|o| o.op.entity == entity && o.op.entity_id == id && o.op.field == field)
+    };
+
+    // Plain RSS body ops are skipped, while its read/finished ops still upload.
+    assert!(!has(Entity::Item, "plain", fields::CREATE));
+    assert!(!has(
+        Entity::ContentVersion,
+        "hash-plain-feed",
+        fields::CREATE
+    ));
+    assert!(!has(Entity::Item, "plain", fields::VERSION));
+    assert!(!has(Entity::Item, "plain", "meta"));
+    assert!(has(Entity::Item, "plain", fields::READ));
+    assert!(has(Entity::Item, "plain", fields::FINISHED));
+
+    // Deleted RSS body ops are skipped too.
+    assert!(!has(Entity::Item, "deleted", fields::CREATE));
+    assert!(!has(
+        Entity::ContentVersion,
+        "hash-deleted-feed",
+        fields::CREATE
+    ));
+
+    // Every interacted RSS item keeps its full body so it cannot become orphaned.
+    for id in [
+        "starred",
+        "annotated",
+        "tagged",
+        "reading",
+        "fulltext",
+        "ai",
+    ] {
+        assert!(
+            has(Entity::Item, id, fields::CREATE),
+            "{id} item create kept"
+        );
+        assert!(
+            has(
+                Entity::ContentVersion,
+                &format!("hash-{id}-feed"),
+                fields::CREATE
+            ),
+            "{id} feed version kept"
+        );
+        assert!(has(Entity::Item, id, fields::VERSION), "{id} version kept");
+        assert!(has(Entity::Item, id, "meta"), "{id} meta kept");
+    }
+    // Saved non-RSS item is always kept.
+    assert!(has(Entity::Item, "saved", fields::CREATE));
+}
+
+#[test]
+fn migration_9_compacts_legacy_bloated_ops_and_trims_pending_feed_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
+        crate::schema::migrate_to(&mut conn, 8).unwrap();
+        // Two RSS items: one plain, one starred.
+        conn.execute(
+            "INSERT INTO items(id,account_id,upstream_id,kind,title,published_at,added_at,starred)
+             VALUES('plain','acct','up-plain','feed','Plain',1,1,0),
+                   ('star','acct','up-star','feed','Star',2,2,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO content_versions(hash,item_id,origin,raw_blob,raw_mime,text_len,created_at)
+             VALUES('cv-plain','plain','feed','r1','text/html',10,1),
+                   ('cv-star','star','feed','r2','text/html',10,2)",
+            [],
+        )
+        .unwrap();
+        // Winning clocks.
+        for (entity, id, field, hlc) in [
+            ("item", "plain", "create", "0000000000001-000000-srv"),
+            (
+                "content_version",
+                "cv-plain",
+                "create",
+                "0000000000002-000000-srv",
+            ),
+            ("item", "plain", "read", "0000000000020-000000-me"),
+            ("item", "star", "create", "0000000000003-000000-srv"),
+        ] {
+            conn.execute(
+                "INSERT INTO field_clock(entity,entity_id,field,hlc) VALUES(?,?,?,?)",
+                params![entity, id, field, hlc],
+            )
+            .unwrap();
+        }
+        // Superseded ops + a duplicate same-HLC row + already-pending remote feed bodies.
+        for (op_id, hlc, entity, id, field, val, origin, uploaded) in [
+            (
+                "p-create",
+                "0000000000001-000000-srv",
+                "item",
+                "plain",
+                "create",
+                "{}",
+                "remote",
+                0,
+            ),
+            (
+                "p-cv",
+                "0000000000002-000000-srv",
+                "content_version",
+                "cv-plain",
+                "create",
+                "{}",
+                "remote",
+                0,
+            ),
+            (
+                "p-read-old1",
+                "0000000000010-000000-me",
+                "item",
+                "plain",
+                "read",
+                "true",
+                "local",
+                0,
+            ),
+            (
+                "p-read-old2",
+                "0000000000015-000000-me",
+                "item",
+                "plain",
+                "read",
+                "false",
+                "local",
+                0,
+            ),
+            (
+                "p-read-win",
+                "0000000000020-000000-me",
+                "item",
+                "plain",
+                "read",
+                "true",
+                "local",
+                0,
+            ),
+            (
+                "p-read-dup",
+                "0000000000020-000000-me",
+                "item",
+                "plain",
+                "read",
+                "true",
+                "local",
+                0,
+            ),
+            (
+                "s-create",
+                "0000000000003-000000-srv",
+                "item",
+                "star",
+                "create",
+                "{}",
+                "remote",
+                0,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO ops(op_id,hlc,entity,entity_id,field,value,origin,uploaded,upstream_pending)
+                 VALUES(?,?,?,?,?,?,?,?,0)",
+                params![op_id, hlc, entity, id, field, val, origin, uploaded],
+            )
+            .unwrap();
+        }
+    }
+    let s = Store::open(dir.path()).unwrap();
+    // Superseded ops and same-HLC duplicate are gone: 4 winning ops left.
+    assert_eq!(s.count_ops_since(0).unwrap(), 4);
+    // Plain RSS remote body ops were marked uploaded=1; only plain's read and star's create stay pending.
+    let pending = s.unuploaded_ops(100).unwrap();
+    let mut ids: Vec<&str> = pending.iter().map(|o| o.op.op_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["p-read-win", "s-create"]);
+}
+
+#[test]
+fn out_of_order_state_ops_apply_when_item_arrives_later() {
+    let (_d, s) = store();
+    // Client state ops arrive before Item/create (or before server FreshRSS ingest).
+    let read_op = op(10, "devA", Entity::Item, "a", fields::READ, json!(true));
+    let fin_op = op(11, "devA", Entity::Item, "a", fields::FINISHED, json!(true));
+    let prog_op = op(
+        12,
+        "devA",
+        Entity::Progress,
+        "a",
+        fields::LOCATOR,
+        serde_json::to_value(Locator {
+            content_hash: "h".into(),
+            position: Position::Block {
+                block_id: "b2".into(),
+                offset: 3,
+            },
+            quote: TextQuote::default(),
+            progression: 0.6,
+        })
+        .unwrap(),
+    );
+    assert!(s.apply_remote_from(&read_op, Some("devA"), false).unwrap());
+    assert!(s.apply_remote_from(&fin_op, Some("devA"), false).unwrap());
+    assert!(s.apply_remote_from(&prog_op, Some("devA"), false).unwrap());
+
+    // Now the server ingests the article from FreshRSS (which still has read=false).
+    assert!(s.insert_item(&item("a", 1)).unwrap());
+    let row = s.item("a").unwrap().unwrap();
+    assert!(row.item.read, "prior read op applied on insert");
+    assert!(row.item.finished, "prior finished op applied on insert");
+    assert!((row.item.progress - 0.6).abs() < 1e-6);
+    // Because the client's read=true differs from FreshRSS's read=false, it is
+    // queued to push back to FreshRSS.
+    let upstream = s.upstream_pending().unwrap();
+    assert_eq!(upstream.len(), 1);
+    assert_eq!(upstream[0].op.op_id, read_op.op_id);
+
+    // Same commutativity when Item/create arrives via an op on another device.
+    let (_d2, s2) = store();
+    assert!(s2.apply_remote(&read_op).unwrap());
+    assert!(s2.apply_remote(&fin_op).unwrap());
+    assert!(
+        s2.apply_remote(&op(
+            20,
+            "srv",
+            Entity::Item,
+            "a",
+            fields::CREATE,
+            serde_json::to_value(item("a", 1)).unwrap(),
+        ))
+        .unwrap()
+    );
+    let row2 = s2.item("a").unwrap().unwrap();
+    assert!(row2.item.read && row2.item.finished);
 }

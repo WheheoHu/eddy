@@ -1,7 +1,7 @@
 //! Engine operations used by eddy-server. The server runs the same engine in
 //! server role: its op log is the change feed clients pull from.
 
-use eddy_model::{Entity, Op, fields, ids::sha256_hex};
+use eddy_model::{Op, ids::sha256_hex};
 
 use crate::engine::Engine;
 use crate::hub::plausible_hlc;
@@ -28,6 +28,8 @@ pub struct OpsPage {
     pub more: bool,
     /// The newest change the server has.
     pub head: i64,
+    /// Live (compacted) ops remaining after `cursor`.
+    pub remaining: i64,
 }
 
 /// Values in one pulled page add up to about this much.
@@ -81,9 +83,8 @@ impl Engine {
     /// still applies, and the device stops sending that one.
     pub fn server_apply_ops(&self, device: &str, ops: &[serde_json::Value]) -> Result<AppliedOps> {
         let inner = &self.inner;
-        let mut applied = 0;
-        let mut needs_push = false;
         let mut rejected = Vec::new();
+        let mut parsed = Vec::with_capacity(ops.len());
         for raw in ops {
             let op_id = raw["op_id"].as_str().unwrap_or_default().to_string();
             let op: Op = match serde_json::from_value(raw.clone()) {
@@ -98,39 +99,20 @@ impl Engine {
                 continue;
             }
             inner.clock.observe(&op.hlc);
-            let upstream_pending = op.entity == Entity::Item
-                && (op.field == fields::READ || op.field == fields::STARRED)
-                && inner
-                    .store
-                    .item(&op.entity_id)?
-                    .is_some_and(|r| r.item.upstream_id.is_some());
-            match inner
-                .store
-                .apply_remote_from(&op, Some(device), upstream_pending)
-            {
-                Ok(true) => {
-                    applied += 1;
-                    needs_push |= upstream_pending;
-                    if op.entity == Entity::Item && op.field == fields::VERSION {
-                        inner.index_current(&op.entity_id);
-                    }
-                }
-                Ok(false) => {}
-                // The op itself is unusable; anything else (disk, database)
-                // is the server's problem and fails the request.
-                Err(e @ (eddy_store::StoreError::Invalid(_) | eddy_store::StoreError::Json(_))) => {
-                    rejected.push((op_id, e.to_string()))
-                }
-                Err(e) => return Err(e.into()),
-            }
+            parsed.push(op);
         }
-        if needs_push {
+        let outcome = inner.store.apply_remote_batch(device, &parsed)?;
+        for item_id in &outcome.version_item_ids {
+            inner.index_current(item_id);
+        }
+        rejected.extend(outcome.rejected);
+        if outcome.needs_push {
             inner.push_in_background();
         }
         inner.commit_index();
         Ok(AppliedOps {
-            applied,
-            cursor: inner.store.max_op_seq()?,
+            applied: outcome.applied,
+            cursor: outcome.cursor,
             rejected,
         })
     }
@@ -150,11 +132,13 @@ impl Engine {
             .ops_since_capped(since, limit, PULL_PAGE_BYTES)?;
         let head = self.inner.store.max_op_seq()?;
         let cursor = page.last().map(|(o, _)| o.seq).unwrap_or(since.max(0));
+        let remaining = self.inner.store.count_ops_since(cursor)?;
         Ok(OpsPage {
-            more: !page.is_empty() && cursor < head,
+            more: !page.is_empty() && remaining > 0,
             ops: page.into_iter().map(|(o, _)| o.op).collect(),
             cursor,
             head,
+            remaining,
         })
     }
 

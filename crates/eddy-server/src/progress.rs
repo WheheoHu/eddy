@@ -45,7 +45,7 @@ pub struct Pulled<'a> {
     pub sent: usize,
     pub cursor: i64,
     pub more: bool,
-    pub head: i64,
+    pub remaining: i64,
 }
 
 impl SyncLog {
@@ -73,7 +73,7 @@ impl SyncLog {
             None if p.more => {
                 tracing::info!(
                     "device {name} started syncing: {} changes behind",
-                    p.head - p.since.max(0)
+                    p.sent as i64 + p.remaining.max(0)
                 );
                 entry.catch_up = Some(CatchUp {
                     started: now,
@@ -99,7 +99,7 @@ impl SyncLog {
                     tracing::info!(
                         "device {name} syncing: {} of {} changes",
                         run.sent,
-                        run.sent + (p.head - p.cursor).max(0) as u64
+                        run.sent + p.remaining.max(0) as u64
                     );
                     run.reported = now;
                     run.reported_sent = run.sent;

@@ -134,6 +134,65 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE source_icons(
         source_id TEXT PRIMARY KEY, blob_key TEXT, checked_at INTEGER NOT NULL);
     "#,
+    // 9: Compact the op log to the single winning change per (entity, entity_id,
+    // field) and stop pending re-uploads of non-interacted FreshRSS article
+    // bodies pulled from an earlier server.
+    r#"
+    CREATE INDEX ops_field ON ops(entity, entity_id, field);
+    DELETE FROM ops
+    WHERE NOT EXISTS (
+        SELECT 1 FROM field_clock f
+        WHERE f.entity = ops.entity
+          AND f.entity_id = ops.entity_id
+          AND f.field = ops.field
+          AND f.hlc = ops.hlc
+    )
+    OR ops.seq <> (
+        SELECT MIN(o2.seq) FROM ops o2
+        WHERE o2.entity = ops.entity
+          AND o2.entity_id = ops.entity_id
+          AND o2.field = ops.field
+          AND o2.hlc = ops.hlc
+    );
+    UPDATE ops SET uploaded = 1
+    WHERE uploaded = 0
+      AND origin = 'remote'
+      AND (
+        (entity = 'item' AND field IN ('create', 'version', 'meta') AND EXISTS (
+            SELECT 1 FROM items i
+            WHERE i.id = ops.entity_id
+              AND i.upstream_id IS NOT NULL
+              AND NOT (
+                i.deleted = 0 AND (
+                  i.starred = 1
+                  OR (i.progress > 0 AND i.finished = 0)
+                  OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
+                  OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
+                  OR EXISTS (SELECT 1 FROM content_versions cv WHERE cv.item_id = i.id AND cv.origin <> 'feed')
+                  OR EXISTS (SELECT 1 FROM ai_artifacts aa WHERE aa.item_id = i.id AND aa.sync = 1)
+                )
+              )
+        ))
+        OR
+        (entity = 'content_version' AND field = 'create' AND EXISTS (
+            SELECT 1 FROM content_versions cv
+            JOIN items i ON i.id = cv.item_id
+            WHERE cv.hash = ops.entity_id
+              AND cv.origin = 'feed'
+              AND i.upstream_id IS NOT NULL
+              AND NOT (
+                i.deleted = 0 AND (
+                  i.starred = 1
+                  OR (i.progress > 0 AND i.finished = 0)
+                  OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
+                  OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
+                  OR EXISTS (SELECT 1 FROM content_versions cv2 WHERE cv2.item_id = i.id AND cv2.origin <> 'feed')
+                  OR EXISTS (SELECT 1 FROM ai_artifacts aa WHERE aa.item_id = i.id AND aa.sync = 1)
+                )
+              )
+        ))
+      );
+    "#,
 ];
 
 /// How many migrations this build knows: the schema version it writes.
@@ -151,11 +210,28 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 /// Runs the migrations up to schema version `target`.
 pub(crate) fn migrate_to(conn: &mut Connection, target: usize) -> rusqlite::Result<()> {
     let current = version(conn)?;
+    let mut vacuum = false;
     for (i, sql) in MIGRATIONS.iter().enumerate().take(target).skip(current) {
+        let step = i + 1;
+        let ops_before: i64 = if step == 9 {
+            conn.query_row("SELECT COUNT(*) FROM ops", [], |r| r.get(0))?
+        } else {
+            0
+        };
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.pragma_update(None, "user_version", step as i64)?;
         tx.commit()?;
+        if step == 9 {
+            let ops_after: i64 = conn.query_row("SELECT COUNT(*) FROM ops", [], |r| r.get(0))?;
+            if ops_before - ops_after >= 1000 {
+                vacuum = true;
+            }
+        }
+    }
+    if vacuum {
+        // Reclaim freed pages after compacting a large historical op log.
+        let _ = conn.execute_batch("VACUUM;");
     }
     Ok(())
 }

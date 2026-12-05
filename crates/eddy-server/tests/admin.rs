@@ -235,6 +235,54 @@ async fn devices_are_paired_and_revoked_from_the_page() {
     assert!(state["devices"][0]["synced_at"].is_i64());
     assert_eq!(state["service"]["live_connections"], 1);
 
+    // Repeated updates to the same field compact in place, so another device
+    // sees behind == 1 (live ops) rather than the raw cursor jump.
+    let tag_id = a.create_tag("v0").unwrap();
+    a.refresh().await.unwrap();
+    let state_after_create = browser.state().await;
+    let ops_after_create = state_after_create["service"]["ops_count"].as_i64().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    let c = client(dir_c.path());
+    let made_c: Value = browser
+        .post("pairing-codes", json!({ "minutes": 5 }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    c.connect_server(&server.url, made_c["code"].as_str().unwrap(), "Mac C")
+        .await
+        .unwrap();
+    for i in 1..=10 {
+        a.rename_tag(&tag_id, &format!("v{i}")).unwrap();
+    }
+    a.refresh().await.unwrap();
+    let state_after_renames = browser.state().await;
+    assert_eq!(
+        state_after_renames["service"]["ops_count"]
+            .as_i64()
+            .unwrap(),
+        ops_after_create + 1,
+        "10 renames of the same tag leave 1 live title op"
+    );
+    let dev_c = state_after_renames["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "Mac C")
+        .unwrap();
+    assert_eq!(
+        dev_c["behind"], 1,
+        "behind counts compacted live ops, not cursor gaps"
+    );
+    let res = browser
+        .send(
+            reqwest::Method::DELETE,
+            &format!("devices/{}", c.device_id()),
+            None,
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
     // Revoking stops the device and drops its open connection.
     let id = a.device_id();
     let res = browser

@@ -1,5 +1,5 @@
 use eddy_model::{Entity, Hlc, Item, Locator, Op, fields};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::{Result, Store, StoreError};
@@ -24,6 +24,58 @@ pub struct RemoteApplied {
     /// An item CREATE for an item this device already had.
     pub known: bool,
 }
+
+/// Outcome of applying a batch of client ops on the server in one transaction.
+#[derive(Clone, Debug, Default)]
+pub struct BatchApplied {
+    pub applied: u32,
+    pub needs_push: bool,
+    pub version_item_ids: Vec<String>,
+    pub rejected: Vec<(String, String)>,
+    pub cursor: i64,
+}
+
+/// Remote feed-body ops for FreshRSS articles the user has not interacted with:
+/// on a server switch the new server pulls these straight from FreshRSS instead
+/// of having the client re-upload hundreds of thousands of historical entries.
+const SKIPPABLE_REMOTE_FEED_BODY: &str = "
+    origin = 'remote'
+    AND (
+      (entity = 'item' AND field IN ('create', 'version', 'meta') AND EXISTS (
+          SELECT 1 FROM items i
+          WHERE i.id = ops.entity_id
+            AND i.upstream_id IS NOT NULL
+            AND NOT (
+              i.deleted = 0 AND (
+                i.starred = 1
+                OR (i.progress > 0 AND i.finished = 0)
+                OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
+                OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
+                OR EXISTS (SELECT 1 FROM content_versions cv WHERE cv.item_id = i.id AND cv.origin <> 'feed')
+                OR EXISTS (SELECT 1 FROM ai_artifacts aa WHERE aa.item_id = i.id AND aa.sync = 1)
+              )
+            )
+      ))
+      OR
+      (entity = 'content_version' AND field = 'create' AND EXISTS (
+          SELECT 1 FROM content_versions cv
+          JOIN items i ON i.id = cv.item_id
+          WHERE cv.hash = ops.entity_id
+            AND cv.origin = 'feed'
+            AND i.upstream_id IS NOT NULL
+            AND NOT (
+              i.deleted = 0 AND (
+                i.starred = 1
+                OR (i.progress > 0 AND i.finished = 0)
+                OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
+                OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
+                OR EXISTS (SELECT 1 FROM content_versions cv2 WHERE cv2.item_id = i.id AND cv2.origin <> 'feed')
+                OR EXISTS (SELECT 1 FROM ai_artifacts aa WHERE aa.item_id = i.id AND aa.sync = 1)
+              )
+            )
+      ))
+    )
+";
 
 impl Store {
     /// Records a local change in the log and applies it. `upstream_pending`
@@ -56,6 +108,46 @@ impl Store {
             let applied = apply(&tx, op, OpOrigin::Remote, upstream_pending, device)?;
             tx.commit()?;
             Ok(applied)
+        })
+    }
+
+    /// Applies a batch of ops uploaded by `device` in one SQLite transaction,
+    /// isolating per-op data errors with savepoints so one bad op is rejected
+    /// without holding up the rest of the batch.
+    pub fn apply_remote_batch(&self, device: &str, ops: &[Op]) -> Result<BatchApplied> {
+        self.with(|c| {
+            let mut tx = c.transaction()?;
+            let mut out = BatchApplied::default();
+            for op in ops {
+                let upstream_pending = op.entity == Entity::Item
+                    && (op.field == fields::READ || op.field == fields::STARRED)
+                    && tx
+                        .prepare_cached(
+                            "SELECT 1 FROM items WHERE id=? AND upstream_id IS NOT NULL",
+                        )?
+                        .exists([&op.entity_id])?;
+                let sp = tx.savepoint()?;
+                match apply(&sp, op, OpOrigin::Remote, upstream_pending, Some(device)) {
+                    Ok(applied) => {
+                        sp.commit()?;
+                        if applied {
+                            out.applied += 1;
+                            out.needs_push |= upstream_pending;
+                            if op.entity == Entity::Item && op.field == fields::VERSION {
+                                out.version_item_ids.push(op.entity_id.clone());
+                            }
+                        }
+                    }
+                    Err(e @ (StoreError::Invalid(_) | StoreError::Json(_))) => {
+                        drop(sp);
+                        out.rejected.push((op.op_id.clone(), e.to_string()));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            out.cursor = max_op_seq_tx(&tx)?;
+            tx.commit()?;
+            Ok(out)
         })
     }
 
@@ -140,7 +232,12 @@ impl Store {
     }
 
     pub fn max_op_seq(&self) -> Result<i64> {
-        self.with(|c| Ok(c.query_row("SELECT COALESCE(MAX(seq),0) FROM ops", [], |r| r.get(0))?))
+        self.with(|c| Ok(max_op_seq_tx(c)?))
+    }
+
+    /// Number of live (compacted) ops after `seq`.
+    pub fn count_ops_since(&self, seq: i64) -> Result<i64> {
+        self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM ops WHERE seq>?", [seq], |r| r.get(0))?))
     }
 
     pub fn upstream_pending(&self) -> Result<Vec<StoredOp>> {
@@ -216,13 +313,22 @@ impl Store {
         })
     }
 
-    /// Queues the whole log (and synced AI results) for upload again: a
-    /// server this device has not synced with has none of it. Servers drop
-    /// ops they already hold by `op_id`.
+    /// Queues the current winning state (and synced AI results) for upload to
+    /// a server this device has not synced with before.
+    ///
+    /// Historical FreshRSS article bodies pulled from an earlier server are
+    /// skipped unless the user interacted with the article (starred, annotated,
+    /// tagged, fetched full text, in progress, or saved synced AI results): the
+    /// new server pulls ordinary FreshRSS articles from FreshRSS directly.
     pub fn reset_uploaded(&self) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
-            tx.execute("UPDATE ops SET uploaded=0 WHERE uploaded<>0", [])?;
+            tx.execute(
+                &format!(
+                    "UPDATE ops SET uploaded = CASE WHEN ({SKIPPABLE_REMOTE_FEED_BODY}) THEN 1 ELSE 0 END"
+                ),
+                [],
+            )?;
             tx.execute("UPDATE ai_artifacts SET uploaded=0 WHERE sync=1", [])?;
             tx.commit()?;
             Ok(())
@@ -292,8 +398,19 @@ impl Store {
     }
 }
 
+fn max_op_seq_tx(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT MAX(
+            COALESCE((SELECT MAX(seq) FROM ops), 0),
+            COALESCE((SELECT seq FROM sqlite_sequence WHERE name='ops'), 0)
+         )",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn apply(
-    tx: &Transaction,
+    tx: &Connection,
     op: &Op,
     origin: OpOrigin,
     upstream_pending: bool,
@@ -301,26 +418,6 @@ fn apply(
 ) -> Result<bool> {
     // The statements every op runs are compiled once per connection, not
     // once per op: a first sync applies hundreds of thousands.
-    let inserted = tx.prepare_cached(
-        "INSERT OR IGNORE INTO ops(op_id,hlc,entity,entity_id,field,value,origin,uploaded,upstream_pending,device)
-         VALUES(?,?,?,?,?,?,?,?,?,?)",
-    )?.execute(
-        params![
-            op.op_id,
-            op.hlc.to_string(),
-            op.entity.as_str(),
-            op.entity_id,
-            op.field,
-            serde_json::to_string(&op.value)?,
-            if origin == OpOrigin::Local { "local" } else { "remote" },
-            origin == OpOrigin::Remote,
-            false,
-            device,
-        ],
-    )?;
-    if inserted == 0 {
-        return Ok(false);
-    }
     let current: Option<String> = tx
         .prepare_cached("SELECT hlc FROM field_clock WHERE entity=? AND entity_id=? AND field=?")?
         .query_row(params![op.entity.as_str(), op.entity_id, op.field], |r| {
@@ -332,6 +429,35 @@ fn apply(
     {
         return Ok(false);
     }
+    if tx
+        .prepare_cached("SELECT 1 FROM ops WHERE op_id=?")?
+        .exists([&op.op_id])?
+    {
+        return Ok(false);
+    }
+    effect(tx, op)?;
+    // Compact in place: only the winning change per (entity, entity_id, field)
+    // stays in the log. On the server the new row gets a strictly higher `seq`,
+    // so incremental pulls never miss the latest value.
+    tx.prepare_cached("DELETE FROM ops WHERE entity=? AND entity_id=? AND field=?")?
+        .execute(params![op.entity.as_str(), op.entity_id, op.field])?;
+    tx.prepare_cached(
+        "INSERT INTO ops(op_id,hlc,entity,entity_id,field,value,origin,uploaded,upstream_pending,device)
+         VALUES(?,?,?,?,?,?,?,?,?,?)",
+    )?.execute(
+        params![
+            op.op_id,
+            op.hlc.to_string(),
+            op.entity.as_str(),
+            op.entity_id,
+            op.field,
+            serde_json::to_string(&op.value)?,
+            if origin == OpOrigin::Local { "local" } else { "remote" },
+            origin == OpOrigin::Remote,
+            upstream_pending,
+            device,
+        ],
+    )?;
     tx.prepare_cached(
         "INSERT INTO field_clock(entity,entity_id,field,hlc) VALUES(?,?,?,?)
          ON CONFLICT(entity,entity_id,field) DO UPDATE SET hlc=excluded.hlc",
@@ -342,16 +468,69 @@ fn apply(
         op.field,
         op.hlc.to_string()
     ])?;
-    effect(tx, op)?;
-    // Only the winning value is owed to FreshRSS: a late, older change must
-    // not reach it and come back as the newest state.
-    if upstream_pending {
-        tx.execute(
-            "UPDATE ops SET upstream_pending=1 WHERE op_id=?",
-            [&op.op_id],
-        )?;
-    }
     Ok(true)
+}
+
+/// Re-applies any already-stored winning ops for `item` right after it is
+/// inserted into `items`, so state ops (read, starred, finished, progress…)
+/// that arrived before `Item/create` or before a FreshRSS ingest still win.
+/// When `mark_upstream` is true (server ingesting a FreshRSS item), client
+/// read/starred ops that differ from FreshRSS's state are queued to push back.
+pub(crate) fn reapply_existing_item_ops(
+    tx: &Connection,
+    item: &Item,
+    mark_upstream: bool,
+) -> Result<bool> {
+    let existing: Vec<(Op, Option<String>)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT op_id, hlc, entity, entity_id, field, value, device
+             FROM ops
+             WHERE (entity = 'item' AND entity_id = ?1 AND field <> 'create')
+                OR (entity = 'progress' AND entity_id = ?1)
+             ORDER BY seq",
+        )?;
+        let mut rows = stmt.query([&item.id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let (Ok(hlc), Some(entity)) = (
+                r.get::<_, String>(1)?.parse(),
+                Entity::parse(&r.get::<_, String>(2)?),
+            ) else {
+                continue;
+            };
+            let value_raw: String = r.get(5)?;
+            let Ok(value) = serde_json::from_str(&value_raw) else {
+                continue;
+            };
+            out.push((
+                Op {
+                    op_id: r.get(0)?,
+                    hlc,
+                    entity,
+                    entity_id: r.get(3)?,
+                    field: r.get(4)?,
+                    value,
+                },
+                r.get(6)?,
+            ));
+        }
+        out
+    };
+    let mut queued_upstream = false;
+    for (op, device) in existing {
+        effect(tx, &op)?;
+        if mark_upstream
+            && device.is_some()
+            && op.entity == Entity::Item
+            && ((op.field == fields::READ && op.value.as_bool() == Some(!item.read))
+                || (op.field == fields::STARRED && op.value.as_bool() == Some(!item.starred)))
+        {
+            tx.prepare_cached("UPDATE ops SET upstream_pending=1 WHERE op_id=?")?
+                .execute([&op.op_id])?;
+            queued_upstream = true;
+        }
+    }
+    Ok(queued_upstream)
 }
 
 fn bool_value(v: &Value) -> Result<bool> {
@@ -364,13 +543,15 @@ fn str_value(v: &Value) -> Result<&str> {
         .ok_or_else(|| StoreError::Invalid("expected string".into()))
 }
 
-fn effect(tx: &Transaction, op: &Op) -> Result<()> {
+fn effect(tx: &Connection, op: &Op) -> Result<()> {
     let id = op.entity_id.as_str();
     let v = &op.value;
     match (op.entity, op.field.as_str()) {
         (Entity::Item, fields::CREATE) => {
             let item: Item = serde_json::from_value(v.clone())?;
-            crate::items::insert_item(tx, &item)?;
+            if crate::items::insert_item(tx, &item)? > 0 {
+                reapply_existing_item_ops(tx, &item, false)?;
+            }
         }
         (Entity::Item, fields::READ) => {
             tx.execute(
