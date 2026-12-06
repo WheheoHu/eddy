@@ -651,3 +651,83 @@ fn comment_sections_and_inline_smilies_preserve_structure() {
             .any(|s| s.id == d.blocks[2].id || s.id == d.blocks[5].id)
     );
 }
+
+#[test]
+fn roughness_style_math_with_whitespace_short_expressions_and_unicode_greek() {
+    let html = r#"
+        <p class="math">
+        $
+        D(\vec{m})=\frac{\chi^{+}(\vec{n} \cdot \vec{m})\alpha_g^{2}}{\pi(1+(\vec{n} \cdot \vec{m})^{2}(\alpha_g^{2}-1))^{2}}
+        $
+        </p>
+        <p>Where $\vec{n}$ is normal, $\vec{m}$ is micro, $\chi^{+}(x)$ is $1$ for all $x > 0$ and $0$ elsewhere, and $\alpha_g$ is roughness.</p>
+        <p>Beckmann $α_b$ and $α_g$ with $α_b = 0$, while prices stay $5 and $10 or ($5) and ($10).</p>
+    "#;
+    let d = doc(html);
+    assert!(
+        matches!(&d.blocks[0].kind, BlockKind::Math { tex } if tex == r"D(\vec{m})=\frac{\chi^{+}(\vec{n} \cdot \vec{m})\alpha_g^{2}}{\pi(1+(\vec{n} \cdot \vec{m})^{2}(\alpha_g^{2}-1))^{2}}"),
+        "{:?}",
+        d.blocks[0]
+    );
+    let BlockKind::Paragraph { runs } = &d.blocks[1].kind else {
+        panic!("{:?}", d.blocks[1]);
+    };
+    let maths: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.math)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(
+        maths,
+        vec![
+            r"\vec{n}",
+            r"\vec{m}",
+            r"\chi^{+}(x)",
+            "1",
+            "x > 0",
+            "0",
+            r"\alpha_g"
+        ]
+    );
+    let BlockKind::Paragraph { runs } = &d.blocks[2].kind else {
+        panic!("{:?}", d.blocks[2]);
+    };
+    let maths: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.math)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(maths, vec![r"\alpha_b", r"\alpha_g", r"\alpha_b = 0"]);
+    assert!(
+        d.blocks[2]
+            .plain_text()
+            .contains("prices stay $5 and $10 or ($5) and ($10)."),
+        "{}",
+        d.blocks[2].plain_text()
+    );
+}
+
+#[test]
+fn rich_text_parts_splits_inline_and_display_math_for_summaries() {
+    let parts = rich_text_parts(
+        "当 $\\alpha_g$ 为 1 时，椭球体退化为半球；当 $\\alpha_g$ 为 0 时，呈现镜面反射。$$D(\\vec{m}) = \\frac{1}{\\pi}$$ 结论成立。",
+    );
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    let TextPart::Inline(first) = &parts[0] else {
+        panic!("{parts:?}");
+    };
+    let inline_math: Vec<&str> = first
+        .iter()
+        .filter(|r| r.math)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(inline_math, vec![r"\alpha_g", r"\alpha_g"]);
+    assert_eq!(
+        parts[1],
+        TextPart::DisplayMath(r"D(\vec{m}) = \frac{1}{\pi}".into())
+    );
+    let TextPart::Inline(tail) = &parts[2] else {
+        panic!("{parts:?}");
+    };
+    assert_eq!(eddy_model::runs_plain_text(tail), "结论成立。");
+}

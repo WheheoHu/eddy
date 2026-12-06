@@ -398,6 +398,15 @@ impl EddyEngine {
             .collect()
     }
 
+    /// Splits rich prose (such as an AI summary) into inline runs and
+    /// standalone display formulas (`$$…$$`, `\[…\]`).
+    pub fn rich_text_parts(&self, text: String) -> Vec<TextPartView> {
+        eddy_core::rich_text_parts(&text)
+            .into_iter()
+            .map(TextPartView::from)
+            .collect()
+    }
+
     pub async fn set_read(&self, item_id: String, read: bool) -> R<()> {
         Ok(self.engine.set_read(&item_id, read).await?)
     }

@@ -1215,17 +1215,22 @@ struct StatusFooter: View {
 
 /// A subscription's full-text mode, from its context menu. Picking one
 /// adds a rule for it at the top of the full-text rules.
-private struct FullTextMenu: View {
+struct FullTextMenu: View {
     @Environment(AppModel.self) private var model
     let feed: SourceView
 
     var body: some View {
         Menu("Full Text") {
-            ForEach(FullTextModeView.allCases, id: \.self) { mode in
-                Toggle(isOn: Binding(get: { feed.sourceRule == mode }, set: { _ in model.setFullText(source: feed, mode) })) {
-                    Text(mode.title)
+            Picker("Full Text", selection: Binding<FullTextModeView?>(
+                get: { feed.sourceRule },
+                set: { model.setFullText(source: feed, $0) }
+            )) {
+                ForEach(FullTextModeView.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(Optional(mode))
                 }
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
             Divider()
             Button("Use Rules") { model.setFullText(source: feed, nil) }.disabled(feed.sourceRule == nil)
             Text("Now: \(Text(feed.fullText.title))")

@@ -44,7 +44,6 @@ impl Inner {
         let rule = self.fetcher.read().rule_for(url).cloned();
         let extracted =
             extract(page, url, rule.as_ref()).map_err(|e| EngineError::Invalid(e.to_string()))?;
-        let raw_blob = self.store.put_blob(page.as_bytes(), PAGE_MIME, pin_raw)?;
         let document = html_to_document(
             &extracted.content_html,
             &ConvertOptions {
@@ -52,6 +51,20 @@ impl Inner {
                 title: extracted.title.as_deref(),
             },
         );
+        let ingested = self.store_page_document(item_id, page, url, document, origin, pin_raw)?;
+        Ok((ingested, extracted.title))
+    }
+
+    fn store_page_document(
+        &self,
+        item_id: &str,
+        page: &str,
+        url: &str,
+        document: eddy_model::Document,
+        origin: ContentOrigin,
+        pin_raw: bool,
+    ) -> Result<Ingested> {
+        let raw_blob = self.store.put_blob(page.as_bytes(), PAGE_MIME, pin_raw)?;
         let doc_blob =
             self.store
                 .put_blob(&serde_json::to_vec(&document)?, "application/json", false)?;
@@ -81,15 +94,12 @@ impl Inner {
         )?;
         let excerpt = document.excerpt(240);
         let lang = detect_lang(&document);
-        Ok((
-            Ingested {
-                version,
-                document,
-                excerpt,
-                lang,
-            },
-            extracted.title,
-        ))
+        Ok(Ingested {
+            version,
+            document,
+            excerpt,
+            lang,
+        })
     }
 
     /// Regenerates the document of a page version (extraction + conversion).
@@ -130,9 +140,10 @@ impl Inner {
         Ok(())
     }
 
-    /// `background` fetches only replace feed content the page clearly
-    /// extends: a short page there is a sign-in prompt or a cookie notice
-    /// more often than the article.
+    /// `background` fetches under `Auto` only replace feed content the page
+    /// clearly extends: a short page there is a sign-in prompt or a cookie
+    /// notice more often than the article. Sources set to `Always` skip that
+    /// length-gain gate while still refusing walls and truncated extractions.
     pub(crate) async fn fetch_full_text(
         &self,
         item_id: &str,
@@ -155,29 +166,43 @@ impl Inner {
             .await
             .map_err(|e| EngineError::Network(e.to_string()))?;
         reject_wall(&page.html)?;
-        if background && feed_len > 0 {
-            let page_len = extract(&page.html, &page.final_url, rule.as_ref())
-                .map(|e| e.text_len)
-                .unwrap_or(0);
-            if !is_truncated(feed_len, page_len) {
-                return Err(EngineError::Invalid(
-                    "原网页没有比订阅更多的正文，已保留订阅内容。".into(),
-                ));
-            }
+        let extracted = extract(&page.html, &page.final_url, rule.as_ref())
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let always = row
+            .item
+            .source_id
+            .as_deref()
+            .and_then(|s| self.store.source(s).ok().flatten())
+            .is_some_and(|s| {
+                resolve_full_text(&s, &self.full_text_rules().unwrap_or_default())
+                    == FullTextMode::Always
+            });
+        if background && feed_len > 0 && !always && !is_truncated(feed_len, extracted.text_len) {
+            return Err(EngineError::Invalid(
+                "原网页没有比订阅更多的正文，已保留订阅内容。".into(),
+            ));
         }
-        let pin = row.item.kind != ItemKind::Feed;
-        let (ingested, _) = self.ingest_page(
-            item_id,
-            &page.html,
-            &page.final_url,
-            ContentOrigin::Extracted,
-            pin,
-        )?;
-        if (ingested.version.text_len as usize) < feed_len / 2 {
+        let document = html_to_document(
+            &extracted.content_html,
+            &ConvertOptions {
+                base_url: Some(&page.final_url),
+                title: extracted.title.as_deref(),
+            },
+        );
+        if document.text_len() < feed_len / 2 {
             return Err(EngineError::Invalid(
                 "抓到的正文比订阅里的还短，已保留订阅内容。".into(),
             ));
         }
+        let pin = row.item.kind != ItemKind::Feed;
+        let ingested = self.store_page_document(
+            item_id,
+            &page.html,
+            &page.final_url,
+            document,
+            ContentOrigin::Extracted,
+            pin,
+        )?;
         if let Some(source_id) = row.item.source_id.as_deref()
             && row.item.kind == ItemKind::Feed
             && feed_len > 0
@@ -695,6 +720,9 @@ impl Engine {
 
     /// Replaces the rules; they sync like other settings.
     pub fn set_full_text_rules(&self, rules: Vec<FullTextRule>) -> Result<()> {
+        // Items tried under earlier rules (e.g. skipped under Automatic) can be
+        // fetched again under the new rules.
+        self.inner.full_text_tried.lock().clear();
         self.inner.record(
             Entity::Setting,
             RULES_KEY,

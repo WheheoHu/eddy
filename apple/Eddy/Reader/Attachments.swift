@@ -121,11 +121,12 @@ enum MathRenderer {
         }
     }
 
-    /// Rewrites what SwiftMath cannot parse (equation tags, manual delimiter
-    /// sizes, AMS/mathtools spellings, TeX spacing and layout wrappers) into
-    /// what it can, so formulas render instead of falling back to their source.
+    /// Rewrites what SwiftMath cannot parse (Unicode Greek/math symbols,
+    /// equation tags, manual delimiter sizes, AMS/mathtools spellings, TeX
+    /// spacing and layout wrappers) into what it can, so formulas render
+    /// instead of falling back to their source.
     static func normalized(_ tex: String) -> String {
-        var s = tex
+        var s = normalizeUnicodeMath(tex)
         var tag: String?
         if let range = s.range(of: #"\\tag(\*?)\{([^{}]*)\}"#, options: .regularExpression) {
             let match = s[range]
@@ -301,6 +302,167 @@ enum MathRenderer {
             i = s.index(after: i)
         }
         return nil
+    }
+
+    private static let unicodeSymbols: [Character: String] = [
+        // Lowercase Greek (standard + Mathematical Italic block)
+        "α": #"\alpha"#, "𝛼": #"\alpha"#,
+        "β": #"\beta"#, "𝛽": #"\beta"#,
+        "γ": #"\gamma"#, "𝛾": #"\gamma"#,
+        "δ": #"\delta"#, "𝛿": #"\delta"#,
+        "ε": #"\varepsilon"#, "𝜀": #"\varepsilon"#,
+        "ϵ": #"\epsilon"#, "𝜖": #"\epsilon"#,
+        "ζ": #"\zeta"#, "𝜁": #"\zeta"#,
+        "η": #"\eta"#, "𝜂": #"\eta"#,
+        "θ": #"\theta"#, "𝜃": #"\theta"#,
+        "ϑ": #"\vartheta"#, "𝜗": #"\vartheta"#,
+        "ι": #"\iota"#, "𝜄": #"\iota"#,
+        "κ": #"\kappa"#, "𝜅": #"\kappa"#,
+        "λ": #"\lambda"#, "𝜆": #"\lambda"#,
+        "μ": #"\mu"#, "𝜇": #"\mu"#,
+        "ν": #"\nu"#, "𝜈": #"\nu"#,
+        "ξ": #"\xi"#, "𝜉": #"\xi"#,
+        "π": #"\pi"#, "𝜋": #"\pi"#,
+        "ϖ": #"\varpi"#, "𝜛": #"\varpi"#,
+        "ρ": #"\rho"#, "𝜌": #"\rho"#,
+        "ϱ": #"\varrho"#, "𝜚": #"\varrho"#,
+        "σ": #"\sigma"#, "𝜎": #"\sigma"#,
+        "ς": #"\varsigma"#, "𝜍": #"\varsigma"#,
+        "τ": #"\tau"#, "𝜏": #"\tau"#,
+        "υ": #"\upsilon"#, "𝜐": #"\upsilon"#,
+        "φ": #"\varphi"#, "𝜑": #"\varphi"#,
+        "ϕ": #"\phi"#, "𝜙": #"\phi"#,
+        "χ": #"\chi"#, "𝜒": #"\chi"#,
+        "ψ": #"\psi"#, "𝜓": #"\psi"#,
+        "ω": #"\omega"#, "𝜔": #"\omega"#,
+        // Uppercase Greek
+        "Γ": #"\Gamma"#, "𝛤": #"\Gamma"#,
+        "Δ": #"\Delta"#, "𝛥": #"\Delta"#,
+        "Θ": #"\Theta"#, "𝛩": #"\Theta"#,
+        "Λ": #"\Lambda"#, "𝛬": #"\Lambda"#,
+        "Ξ": #"\Xi"#, "𝛯": #"\Xi"#,
+        "Π": #"\Pi"#, "𝛱": #"\Pi"#,
+        "Σ": #"\Sigma"#, "𝛴": #"\Sigma"#,
+        "Υ": #"\Upsilon"#, "𝛶": #"\Upsilon"#,
+        "Φ": #"\Phi"#, "𝛷": #"\Phi"#,
+        "Ψ": #"\Psi"#, "𝛹": #"\Psi"#,
+        "Ω": #"\Omega"#, "𝛺": #"\Omega"#,
+        // Common math operators & relations
+        "−": "-",
+        "×": #"\times"#,
+        "÷": #"\div"#,
+        "·": #"\cdot"#, "⋅": #"\cdot"#,
+        "±": #"\pm"#,
+        "∓": #"\mp"#,
+        "≤": #"\leq"#, "⩽": #"\leq"#,
+        "≥": #"\geq"#, "⩾": #"\geq"#,
+        "≠": #"\neq"#,
+        "≈": #"\approx"#,
+        "≡": #"\equiv"#,
+        "∼": #"\sim"#,
+        "≃": #"\simeq"#,
+        "≅": #"\cong"#,
+        "∝": #"\propto"#,
+        "∈": #"\in"#,
+        "∉": #"\notin"#,
+        "⊂": #"\subset"#,
+        "⊃": #"\supset"#,
+        "⊆": #"\subseteq"#,
+        "⊇": #"\supseteq"#,
+        "∪": #"\cup"#,
+        "∩": #"\cap"#,
+        "∅": #"\emptyset"#,
+        "∞": #"\infty"#,
+        "∂": #"\partial"#,
+        "∇": #"\nabla"#,
+        "∀": #"\forall"#,
+        "∃": #"\exists"#,
+        "¬": #"\neg"#,
+        "∧": #"\wedge"#,
+        "∨": #"\vee"#,
+        "→": #"\rightarrow"#,
+        "←": #"\leftarrow"#,
+        "↔": #"\leftrightarrow"#,
+        "⇒": #"\Rightarrow"#,
+        "⇐": #"\Leftarrow"#,
+        "⇔": #"\Leftrightarrow"#,
+        "↦": #"\mapsto"#,
+        "∑": #"\sum"#,
+        "∏": #"\prod"#,
+        "∫": #"\int"#,
+        "∮": #"\oint"#,
+        "⋯": #"\cdots"#,
+        "…": #"\ldots"#,
+        "⟨": #"\langle"#, "〈": #"\langle"#,
+        "⟩": #"\rangle"#, "〉": #"\rangle"#,
+        "‖": #"\Vert"#,
+        "′": "'",
+        "″": "''",
+        "°": #"^\circ"#,
+        "ℏ": #"\hbar"#,
+        "ℓ": #"\ell"#,
+        "ℝ": #"\mathbb{R}"#,
+        "ℤ": #"\mathbb{Z}"#,
+        "ℕ": #"\mathbb{N}"#,
+        "ℚ": #"\mathbb{Q}"#,
+        "ℂ": #"\mathbb{C}"#,
+    ]
+
+    /// Replaces Unicode Greek letters and math operators with LaTeX commands
+    /// outside `\text{…}` so SwiftMath (which drops non-ASCII Greek) renders them.
+    private static func normalizeUnicodeMath(_ input: String) -> String {
+        guard !input.utf8.allSatisfy({ $0 < 0x80 }) else { return input }
+        var out = ""
+        out.reserveCapacity(input.count + 16)
+        let chars = Array(input)
+        var textBraceDepth: Int?
+        var recent = ""
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if let depth = textBraceDepth {
+                out.append(ch)
+                if ch == "\\", i + 1 < chars.count {
+                    i += 1
+                    out.append(chars[i])
+                } else if ch == "{" {
+                    textBraceDepth = depth + 1
+                } else if ch == "}" {
+                    textBraceDepth = depth > 1 ? depth - 1 : nil
+                }
+                i += 1
+                continue
+            }
+            if ch == "{", recent.hasSuffix(#"\text"#) || recent.hasSuffix(#"\textrm"#) || recent.hasSuffix(#"\mbox"#) {
+                textBraceDepth = 1
+                out.append(ch)
+                recent = ""
+                i += 1
+                continue
+            }
+            if let cmd = unicodeSymbols[ch] {
+                if cmd.hasPrefix("\\"), out.hasSuffix("\\") { out.append(" ") }
+                out.append(cmd)
+                if cmd.hasPrefix("\\"),
+                   cmd.last?.isASCII == true, cmd.last?.isLetter == true,
+                   i + 1 < chars.count, chars[i + 1].isASCII, chars[i + 1].isLetter {
+                    out.append(" ")
+                }
+                recent = ""
+                i += 1
+                continue
+            }
+            out.append(ch)
+            if ch == "\\" {
+                recent = "\\"
+            } else if ch.isASCII, ch.isLetter {
+                recent.append(ch)
+            } else if !ch.isWhitespace {
+                recent = ""
+            }
+            i += 1
+        }
+        return out
     }
 
     private static let replacements: [(String, String)] = [

@@ -507,6 +507,8 @@ static MATH_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static MJX_CONTAINER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<mjx-container\b([^>]*)>(.*?)</mjx-container>"#).unwrap());
 static MATHML: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)<math\b([^>]*)>(.*?)</math>"#).unwrap());
 static TEX_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -542,6 +544,26 @@ pub fn preserve_math(html: &str) -> String {
             })
             .into_owned();
     }
+    if out.contains("<mjx-container") {
+        out = MJX_CONTAINER
+            .replace_all(&out, |c: &regex::Captures| {
+                let attrs = &c[1];
+                let inner = &c[2];
+                let Some(math_cap) = MATHML.captures(inner) else {
+                    return c[0].to_string();
+                };
+                let display = attrs.contains("display=\"true\"")
+                    || attrs.contains("display='true'")
+                    || math_cap[1].contains("display=\"block\"")
+                    || math_cap[1].contains("display='block'");
+                let tex = extract_mathml_tex(&math_cap[0], &math_cap[1], &math_cap[2]);
+                match tex.filter(|t| !t.is_empty()) {
+                    Some(tex) => delimit(&tex, display),
+                    None => c[0].to_string(),
+                }
+            })
+            .into_owned();
+    }
     if out.contains("<math") {
         let source = out.clone();
         out = MATHML
@@ -560,22 +582,7 @@ pub fn preserve_math(html: &str) -> String {
                     .unwrap_or("");
                 let display = c[1].contains("display=\"block\"")
                     || wrapper_class.contains("mwe-math-element-block");
-                // Annotation text is already escaped for an HTML text context.
-                let tex = TEX_ANNOTATION
-                    .captures(&c[2])
-                    .map(|a| a[1].trim().to_string())
-                    .or_else(|| ALTTEXT.captures(&c[1]).map(|a| a[1].trim().to_string()))
-                    .or_else(|| {
-                        DATA_MW.captures(&c[1]).and_then(|a| {
-                            let raw = a.get(1).or(a.get(2))?.as_str();
-                            let tex = eddy_doc::tex_from_data_mw(&decode_entities(raw))?;
-                            Some(
-                                tex.replace('&', "&amp;")
-                                    .replace('<', "&lt;")
-                                    .replace('>', "&gt;"),
-                            )
-                        })
-                    });
+                let tex = extract_mathml_tex(&c[0], &c[1], &c[2]);
                 match tex.filter(|t| !t.is_empty()) {
                     Some(tex) => delimit(&tex, display),
                     None => c[0].to_string(),
@@ -586,6 +593,28 @@ pub fn preserve_math(html: &str) -> String {
         out = HIDDEN_MATH_WRAPPER.replace_all(&out, "$1").into_owned();
     }
     out
+}
+
+fn extract_mathml_tex(whole: &str, attrs: &str, body: &str) -> Option<String> {
+    // Annotation text is already escaped for an HTML text context.
+    TEX_ANNOTATION
+        .captures(body)
+        .map(|a| a[1].trim().to_string())
+        .or_else(|| ALTTEXT.captures(attrs).map(|a| a[1].trim().to_string()))
+        .or_else(|| {
+            DATA_MW.captures(attrs).and_then(|a| {
+                let raw = a.get(1).or(a.get(2))?.as_str();
+                let tex = eddy_doc::tex_from_data_mw(&decode_entities(raw))?;
+                Some(escape_html_text(&tex))
+            })
+        })
+        .or_else(|| eddy_doc::mathml_fragment_to_tex(whole).map(|tex| escape_html_text(&tex)))
+}
+
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 static DATA_MW: LazyLock<Regex> =

@@ -873,7 +873,7 @@ private struct FullTextRulesSection: View {
         do {
             try model.engine?.setFullTextRules(rules: rules)
             note = ""
-            model.reload()
+            model.notifyFullTextRulesChanged()
         } catch {
             note = error.localizedDescription
         }

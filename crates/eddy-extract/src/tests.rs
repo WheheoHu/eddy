@@ -639,3 +639,59 @@ fn v2ex_reddit_and_lobsters_threads_extract_structured_comments() {
         .collect();
     assert_eq!(headers, vec![(1, "dave", false), (2, "carol", true)]);
 }
+
+#[test]
+fn mathjax_v4_svg_container_recovers_tex_from_assistive_mathml() {
+    let filler: String = (0..10)
+        .map(|i| {
+            format!(
+                "<p>Filler paragraph {i} with enough words to look like an article body for readability scoring.</p>"
+            )
+        })
+        .collect();
+    let page = format!(
+        r##"<html><head><title>Roughness</title></head><body><main><h1>Roughness</h1>{filler}
+        <p class="math">
+          <mjx-container class="MathJax" jax="SVG" display="true">
+            <svg><use xlink:href="#MJX-1"></use></svg>
+            <mjx-assistive-mml display="block"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block">
+              <mi>D</mi><mo stretchy="false">(</mo><mover><mi>m</mi><mo stretchy="false">→</mo></mover><mo stretchy="false">)</mo>
+              <mo>=</mo>
+              <mfrac><mrow><msubsup><mi>α</mi><mi>g</mi><mn>2</mn></msubsup></mrow><mi>π</mi></mfrac>
+            </math></mjx-assistive-mml>
+          </mjx-container>
+        </p>
+        <p>Where <mjx-container class="MathJax" jax="SVG"><svg><use xlink:href="#MJX-2"></use></svg><mjx-assistive-mml display="inline"><math><mover><mi>n</mi><mo>→</mo></mover></math></mjx-assistive-mml></mjx-container> is the macrosurface normal and <mjx-container class="MathJax" jax="SVG"><svg></svg><mjx-assistive-mml><math><mi>x</mi><mo>&gt;</mo><mn>0</mn></math></mjx-assistive-mml></mjx-container> holds.</p>
+        </main></body></html>"##
+    );
+    let out = extract(&page, "http://gpfault.net/posts/roughness.html", None).unwrap();
+    let doc = html_to_document(
+        &out.content_html,
+        &ConvertOptions {
+            base_url: Some("http://gpfault.net/posts/roughness.html"),
+            title: out.title.as_deref(),
+        },
+    );
+    assert!(
+        doc.blocks.iter().any(|b| matches!(
+            &b.kind,
+            eddy_model::BlockKind::Math { tex } if tex.contains(r"\vec{m}") && tex.contains(r"\frac") && tex.contains(r"\alpha")
+        )),
+        "{:?}",
+        doc.blocks
+    );
+    let para = doc
+        .blocks
+        .iter()
+        .find(|b| b.plain_text().starts_with("Where"))
+        .unwrap();
+    let eddy_model::BlockKind::Paragraph { runs } = &para.kind else {
+        panic!()
+    };
+    let maths: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.math)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(maths, vec![r"\vec{n}", "x>0"]);
+}

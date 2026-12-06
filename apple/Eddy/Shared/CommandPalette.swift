@@ -209,7 +209,9 @@ struct CommandPalette: View {
         }
         var items: [PaletteItem] = [
             PaletteItem(id: "summary", group: .reader, title: String(localized: "Summarize"), icon: "sparkles") { command(.summary) },
+            PaletteItem(id: "regenerateSummary", group: .reader, title: String(localized: "Regenerate Summary"), icon: "arrow.clockwise") { command(.regenerateSummary) },
             PaletteItem(id: "translate", group: .reader, title: String(localized: "Translate (⌥A)"), icon: "translate") { command(.toggleTranslation) },
+            PaletteItem(id: "retranslate", group: .reader, title: String(localized: "Retranslate"), icon: "arrow.clockwise") { command(.retryTranslation) },
             PaletteItem(id: "bilingual", group: .reader, title: String(localized: "Translate: Bilingual"), icon: "character.bubble") { command(.readingMode(.bilingual)) },
             PaletteItem(id: "translation", group: .reader, title: String(localized: "Translate: Translation Only"), icon: "character.bubble.fill") { command(.readingMode(.translation)) },
             PaletteItem(id: "original", group: .reader, title: String(localized: "Show Original"), icon: "text.alignleft") { command(.readingMode(.original)) },

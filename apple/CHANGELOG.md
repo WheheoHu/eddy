@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- AI Summary: adds a Regenerate button in the summary header (and "Regenerate Summary" in the Command Palette) that keeps the existing summary visible while regenerating and preserves it if the retry fails. Both the Summary panel and exported PDF summary cards now render inline and display LaTeX formulas natively.
+- Translation: adds Retranslate in the Language menu, compact More menu, and Command Palette, plus a Retry button alongside Continue on the "Translation stopped" banner, covering both reflowed articles and in-place web / linked page translations.
+- Library: adds the Full Text submenu to subscription context menus, matching Three-Pane's sidebar.
 - Settings → Video: in server mode, adds an Eddy Server / This Mac switch (defaulting to Eddy Server when ready) that displays the server's real `ffmpeg` and `yt-dlp` versions, read-only effective stage configuration with masked key sources, per-stage server connectivity tests, and a shortcut to open the server's `/admin` page. In Convert Presentation Video to Book, choosing Eddy Server now probes remote video links and detects ASR availability through the server instead of requiring local `yt-dlp`.
 - Discussion Reader: threads from NGA, Hacker News, V2EX, Reddit, and Lobsters render with reply dividers, compact author/OP/floor/time/score headers, nested thread guide rails separate from blockquotes, and inline smilies that stay within lines of text. Click any reply header to collapse or expand its branch, or use the Thread menu in the reader strip for OP Only filtering and Collapse All / Collapse Nested Replies; top-level replies also appear in Contents for quick jumping.
 - Video Conversions: completed and stopped jobs now offer a Regenerate menu (Rewrite Chapters & Overview, Re-plan Visuals & Rewrite, or Run Again from Scratch) reusing saved transcripts and extracted slides, and show cached checkpoint size; Settings → Storage adds a Video conversion cache row with Clear Video Cache.
@@ -102,6 +105,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Subscriptions set to Full Text → Always from the context menu now reliably save their rule and trigger full-text fetching when opening articles (as well as immediately for an article already open from that feed).
+- Math formulas containing Unicode Greek letters or math symbols (such as `$α_g$`, `$α_b = 0$`) now render properly via SwiftMath instead of dropping non-ASCII symbols.
 - Library and Gallery in a narrow window: Esc could leave the keys in a sidebar that was out of sight, and nothing brought it in.
 - Three-Pane, in a window where the sidebar and list come in over the article: Left in the list sent them away instead of going on to the sidebar.
 - ⌘B did nothing where a book’s contents lie over the text instead of beside it: Three-Pane in its narrowest window, and the Library under 940 points.
