@@ -58,6 +58,9 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Fixed
 
+- Math formulas written with whitespace around single `$ … $` delimiters (such as `<p class="math">$\n…\n$</p>`), short numeric or relational expressions (`$1$`, `$0$`, `$x > 0$`), literal Unicode Greek/math symbols (`$α_g$`, `$α_b = 0$`), and MathJax v4 SVG containers (`<mjx-container>` with assistive MathML and no TeX annotation) are now recognized and converted to LaTeX cleanly. Document schema advances to 17 so previously saved articles regenerate automatically from their raw HTML.
+- Setting a subscription's full-text rule to Always now fetches the original page on open even when the feed body is not much shorter than the web page, clears previously skipped items for the session when full-text rules change, and avoids persisting an unused extracted version when a fetched page is rejected as too short.
+- Forcing a re-translation (`force: true`) now clears cached translation batches for that content version so cancelling and continuing never mixes stale cached batches back in.
 - Storing the same content from two threads at once no longer fails one of them with a file error: each write of a blob uses a temporary file of its own.
 - A read/star change that loses to a newer one is no longer pushed to FreshRSS, where it used to come back as the newest state.
 - Removing a rule pack on one device removes it on the others.

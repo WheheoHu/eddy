@@ -475,6 +475,23 @@ pub enum MediaKindView {
 }
 
 #[derive(uniffi::Enum, Clone, Debug)]
+pub enum TextPartView {
+    Inline { runs: Vec<RunView> },
+    DisplayMath { tex: String },
+}
+
+impl From<eddy_core::TextPart> for TextPartView {
+    fn from(part: eddy_core::TextPart) -> Self {
+        match part {
+            eddy_core::TextPart::Inline(runs) => TextPartView::Inline {
+                runs: runs.into_iter().map(RunView::from).collect(),
+            },
+            eddy_core::TextPart::DisplayMath(tex) => TextPartView::DisplayMath { tex },
+        }
+    }
+}
+
+#[derive(uniffi::Enum, Clone, Debug)]
 pub enum BlockKindView {
     Heading {
         level: u8,

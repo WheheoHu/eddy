@@ -81,9 +81,14 @@ struct ReaderPane: View {
     /// Bumped by each start and cancel; a run finishing late leaves the
     /// banner to the newer one.
     @State private var translationGeneration = 0
+    /// Bumped whenever `translations` changes so the article cache rebuilds
+    /// even when a retry produces the same segment count.
+    @State private var translationRevision = 0
     /// Translates the web page in place; the reflowed text has its own.
     @State private var webTranslator: WebTranslator?
     @State private var showSummary = false
+    /// Bumped to force-regenerate the current item's summary.
+    @State private var summaryRegenerateToken = 0
     @State private var showType = false
     @State private var resumeNote: ResumePointView?
     @State private var lastPosition: (block: String, offset: Int, atEnd: Bool)?
@@ -153,6 +158,9 @@ struct ReaderPane: View {
             model.readerCommand = nil
             perform(command.action)
         }
+        .onChange(of: model.fullTextRulesVersion) {
+            Task { await applyRules(onlyFullText: true) }
+        }
         .onChange(of: mode) { _, new in
             if new != .original { lastTranslationMode = new }
             if showingWeb {
@@ -208,8 +216,9 @@ struct ReaderPane: View {
                 SummaryPanel(
                     id: itemID,
                     maxHeight: paneHeight * 0.4,
+                    regenerateToken: summaryRegenerateToken,
                     cached: { (try? model.engine?.cachedSummary(itemId: itemID)) ?? nil },
-                    summarize: { try await model.engine?.summarize(itemId: itemID, force: false) },
+                    summarize: { force in try await model.engine?.summarize(itemId: itemID, force: force) },
                     close: { toggleSummary(false) }
                 )
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -257,7 +266,7 @@ struct ReaderPane: View {
                     .transition(.push(from: rendererArrival))
             } else if let document {
                 let threadKey = "\(opOnly)|\(collapsedComments.sorted().joined(separator: ","))"
-                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)|\(threadKey)"
+                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(translationRevision)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)|\(threadKey)"
                 let article = cache.article(version) {
                     // Formulas are images drawn now, in the content's colors.
                     var built: BuiltArticle!
@@ -321,8 +330,9 @@ struct ReaderPane: View {
                     id: "\(page.id.uuidString)#\(page.loads)",
                     maxHeight: paneHeight * 0.4,
                     waiting: page.loads == 0,
+                    regenerateToken: page.summaryRegenerateToken,
                     cached: { links.first { $0.id == page.id }?.summary },
-                    summarize: { try await summarizeLink(page.id) },
+                    summarize: { _ in try await summarizeLink(page.id) },
                     close: { toggleLinkSummary(false) }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -374,6 +384,7 @@ struct ReaderPane: View {
             } else if translator.stopped, page.mode != .original {
                 Banner(icon: "pause.circle", text: "Translation stopped") {
                     Button("Continue") { translator.show(page.mode) }
+                    Button("Retry") { retryLinkTranslation() }
                     Button { setLinkMode(.original) } label: { Image(systemName: "xmark") }
                 }
             }
@@ -407,7 +418,28 @@ struct ReaderPane: View {
 
     private func toggleLinkSummary(_ show: Bool) {
         guard let top = links.indices.last else { return }
+        if !show { links[top].summaryRegenerateToken = 0 }
         withAnimation(.easeInOut(duration: 0.2)) { links[top].showSummary = show }
+    }
+
+    private func regenerateLinkSummary() {
+        guard let top = links.indices.last else { return }
+        links[top].summaryRegenerateToken += 1
+        if !links[top].showSummary {
+            withAnimation(.easeInOut(duration: 0.2)) { links[top].showSummary = true }
+        }
+    }
+
+    private func retryLinkTranslation() {
+        guard let top = links.indices.last else { return }
+        guard model.translationConfigured else {
+            model.message = "Add a provider in Settings → Translation to translate."
+            return
+        }
+        let target = links[top].mode == .original ? lastTranslationMode : links[top].mode
+        lastTranslationMode = target
+        links[top].mode = target
+        links[top].translator.retry(target)
     }
 
     /// Summarizes the page as it is now, without the translations written
@@ -467,6 +499,7 @@ struct ReaderPane: View {
                 } else if webTranslator.stopped, mode != .original {
                     Banner(icon: "pause.circle", text: "Translation stopped") {
                         Button("Continue") { webTranslator.show(mode) }
+                        Button("Retry") { retryTranslation() }
                         Button { mode = .original } label: { Image(systemName: "xmark") }
                     }
                 }
@@ -477,7 +510,8 @@ struct ReaderPane: View {
                 }
             } else if translationStopped, mode != .original {
                 Banner(icon: "pause.circle", text: "Translation stopped") {
-                    Button("Continue", action: startTranslation)
+                    Button("Continue") { startTranslation() }
+                    Button("Retry") { retryTranslation() }
                     Button { translationStopped = false } label: { Image(systemName: "xmark") }
                 }
             }
@@ -527,7 +561,7 @@ struct ReaderPane: View {
                     .frame(maxWidth: 220)
                     .foregroundStyle(Theme.text2)
             }
-            languageMenu(Binding(get: { page.mode }, set: setLinkMode))
+            languageMenu(Binding(get: { page.mode }, set: setLinkMode), onRetry: retryLinkTranslation, canRetry: true)
             Button { toggleLinkSummary(!page.showSummary) } label: { Label("Summary", systemImage: "sparkles") }
                 .buttonStyle(FlatButtonStyle(on: page.showSummary))
                 .help(page.showSummary ? "Hide the AI summary" : "AI summary")
@@ -564,7 +598,7 @@ struct ReaderPane: View {
                 if hasComments, rendererID == RendererRegistry.article.id {
                     threadMenu
                 }
-                languageMenu($mode)
+                languageMenu($mode, onRetry: retryTranslation, canRetry: showingWeb || document != nil)
                 Button { toggleSummary(!showSummary) } label: { Label("Summary", systemImage: "sparkles") }
                     .buttonStyle(FlatButtonStyle(on: showSummary))
                     .help(showSummary ? "Hide the AI summary" : "AI summary")
@@ -606,6 +640,8 @@ struct ReaderPane: View {
                         ForEach(ReadingMode.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.inline)
+                    Button("Retranslate") { retryTranslation() }
+                        .disabled(!showingWeb && document == nil)
                     Divider()
                     Toggle("Summary", isOn: Binding(get: { showSummary }, set: toggleSummary))
                     Button("Text Style…") { showType = true }
@@ -690,13 +726,16 @@ struct ReaderPane: View {
         })
     }
 
-    /// Original, both, or the translation alone.
-    private func languageMenu(_ selection: Binding<ReadingMode>) -> some View {
+    /// Original, both, or the translation alone, plus a force-retranslate action.
+    private func languageMenu(_ selection: Binding<ReadingMode>, onRetry: @escaping () -> Void, canRetry: Bool) -> some View {
         FlatMenu("Language", symbol: "translate", help: "Show a translation alongside or instead of the original", on: selection.wrappedValue != .original) {
             Picker("Language", selection: selection) {
                 ForEach(ReadingMode.allCases) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.inline)
+            Divider()
+            Button("Retranslate", action: onRetry)
+                .disabled(!canRetry)
         }
     }
 
@@ -744,6 +783,7 @@ struct ReaderPane: View {
         if translationByRule { mode = .original }
         summaryByRule = false
         translationByRule = false
+        summaryRegenerateToken = 0
         links.forEach { $0.translator.cancel() }
         links = []
         document = nil
@@ -761,6 +801,7 @@ struct ReaderPane: View {
         let cached = model.cachedTranslation(itemID)
         translations = cached.segments
         translationComplete = cached.complete
+        translationRevision += 1
         if item?.format == .pdf {
             if let page = model.resume(itemID)?.page { resumePage = PageTarget(page: Int(page)) }
             pdfURL = await model.contentFile(itemID)
@@ -782,8 +823,10 @@ struct ReaderPane: View {
     /// The full-text and AI rules for the item, whenever it arrived: its
     /// full text comes in under what is shown (unless the version was
     /// switched meanwhile), then the summary and translation they ask for
-    /// open, made from it.
-    private func applyRules() async {
+    /// open, made from it. When `onlyFullText` is true (triggered after rules
+    /// change while an item is open), only full-text fetching runs.
+    private func applyRules(onlyFullText: Bool = false) async {
+        if onlyFullText, !model.fullTextOnOpen(itemID) { return }
         let shown = document?.contentHash
         fetchingFullText = model.fullTextOnOpen(itemID)
         let applied = await model.applyRules(itemID)
@@ -796,11 +839,13 @@ struct ReaderPane: View {
                 let cached = model.cachedTranslation(itemID)
                 translations = cached.segments
                 translationComplete = cached.complete
+                translationRevision += 1
                 if !translationComplete { startTranslation() }
             }
         } else if let error = applied.fullTextError {
             model.message = error
         }
+        guard !onlyFullText else { return }
         if applied.summarize, !showSummary {
             toggleSummary(true)
             summaryByRule = true
@@ -845,6 +890,7 @@ struct ReaderPane: View {
     }
 
     private func toggleSummary(_ show: Bool) {
+        if !show { summaryRegenerateToken = 0 }
         withAnimation(.easeInOut(duration: 0.2)) { showSummary = show }
     }
 
@@ -852,8 +898,10 @@ struct ReaderPane: View {
         if let page = links.last {
             switch action {
             case .summary: toggleLinkSummary(true)
+            case .regenerateSummary: regenerateLinkSummary()
             case let .readingMode(new): setLinkMode(new)
             case .toggleTranslation: setLinkMode(page.mode == .original ? lastTranslationMode : .original)
+            case .retryTranslation: retryLinkTranslation()
             case .toggleContents: toggleContents()
             case .toggleWeb, .toggleFullText, .step, .export: break
             }
@@ -864,11 +912,17 @@ struct ReaderPane: View {
             toggleContents()
         case .summary:
             toggleSummary(true)
+        case .regenerateSummary:
+            guard !showingMedia else { return }
+            summaryRegenerateToken += 1
+            if !showSummary { toggleSummary(true) }
         case let .readingMode(new):
             mode = new
         case .toggleTranslation:
             guard !showingMedia else { return }
             mode = mode == .original ? lastTranslationMode : .original
+        case .retryTranslation:
+            retryTranslation()
         case .toggleWeb:
             if rendererID == RendererRegistry.web.id, hasText {
                 slide(to: RendererRegistry.article.id)
@@ -969,9 +1023,10 @@ struct ReaderPane: View {
         [lastPosition?.block, scrollTarget?.blockID].compactMap { $0 }.first { !$0.isEmpty }
     }
 
-    /// Translates what isn't yet; batches done before are reused. A run
-    /// still finishing its last batch after a cancel goes first.
-    private func startTranslation() {
+    /// Translates what isn't yet; batches done before are reused unless
+    /// `force` is true. A run still finishing its last batch after a cancel
+    /// goes first.
+    private func startTranslation(force: Bool = false) {
         guard model.translationConfigured else {
             model.message = "Add a provider in Settings → Translation to translate."
             mode = .original
@@ -984,22 +1039,66 @@ struct ReaderPane: View {
         translationStopped = false
         translationRun = Task {
             await previous?.value
+            guard generation == translationGeneration else { return }
+            if force {
+                translations = [:]
+                pendingTranslations = [:]
+                translationRevision += 1
+            }
             if let block = readingBlock { model.setTranslationFocus(itemID, blockID: block) }
             do {
-                let result = try await model.translate(itemID) { queueTranslations($0) }
+                let result = try await model.translate(itemID, force: force) { batch in
+                    guard generation == translationGeneration else { return }
+                    queueTranslations(batch)
+                }
+                guard generation == translationGeneration else { return }
                 flushTranslations()
                 translations.merge(result.segments) { $1 }
-                guard generation == translationGeneration else { return }
+                translationRevision += 1
                 translationComplete = result.complete
                 translationStopped = !result.complete
             } catch {
-                flushTranslations()
                 guard generation == translationGeneration else { return }
+                flushTranslations()
                 model.report(error)
                 translationStopped = true
             }
-            translating = false
+            if generation == translationGeneration { translating = false }
         }
+    }
+
+    /// Clears the item's cached translations (or the web page's injected
+    /// translations) and translates from scratch.
+    private func retryTranslation() {
+        guard !showingMedia else { return }
+        guard model.translationConfigured else {
+            model.message = "Add a provider in Settings → Translation to translate."
+            return
+        }
+        if showingWeb {
+            let target = mode == .original ? lastTranslationMode : mode
+            lastTranslationMode = target
+            webTranslator?.retry(target)
+            if mode != target { mode = target }
+            return
+        }
+        if rendererID == RendererRegistry.pdf.id {
+            guard document?.blocks.isEmpty == false else {
+                model.message = "This PDF has no text to translate."
+                return
+            }
+            rendererID = RendererRegistry.article.id
+        }
+        if translating { model.cancelTranslation(itemID) }
+        translations = [:]
+        pendingTranslations = [:]
+        translationComplete = false
+        translationStopped = false
+        translationRevision += 1
+        // Start before changing `mode` so `.onChange(of: mode)` sees
+        // `translating == true` and does not kick off a second run.
+        startTranslation(force: true)
+        if mode == .original { mode = lastTranslationMode }
     }
 
     /// Stops at once on screen; the batch in flight still arrives and shows.
@@ -1055,6 +1154,7 @@ struct ReaderPane: View {
         guard !pendingTranslations.isEmpty else { return }
         translations.merge(pendingTranslations) { $1 }
         pendingTranslations = [:]
+        translationRevision += 1
     }
 }
 
@@ -1070,6 +1170,8 @@ struct LinkedPage: Identifiable {
     let translator: WebTranslator
     var mode: ReadingMode = .original
     var showSummary: Bool
+    /// Bumped to force-regenerate this linked page's summary.
+    var summaryRegenerateToken = 0
     /// Pages finished loading here; the summary is of the latest.
     var loads = 0
     var summary: SummaryView?
@@ -1108,19 +1210,34 @@ struct SummaryPanel: View {
     let maxHeight: CGFloat
     /// What is to be summarized isn't there yet (a page still loading).
     var waiting = false
+    /// Bumped by the reader (e.g. Command Palette) to force-regenerate.
+    var regenerateToken = 0
     let cached: () -> SummaryView?
-    let summarize: () async throws -> SummaryView?
+    let summarize: (_ force: Bool) async throws -> SummaryView?
     let close: () -> Void
     @State private var summary: SummaryView?
     @State private var loading = false
     @State private var errorText: String?
     @State private var detailsHeight: CGFloat = 20
+    @State private var loadGeneration = 0
+    @State private var loadTask: Task<Void, Never>?
+    @State private var handledRegenerateToken = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Summary", systemImage: "sparkles").font(.headline)
+                if loading, summary != nil {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer()
+                if (summary != nil || errorText != nil), !waiting, model.summaryConfigured {
+                    Button { triggerLoad(force: true) } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.borderless)
+                        .disabled(loading)
+                        .help("Regenerate summary")
+                        .accessibilityLabel("Regenerate Summary")
+                }
                 Button(action: close) { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .help("Hide the summary")
@@ -1137,23 +1254,55 @@ struct SummaryPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary)
         .task(id: id) {
+            loadTask?.cancel()
+            loadGeneration += 1
+            loading = false
             summary = cached()
             errorText = nil
-            if summary == nil, !waiting, model.summaryConfigured { await load() }
+            if regenerateToken != handledRegenerateToken {
+                handledRegenerateToken = regenerateToken
+                if !waiting, model.summaryConfigured { triggerLoad(force: true) }
+            } else if summary == nil, !waiting, model.summaryConfigured {
+                triggerLoad(force: false)
+            }
+        }
+        .onChange(of: regenerateToken) { _, new in
+            guard new != handledRegenerateToken else { return }
+            handledRegenerateToken = new
+            guard !waiting, model.summaryConfigured else { return }
+            triggerLoad(force: true)
+        }
+        .onDisappear {
+            loadTask?.cancel()
         }
     }
 
     @ViewBuilder
     private var details: some View {
+        let bodySize = NSFont.preferredFont(forTextStyle: .body).pointSize
         VStack(alignment: .leading, spacing: 8) {
+            if let errorText, summary != nil {
+                HStack(spacing: 8) {
+                    Text(errorText).foregroundStyle(.secondary)
+                    Button("Try Again") { triggerLoad(force: true) }
+                    Button { self.errorText = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss Error")
+                }
+                .font(.callout)
+            }
             if let summary {
-                Text(summary.tldr).font(.body.weight(.medium))
-                ForEach(summary.points, id: \.self) { point in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("•").foregroundStyle(.secondary)
-                        Text(point)
+                VStack(alignment: .leading, spacing: 8) {
+                    MathRichText(text: summary.tldr, font: .body.weight(.medium), pointSize: bodySize)
+                    ForEach(Array(summary.points.enumerated()), id: \.offset) { _, point in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("•").foregroundStyle(.secondary)
+                            MathRichText(text: point, font: .body, pointSize: bodySize)
+                        }
                     }
                 }
+                .opacity(loading ? 0.55 : 1)
+                .animation(.easeInOut(duration: 0.15), value: loading)
             } else if loading || (waiting && model.summaryConfigured) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -1162,12 +1311,12 @@ struct SummaryPanel: View {
             } else if let errorText {
                 HStack {
                     Text(errorText).foregroundStyle(.secondary)
-                    Button("Try Again") { Task { await load() } }
+                    Button("Try Again") { triggerLoad(force: true) }
                 }
             } else if !model.summaryConfigured {
                 Text("Add a provider in Settings → Summaries to summarize articles.").foregroundStyle(.secondary)
             } else {
-                Button("Summarize") { Task { await load() } }
+                Button("Summarize") { triggerLoad(force: false) }
             }
         }
         .textSelection(.enabled)
@@ -1175,14 +1324,90 @@ struct SummaryPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func load() async {
+    private func triggerLoad(force: Bool) {
+        loadTask?.cancel()
+        loadGeneration += 1
+        let generation = loadGeneration
         loading = true
         errorText = nil
-        defer { loading = false }
-        do {
-            summary = try await summarize()
-        } catch {
-            errorText = error.localizedDescription
+        loadTask = Task {
+            do {
+                let result = try await summarize(force)
+                guard !Task.isCancelled, generation == loadGeneration else { return }
+                summary = result
+            } catch {
+                guard !Task.isCancelled, generation == loadGeneration else { return }
+                errorText = error.localizedDescription
+            }
+            if generation == loadGeneration { loading = false }
+        }
+    }
+}
+
+/// Prose that may contain LaTeX formulas (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`),
+/// rendered inline with baseline-aligned SwiftMath images and centered display
+/// blocks while keeping surrounding text selectable.
+private struct MathRichText: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+    let font: Font
+    let pointSize: CGFloat
+
+    var body: some View {
+        let parts = model.richTextParts(text)
+        if parts.count == 1, case let .inline(runs) = parts[0] {
+            inlineText(runs).font(font)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                    switch part {
+                    case let .inline(runs):
+                        inlineText(runs).font(font)
+                    case let .displayMath(tex):
+                        displayMath(tex)
+                    }
+                }
+            }
+        }
+    }
+
+    private func inlineText(_ runs: [RunView]) -> Text {
+        let appearance = colorScheme.drawingAppearance
+        var combined = Text(verbatim: "")
+        for run in runs {
+            if run.math {
+                if let (img, descent) = MathRenderer.image(run.text, size: pointSize, display: false, appearance: appearance) {
+                    combined = combined + Text(Image(nsImage: img)).baselineOffset(-descent)
+                } else {
+                    combined = combined + Text(verbatim: run.text)
+                        .font(.system(size: pointSize * 0.88, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                combined = combined + Text(verbatim: run.text)
+            }
+        }
+        return combined
+    }
+
+    @ViewBuilder
+    private func displayMath(_ tex: String) -> some View {
+        let appearance = colorScheme.drawingAppearance
+        if let (img, _) = MathRenderer.image(tex, size: pointSize * 1.15, display: true, appearance: appearance) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Image(nsImage: img)
+                    .containerRelativeFrame(.horizontal, alignment: .center) { width, _ in
+                        max(width, img.size.width)
+                    }
+            }
+            .padding(.vertical, 2)
+        } else {
+            Text(verbatim: tex)
+                .font(.system(size: pointSize * 0.9, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 2)
         }
     }
 }

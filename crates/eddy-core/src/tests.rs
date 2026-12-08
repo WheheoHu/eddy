@@ -3806,3 +3806,144 @@ async fn inline_svg_data_uri_image_decodes_without_network() {
     assert_eq!(mime, "image/svg+xml");
     assert_eq!(bytes, svg.as_bytes());
 }
+
+#[tokio::test]
+async fn always_full_text_fetches_even_when_not_truncated_and_after_earlier_skip() {
+    use eddy_model::{ContentOrigin, FullTextMode as M};
+    let pages = MockServer::start().await;
+    // Page is only slightly longer than the feed excerpt (fails `is_truncated`
+    // under Auto, but must succeed under Always).
+    let similar_page = format!(
+        "<html><head><title>New post</title></head><body><article><h1>New post</h1><p>{}</p></article></body></html>",
+        "Body of New post with clear details. ".repeat(18)
+    );
+    // Short page (< feed_len / 2): must be rejected without leaving an
+    // Extracted content_version behind.
+    let too_short_page = "<html><body><article><p>Oops</p></article></body></html>";
+    Mock::given(method("GET"))
+        .and(path("/2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(similar_page),
+        )
+        .mount(&pages)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(too_short_page),
+        )
+        .mount(&pages)
+        .await;
+
+    let server = mock_freshrss_linking(&pages.uri()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    engine
+        .configure_freshrss(&server.uri(), "me", "secret")
+        .await
+        .unwrap();
+    engine.refresh().await.unwrap();
+
+    // Replace item 2's feed body with a medium body (~600 chars) that isn't
+    // 1.5x+200 shorter than `similar_page`, and simulate an earlier attempt
+    // leaving its ID in `full_text_tried`.
+    let items = engine.items(&ItemQuery::default()).unwrap();
+    let new_item = items
+        .iter()
+        .find(|r| r.item.title == "New post")
+        .unwrap()
+        .item
+        .clone();
+    let old_item = items
+        .iter()
+        .find(|r| r.item.title == "Old post")
+        .unwrap()
+        .item
+        .clone();
+    let source_id = new_item.source_id.clone().unwrap();
+
+    // Update feed versions to medium bodies so `similar_page` is not 1.5x+200
+    // longer and `too_short_page` is < feed_len / 2.
+    let feed_html = format!("<p>{}</p>", "Body of New post with details. ".repeat(18));
+    for id in [&new_item.id, &old_item.id] {
+        let ingested = engine
+            .inner
+            .ingest_html(id, &feed_html, ContentOrigin::Feed, None, None, false)
+            .unwrap();
+        engine.inner.switch_version(id, &ingested).unwrap();
+    }
+
+    // Under Auto, simulate item 2 already having been tried this session.
+    engine
+        .inner
+        .full_text_tried
+        .lock()
+        .insert(new_item.id.clone());
+    assert!(!engine.full_text_on_open(&new_item.id).unwrap());
+
+    // Switching the source to Always clears `full_text_tried` and lets open
+    // fetch succeed even when the page isn't 1.5x+200 longer than the feed.
+    engine
+        .set_source_full_text_rule(&source_id, Some(M::Always))
+        .unwrap();
+    assert!(engine.full_text_on_open(&new_item.id).unwrap());
+    let applied = engine.apply_rules(&new_item.id).await.unwrap();
+    let full = applied
+        .document
+        .expect("Always rule should fetch full text");
+    assert_eq!(full.version.origin, ContentOrigin::Extracted);
+
+    // A rejected `< feed_len / 2` extraction must not persist a stray Extracted
+    // content_version row.
+    let rejected = engine.apply_rules(&old_item.id).await.unwrap();
+    assert!(rejected.document.is_none());
+    assert!(rejected.full_text_error.is_some());
+    assert!(
+        !engine
+            .inner
+            .store
+            .content_versions(&old_item.id)
+            .unwrap()
+            .iter()
+            .any(|v| v.origin == ContentOrigin::Extracted)
+    );
+}
+
+#[tokio::test]
+async fn force_translate_clears_cached_batches_and_retranslates() {
+    let llm = mock_llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    configure_ai(&engine, &llm, vec![]);
+    let row = engine
+        .save_text(
+            Some("Physics"),
+            "The parameter $\\alpha_g$ controls surface roughness.",
+            TextFormat::Markdown,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let first = engine.translate(&row.item.id, false, None).await.unwrap();
+    assert!(!first.cached);
+    assert!(first.complete);
+    let calls_after_first = llm.received_requests().await.unwrap().len();
+    assert!(calls_after_first >= 1);
+
+    let second = engine.translate(&row.item.id, false, None).await.unwrap();
+    assert!(second.cached);
+    assert_eq!(
+        llm.received_requests().await.unwrap().len(),
+        calls_after_first
+    );
+
+    let retried = engine.translate(&row.item.id, true, None).await.unwrap();
+    assert!(!retried.cached);
+    assert!(retried.complete);
+    assert!(llm.received_requests().await.unwrap().len() > calls_after_first);
+}

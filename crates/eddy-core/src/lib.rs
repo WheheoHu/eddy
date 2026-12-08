@@ -38,7 +38,8 @@ pub use eddy_ai::{
     Summary,
 };
 pub use eddy_doc::{
-    Segment, TypoKind, TypoSpan, highlight_languages, translated_runs, typography_spans,
+    Segment, TextPart, TypoKind, TypoSpan, highlight_languages, rich_text_parts, translated_runs,
+    typography_spans,
 };
 pub use eddy_extract::{ChapterLink, SeriesProposal};
 pub use eddy_fetch::WebRenderer;

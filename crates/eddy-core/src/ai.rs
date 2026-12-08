@@ -376,6 +376,16 @@ impl Inner {
         ]);
         // A fresh run starts uncancelled.
         self.translation_cancels.lock().remove(item_id);
+        if force {
+            // Clear cached translation, partial progress and batch results for
+            // this version so cancelling and continuing a retry never mixes
+            // stale cached batches back in.
+            self.store.delete_ai_artifacts(
+                item_id,
+                &doc.version.hash,
+                &["translation", "translation_partial", "translation_batch"],
+            )?;
+        }
         if !force
             && let Some(payload) = self.store.ai_artifact(&item_key)?
             && let Ok(segments) = serde_json::from_str::<HashMap<String, String>>(&payload)

@@ -309,23 +309,30 @@ enum PDFExporter {
 
         // Optional AI Summary card
         if let summary = chapter.summary {
-            let tldrAttr = NSAttributedString(
-                string: summary.tldr,
-                attributes: [
-                    .font: style.font(size: style.baseSize * 0.96, weight: .medium),
-                    .foregroundColor: style.textPrimary,
-                    .paragraphStyle: style.paragraph(lineHeight: 1.38),
-                ]
+            let tldrFont = style.font(size: style.baseSize * 0.96, weight: .medium)
+            let tldrPara = style.paragraph(lineHeight: 1.38)
+            let tldrAttr = inlineAttributed(
+                translatedRuns(summary.tldr),
+                font: tldrFont,
+                color: style.textPrimary,
+                p: tldrPara,
+                style: style,
+                images: images
             )
+            let pointFont = style.font(size: style.baseSize * 0.92)
             let pointAttrs = summary.points.map { pt -> NSAttributedString in
                 let p = style.paragraph(lineHeight: 1.35, indent: 12, firstIndent: 0)
                 let s = NSMutableAttributedString(
                     string: "•\t",
-                    attributes: [.font: style.font(size: style.baseSize * 0.92), .foregroundColor: style.textSecondary, .paragraphStyle: p]
+                    attributes: [.font: pointFont, .foregroundColor: style.textSecondary, .paragraphStyle: p]
                 )
-                s.append(NSAttributedString(
-                    string: pt,
-                    attributes: [.font: style.font(size: style.baseSize * 0.92), .foregroundColor: style.textPrimary, .paragraphStyle: p]
+                s.append(inlineAttributed(
+                    translatedRuns(pt),
+                    font: pointFont,
+                    color: style.textPrimary,
+                    p: p,
+                    style: style,
+                    images: images
                 ))
                 return style.typeset(s)
             }

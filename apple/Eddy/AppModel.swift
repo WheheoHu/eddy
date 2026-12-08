@@ -169,9 +169,12 @@ enum Destination: Equatable {
 struct ReaderCommand: Equatable {
     enum Action: Equatable {
         case summary
+        case regenerateSummary
         case readingMode(ReadingMode)
         /// Translation on (the way it was last shown) or back to the original.
         case toggleTranslation
+        /// Clears cached translations for the item and translates again.
+        case retryTranslation
         /// Between the reflowed text and the web page.
         case toggleWeb
         /// Between the full text and the feed's content.
@@ -1228,10 +1231,22 @@ final class AppModel {
         reload()
     }
 
+    /// Bumped whenever full-text rules change so an open reader can apply them
+    /// right away to the article on screen.
+    var fullTextRulesVersion = 0
+
     /// Gives the subscription its own full-text mode (a rule at the top),
     /// or `nil` to leave it to the other rules.
     func setFullText(source: SourceView, _ mode: FullTextModeView?) {
         do { try engine?.setSourceFullTextRule(sourceId: source.id, mode: mode) } catch { report(error) }
+        fullTextRulesVersion += 1
+        reload()
+    }
+
+    /// Called after full-text rules are edited in Settings so open readers and
+    /// sidebars reflect the change right away.
+    func notifyFullTextRulesChanged() {
+        fullTextRulesVersion += 1
         reload()
     }
 
@@ -1303,10 +1318,17 @@ final class AppModel {
 
     /// Returns what is translated, and whether that is all of it: a
     /// cancelled translation returns once the batch in flight is done.
-    func translate(_ id: String, onBatch: @escaping @MainActor ([String: String]) -> Void) async throws -> (segments: [String: String], complete: Bool) {
+    func translate(_ id: String, force: Bool = false, onBatch: @escaping @MainActor ([String: String]) -> Void) async throws -> (segments: [String: String], complete: Bool) {
         guard let engine else { return ([:], false) }
-        let result = try await engine.translate(itemId: id, force: false, listener: BatchListener(onBatch))
+        let result = try await engine.translate(itemId: id, force: force, listener: BatchListener(onBatch))
         return (result.segments, result.complete)
+    }
+
+    /// Splits rich prose (such as an AI summary) into inline runs and
+    /// standalone display formulas (`$$…$$`, `\[…\]`).
+    func richTextParts(_ text: String) -> [TextPartView] {
+        engine?.richTextParts(text: text)
+            ?? [.inline(runs: [RunView(text: text, style: 0, link: nil, math: false, image: nil)])]
     }
 
     func cancelTranslation(_ id: String) {

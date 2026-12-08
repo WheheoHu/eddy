@@ -67,7 +67,16 @@ final class WebTranslator {
         stopped = true
     }
 
-    private func start(after delay: Duration = .zero) {
+    /// Removes injected translations on the page and translates from scratch.
+    func retry(_ mode: ReadingMode) {
+        guard mode != .original else { return }
+        self.mode = mode
+        if translating { model.cancelTranslation(key) }
+        Task { await setPageMode() }
+        start(reset: true)
+    }
+
+    private func start(after delay: Duration = .zero, reset: Bool = false) {
         guard let webView else { return }
         generation += 1
         let generation = generation
@@ -77,6 +86,11 @@ final class WebTranslator {
         run = Task {
             await previous?.value
             if delay > .zero { try? await Task.sleep(for: delay) }
+            guard self.generation == generation else { return }
+            if reset {
+                done = []
+                _ = try? await webView.evaluateJavaScript("window.__eddy && window.__eddy.reset(); 0")
+            }
             // Paragraphs the page added while the first ones were being
             // translated (a script filling in the article) get a second
             // pass; it stops when a pass finds nothing new.
@@ -156,7 +170,7 @@ final class WebTranslator {
       style.textContent = [
         '.eddy-src{display:contents}',
         '.eddy-tr{display:block;margin-top:.35em;opacity:.6}',
-        'html.eddy-only .eddy-src{display:none}',
+        'html.eddy-only [data-eddy-seg]:has(> .eddy-tr) > .eddy-src{display:none}',
         'html.eddy-only .eddy-tr{display:inline;margin:0;opacity:1}',
         'html.eddy-off .eddy-tr{display:none}',
       ].join('\n');
@@ -280,7 +294,11 @@ final class WebTranslator {
         if (name === 'off') c.add('eddy-off');
       }
 
-      window.__eddy = { collect, apply, mode };
+      function reset() {
+        document.querySelectorAll('.eddy-tr').forEach(el => el.remove());
+      }
+
+      window.__eddy = { collect, apply, mode, reset };
     })();
     """#
 }

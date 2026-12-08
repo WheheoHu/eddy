@@ -854,6 +854,26 @@ impl Store {
         })
     }
 
+    /// Removes cached AI artifacts of the given kinds for an item's content
+    /// version (e.g. before a forced re-translation so resuming never mixes
+    /// stale cached batches back in).
+    pub fn delete_ai_artifacts(
+        &self,
+        item_id: &str,
+        content_hash: &str,
+        kinds: &[&str],
+    ) -> Result<()> {
+        self.with(|c| {
+            for kind in kinds {
+                c.execute(
+                    "DELETE FROM ai_artifacts WHERE item_id=? AND content_hash=? AND kind=?",
+                    params![item_id, content_hash, kind],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Synced artifacts not yet uploaded: (key, item_id, kind, content_hash, lang, model, payload).
     #[allow(clippy::type_complexity)]
     pub fn unuploaded_ai_artifacts(
