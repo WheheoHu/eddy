@@ -126,21 +126,15 @@ code {
 }
 .login-desc { margin-bottom: 18px; }
 
-.brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  background: var(--accent);
+.brand-logo {
+  width: 30px;
+  height: 30px;
   flex: 0 0 auto;
-  position: relative;
+  display: block;
 }
-.brand-mark::after {
-  content: "";
-  position: absolute;
-  inset: 7px;
-  border-radius: 2px;
-  border: 2px solid var(--accent-text);
-  opacity: 0.92;
+.brand-logo.lg {
+  width: 36px;
+  height: 36px;
 }
 
 /* Shell Layout */

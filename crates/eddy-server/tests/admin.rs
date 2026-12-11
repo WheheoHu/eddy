@@ -113,6 +113,7 @@ async fn only_a_signed_in_session_gets_in() {
     assert!(csp.contains("frame-ancestors 'none'"));
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self'"));
+    assert!(csp.contains("img-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Eddy Server"));
@@ -125,6 +126,8 @@ async fn only_a_signed_in_session_gets_in() {
         ("format.mjs", "text/javascript"),
         ("video-config.mjs", "text/javascript"),
         ("app.mjs", "text/javascript"),
+        ("icon-32.png", "image/png"),
+        ("icon-128.png", "image/png"),
     ] {
         let res = browser
             .http
