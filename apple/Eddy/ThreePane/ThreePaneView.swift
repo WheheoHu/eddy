@@ -1168,11 +1168,29 @@ struct StatusFooter: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                Text(text).lineLimit(1)
-                Spacer()
-                if sync == nil, model.busy || model.historyAdded > 0 { ProgressView().controlSize(.mini) }
+            if let mismatch = schemaMismatch {
+                Button {
+                    model.showSettings(.accounts)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: mismatch.icon)
+                            .foregroundStyle(Theme.warn)
+                        Text(mismatch.shortPrompt)
+                            .foregroundStyle(Theme.warn)
+                            .lineLimit(1)
+                        Spacer()
+                        if model.busy || model.historyAdded > 0 { ProgressView().controlSize(.mini) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                    Text(text).lineLimit(1)
+                    Spacer()
+                    if sync == nil, model.busy || model.historyAdded > 0 { ProgressView().controlSize(.mini) }
+                }
             }
             // A long sync (the first one after pairing, or after a long time
             // offline) shows how far it is.
@@ -1188,10 +1206,15 @@ struct StatusFooter: View {
         .foregroundStyle(Theme.text2)
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
-        .help(sync?.detail ?? "")
+        .help(sync?.detail ?? schemaMismatch?.detail ?? "")
     }
 
     private var sync: SyncProgressView? { model.status?.sync }
+
+    private var schemaMismatch: ServerSchemaMismatch? {
+        guard model.status?.mode == .server, sync == nil, !model.serverOffline else { return nil }
+        return model.serverSchemaMismatch
+    }
 
     private var icon: String {
         switch model.status?.mode {

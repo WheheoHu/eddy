@@ -125,6 +125,7 @@ impl AppState {
             video_capable: self.engine.server_video_capable(),
             min_protocol: MIN_PROTOCOL,
             version: eddy_core::core_version(),
+            doc_schema: Some(eddy_core::DOC_SCHEMA_VERSION),
         })
     }
 

@@ -299,6 +299,22 @@ fn status(status: &StatusDto) -> Vec<String> {
         out.push(format!("pending uploads {}", server.pending_uploads));
         out.push(format!("refused uploads {}", server.rejected_uploads));
         out.push(format!("offline refresh {}", server.offline_refresh));
+        if server.online
+            && let Some(local) = status.doc_schema
+        {
+            match server.doc_schema {
+                Some(remote) if remote < local => out.push(format!(
+                    "note: server document schema v{remote} is older than this build (v{local}); update eddy-server"
+                )),
+                Some(remote) if remote > local => out.push(format!(
+                    "note: server document schema v{remote} is newer than this build (v{local}); update Eddy"
+                )),
+                None if server.version.is_some() => out.push(format!(
+                    "note: server does not report its document schema (this build is v{local}); consider updating eddy-server"
+                )),
+                _ => {}
+            }
+        }
     }
     if let Some(error) = &status.last_error {
         out.push(format!("last error {error}"));
@@ -443,6 +459,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fresh, "mode Unconfigured");
+    }
+
+    #[test]
+    fn status_warns_only_when_document_schemas_differ() {
+        let with_schemas = |local: u32, remote: Option<u32>| {
+            let mut val = server(true);
+            val["doc_schema"] = json!(local);
+            if let Some(r) = remote {
+                val["server"]["doc_schema"] = json!(r);
+            }
+            text(&Request::Status, val).unwrap()
+        };
+        assert!(!with_schemas(17, Some(17)).contains("note:"));
+        assert!(with_schemas(17, Some(16)).contains("update eddy-server"));
+        assert!(with_schemas(17, Some(18)).contains("update Eddy"));
+        assert!(with_schemas(17, None).contains("consider updating eddy-server"));
     }
 
     #[test]

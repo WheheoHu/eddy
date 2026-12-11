@@ -25,6 +25,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+eddy-doc = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 url = { workspace = true }
 wiremock = { workspace = true }

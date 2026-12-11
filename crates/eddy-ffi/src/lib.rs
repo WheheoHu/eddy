@@ -204,6 +204,12 @@ pub fn core_protocol_version() -> u32 {
     eddy_core::SYNC_PROTOCOL_VERSION
 }
 
+/// Version of the reflowed document schema the core produces.
+#[uniffi::export]
+pub fn core_doc_schema_version() -> u32 {
+    eddy_core::DOC_SCHEMA_VERSION
+}
+
 #[derive(uniffi::Object)]
 pub struct EddyEngine {
     pub(crate) engine: Engine,

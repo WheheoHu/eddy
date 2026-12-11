@@ -12,6 +12,8 @@ pub struct ServerStatusView {
     pub video_capable: bool,
     /// The server's core version, e.g. `0.2.0 (1a2b3c4)`.
     pub version: String,
+    /// Document schema version the server produces (`None` on older servers).
+    pub doc_schema: Option<u32>,
 }
 
 /// What signing out did.
@@ -44,6 +46,7 @@ impl From<eddy_core::ServerStatus> for ServerStatusView {
             cursor: s.cursor,
             video_capable: s.video_capable,
             version: s.version,
+            doc_schema: s.doc_schema,
         }
     }
 }

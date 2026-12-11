@@ -427,6 +427,8 @@ pub struct StatusDto {
     pub server: Option<ServerDto>,
     pub core: String,
     pub sync_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_schema: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +443,8 @@ pub struct ServerDto {
     pub url: Option<String>,
     pub version: Option<String>,
     pub cursor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_schema: Option<u32>,
     /// Why the server could not be asked just now.
     pub error: Option<String>,
     /// Changes waiting to be uploaded.

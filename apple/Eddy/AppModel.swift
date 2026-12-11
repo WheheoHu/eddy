@@ -212,6 +212,74 @@ struct MarkAllRequest: Identifiable {
     let until: Int64
 }
 
+/// Document schema version drift between this Mac and the paired `eddy-server`.
+enum ServerSchemaMismatch: Equatable {
+    /// The server runs an older document schema (or predates reporting it).
+    case serverOlder(server: UInt32?, local: UInt32)
+    /// The server runs a newer document schema than this Mac.
+    case clientOlder(server: UInt32, local: UInt32)
+
+    init?(server: ServerStatusView?) {
+        guard let server else { return nil }
+        let local = coreDocSchemaVersion()
+        guard let remote = server.docSchema else {
+            self = .serverOlder(server: nil, local: local)
+            return
+        }
+        if remote < local {
+            self = .serverOlder(server: remote, local: local)
+        } else if remote > local {
+            self = .clientOlder(server: remote, local: local)
+        } else {
+            return nil
+        }
+    }
+
+    var shortPrompt: String {
+        switch self {
+        case .serverOlder: String(localized: "Update eddy-server")
+        case .clientOlder: String(localized: "Update Eddy")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .serverOlder: "exclamationmark.triangle"
+        case .clientOlder: "arrow.down.circle"
+        }
+    }
+
+    var statusLabel: String {
+        switch self {
+        case let .serverOlder(server: .some(remote), local: local):
+            String(localized: "v\(remote) (this Mac is v\(local))")
+        case let .serverOlder(server: nil, local: local):
+            String(localized: "Older server (this Mac is v\(local))")
+        case let .clientOlder(server: remote, local: local):
+            String(localized: "v\(remote) (this Mac is v\(local))")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case let .serverOlder(server: .some(remote), local: local):
+            String(localized: "Your eddy-server uses document schema v\(remote) while this Mac uses v\(local). Synced items upgrade locally when opened; update eddy-server to keep both in step.")
+        case let .serverOlder(server: nil, local: local):
+            String(localized: "This eddy-server is older and does not report its document schema (this Mac uses v\(local)). Synced items upgrade locally when opened; update eddy-server to keep both in step.")
+        case let .clientOlder(server: remote, local: local):
+            String(localized: "Your eddy-server uses a newer document schema (v\(remote)) than this Mac (v\(local)). Update Eddy on this Mac for full compatibility.")
+        }
+    }
+}
+
+/// Outcome of loading an item's document for the reader.
+enum DocumentLoad {
+    case loaded(DocumentView)
+    case missing
+    case upgradeRequired(String)
+    case failed(String)
+}
+
 /// A video URL or local video file ready for the Video-to-Book preflight sheet.
 struct VideoConvertRequest: Identifiable, Equatable {
     let id = UUID()
@@ -339,6 +407,8 @@ final class AppModel {
     var serverVideoCapable = false
     var serverVideoStatus: ServerVideoStatusView?
     var serverAdminURL: URL?
+    /// Non-nil when the paired server's document schema differs from this Mac's.
+    var serverSchemaMismatch: ServerSchemaMismatch?
     var showingVideoJobs = false
     private var completedJobIDs: Set<String> = []
     private var videoJobsRefreshTask: Task<Void, Never>?
@@ -613,6 +683,20 @@ final class AppModel {
     func document(_ id: String) async -> DocumentView? {
         guard let engine else { return nil }
         return try? await engine.document(itemId: id)
+    }
+
+    func loadDocument(_ id: String) async -> DocumentLoad {
+        guard let engine else { return .missing }
+        do {
+            if let doc = try await engine.document(itemId: id) {
+                return .loaded(doc)
+            }
+            return .missing
+        } catch let EddyError.UpgradeRequired(message) {
+            return .upgradeRequired(message)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     func leadImage(_ id: String) async -> String? {
@@ -989,6 +1073,9 @@ final class AppModel {
             }
             loadHistory()
             retryMissingFeedIcons()
+            if !s.offline, status?.mode == .server {
+                Task { await refreshServerCapability() }
+            }
         } catch EddyError.Offline {
             if !quiet {
                 message = "The sync server is offline. Everything on this Mac still works and syncs when it is back."
@@ -1395,14 +1482,20 @@ final class AppModel {
         pendingVideoConvert = VideoConvertRequest(source: source, suggestedTitle: title)
     }
 
+    func updateServerSchema(from server: ServerStatusView?) {
+        serverSchemaMismatch = ServerSchemaMismatch(server: server)
+    }
+
     func refreshServerCapability() async {
         guard let engine, status?.mode == .server else {
             serverVideoCapable = false
             serverVideoStatus = nil
             serverAdminURL = nil
+            serverSchemaMismatch = nil
             return
         }
         let srvStatus = try? await engine.serverStatus()
+        updateServerSchema(from: srvStatus)
         if let base = srvStatus?.url.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
             let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
             serverAdminURL = URL(string: "\(trimmed)/admin")
