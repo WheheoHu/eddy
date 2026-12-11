@@ -105,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Opening an item without a web URL (such as an imported EPUB chapter) whose text could not be loaded no longer spins indefinitely: the reader now shows an unavailable state with a Retry button, or prompts to update Eddy when the item requires a newer document schema. Settings → About now displays the document schema version, and Settings → Accounts and the sidebar status footer notify you when the paired `eddy-server` and this Mac use different document schemas.
 - Subscriptions set to Full Text → Always from the context menu now reliably save their rule and trigger full-text fetching when opening articles (as well as immediately for an article already open from that feed).
 - Math formulas containing Unicode Greek letters or math symbols (such as `$α_g$`, `$α_b = 0$`) now render properly via SwiftMath instead of dropping non-ASCII symbols.
 - Library and Gallery in a narrow window: Esc could leave the keys in a sidebar that was out of sight, and nothing brought it in.

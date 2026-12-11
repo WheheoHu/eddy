@@ -535,7 +535,9 @@ impl Engine {
         Ok(self.inner.store.item(id)?)
     }
 
-    /// The current document of an item, re-downloading evicted feed content.
+    /// The current document of an item, re-downloading evicted feed content
+    /// and regenerating stale document schemas from their raw source when
+    /// reachable.
     pub async fn document(&self, item_id: &str) -> Result<Option<LoadedDocument>> {
         if let Some(doc) = self.inner.current_document(item_id)? {
             // Opening a PDF (first time, or after its document was rebuilt)
@@ -548,6 +550,7 @@ impl Engine {
         match self.fetch_missing_blobs(item_id).await {
             Ok(true) => {
                 if let Some(doc) = self.inner.current_document(item_id)? {
+                    self.inner.warm_pdf_images(&doc.document);
                     return Ok(Some(doc));
                 }
             }
@@ -570,6 +573,19 @@ impl Engine {
             && direct.refetch(&self.inner, item_id, up).await?
         {
             return self.inner.current_document(item_id);
+        }
+        if let Some(doc) = self.inner.fallback_document(item_id)? {
+            return Ok(Some(doc));
+        }
+        if let Some(hash) = row.item.current_version.as_deref()
+            && let Some(version) = self.inner.store.content_version(hash)?
+            && let Some(schema) = version.doc_schema
+            && schema > eddy_doc::SCHEMA_VERSION
+        {
+            return Err(EngineError::UpgradeRequired(format!(
+                "This item uses document schema v{schema}, newer than this version of Eddy (v{}). Update Eddy to read it.",
+                eddy_doc::SCHEMA_VERSION
+            )));
         }
         Ok(None)
     }

@@ -103,6 +103,10 @@ pub struct ServerInfo {
     /// The server's software version, for display.
     #[serde(default)]
     pub version: String,
+    /// Document model schema version (`eddy_doc::SCHEMA_VERSION`) the server
+    /// produces. `None` on older servers that predate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_schema: Option<u32>,
 }
 
 fn first_protocol() -> u32 {

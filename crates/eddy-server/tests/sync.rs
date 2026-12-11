@@ -395,6 +395,7 @@ async fn unauthenticated_and_tampered_requests_are_rejected() {
     let device = eddy_sync::SyncClient::new(&url, Some(paired.token)).unwrap();
     // Unconfigured server reports video_capable == false and lists empty video jobs.
     assert!(!paired.info.video_capable);
+    assert_eq!(paired.info.doc_schema, Some(eddy_core::DOC_SCHEMA_VERSION));
     assert!(device.video_jobs().await.unwrap().is_empty());
     // Rejects non-HTTP local path on server video-jobs endpoint.
     assert!(
@@ -506,4 +507,171 @@ async fn switching_to_a_new_server_compacts_history_and_skips_plain_freshrss_bod
         "New post read state stays reflected in FreshRSS"
     );
     second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_doc_schema_epub_upgrades_from_server_and_falls_back_offline() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(server_dir.path()).await;
+
+    // Import an EPUB directly on the server (the same path server Video-to-Book uses).
+    let book_file = server_dir.path().join("dlss.epub");
+    std::fs::write(&book_file, book()).unwrap();
+    let imported = server.state.engine.import_file(&book_file).await.unwrap();
+
+    // Simulate the book having been produced by an older eddy-server (schema N-1):
+    // downgrade `doc_schema` in both the server's `content_versions` and its synced op.
+    let old_schema = eddy_doc::SCHEMA_VERSION - 1;
+    let conn = rusqlite::Connection::open(server_dir.path().join("eddy.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE content_versions SET doc_schema = ?1 WHERE item_id = ?2",
+        rusqlite::params![old_schema, imported.item_id],
+    )
+    .unwrap();
+    let (op_id, val_str): (String, String) = conn
+        .query_row(
+            "SELECT op_id, value FROM ops WHERE entity = 'content_version' AND field = 'create'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(&val_str).unwrap();
+    val["doc_schema"] = json!(old_schema);
+    conn.execute(
+        "UPDATE ops SET value = ?1 WHERE op_id = ?2",
+        rusqlite::params![val.to_string(), op_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Client A joins: sync + prefetch should obtain raw_blob and upgrade the chapter
+    // automatically instead of leaving it unreadable.
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = client(dir_a.path());
+    a.connect_server(&server.url, &server.code(), "Mac A")
+        .await
+        .unwrap();
+    let loaded_a = a
+        .document(&imported.item_id)
+        .await
+        .unwrap()
+        .expect("stale-schema chapter should regenerate from server raw_blob");
+    assert_eq!(loaded_a.document.schema_version, eddy_doc::SCHEMA_VERSION);
+    assert!(
+        loaded_a
+            .document
+            .plain_text()
+            .contains("constant along rays")
+    );
+
+    // Client B reproduces the exact state where an old doc_blob is already on disk,
+    // raw_blob is NOT on disk, and doc_schema is N-1.
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = client(dir_b.path());
+    b.connect_server(&server.url, &server.code(), "Mac B")
+        .await
+        .unwrap();
+    let b_conn = rusqlite::Connection::open(dir_b.path().join("eddy.sqlite3")).unwrap();
+    let (raw_blob, doc_blob): (String, String) = b_conn
+        .query_row(
+            "SELECT raw_blob, doc_blob FROM content_versions WHERE item_id = ?1",
+            [&imported.item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Remove raw_blob locally and reset doc_schema back to N-1 while keeping doc_blob on disk.
+    let shard = &raw_blob[raw_blob.len() - 2..];
+    let _ = std::fs::remove_file(dir_b.path().join("blobs").join(shard).join(&raw_blob));
+    b_conn
+        .execute("DELETE FROM blobs WHERE key = ?1", [&raw_blob])
+        .unwrap();
+    b_conn
+        .execute(
+            "UPDATE content_versions SET doc_schema = ?1 WHERE item_id = ?2",
+            rusqlite::params![old_schema, imported.item_id],
+        )
+        .unwrap();
+    drop(b_conn);
+
+    // Online: opening the chapter must fetch raw_blob and upgrade doc_schema to SCHEMA_VERSION.
+    let loaded_b =
+        b.document(&imported.item_id).await.unwrap().expect(
+            "on-demand fetch_missing_blobs must download raw_blob when doc_schema is stale",
+        );
+    assert_eq!(loaded_b.document.schema_version, eddy_doc::SCHEMA_VERSION);
+    assert!(
+        loaded_b
+            .document
+            .plain_text()
+            .contains("constant along rays")
+    );
+    let b_conn = rusqlite::Connection::open(dir_b.path().join("eddy.sqlite3")).unwrap();
+    let upgraded_schema: u32 = b_conn
+        .query_row(
+            "SELECT doc_schema FROM content_versions WHERE item_id = ?1",
+            [&imported.item_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(upgraded_schema, eddy_doc::SCHEMA_VERSION);
+
+    // Now simulate offline with only the old doc_blob on disk (no raw_blob):
+    // must fall back to rendering doc_blob without overwriting doc_schema.
+    let _ = std::fs::remove_file(dir_b.path().join("blobs").join(shard).join(&raw_blob));
+    b_conn
+        .execute("DELETE FROM blobs WHERE key = ?1", [&raw_blob])
+        .unwrap();
+    b_conn
+        .execute(
+            "UPDATE content_versions SET doc_schema = ?1, doc_blob = ?2 WHERE item_id = ?3",
+            rusqlite::params![old_schema, doc_blob, imported.item_id],
+        )
+        .unwrap();
+    server.stop().await;
+
+    let offline_doc =
+        b.document(&imported.item_id).await.unwrap().expect(
+            "offline client should fall back to cached doc_blob when raw_blob is unreachable",
+        );
+    assert!(
+        offline_doc
+            .document
+            .plain_text()
+            .contains("constant along rays")
+    );
+    let still_old: u32 = b_conn
+        .query_row(
+            "SELECT doc_schema FROM content_versions WHERE item_id = ?1",
+            [&imported.item_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_old, old_schema);
+
+    // Finally, simulate a document written by a future incompatible schema (> SCHEMA_VERSION)
+    // whose JSON cannot be decoded and whose raw_blob is unavailable: must return UpgradeRequired.
+    let future_schema = eddy_doc::SCHEMA_VERSION + 1;
+    let bad_doc_bytes =
+        br#"{"schema_version":999,"blocks":[{"id":"b1","kind":{"type":"future_block"}}]}"#;
+    let bad_key = eddy_model::ids::sha256_hex(bad_doc_bytes);
+    let bad_shard = &bad_key[bad_key.len() - 2..];
+    std::fs::create_dir_all(dir_b.path().join("blobs").join(bad_shard)).unwrap();
+    std::fs::write(
+        dir_b.path().join("blobs").join(bad_shard).join(&bad_key),
+        bad_doc_bytes,
+    )
+    .unwrap();
+    b_conn
+        .execute(
+            "UPDATE content_versions SET doc_schema = ?1, doc_blob = ?2 WHERE item_id = ?3",
+            rusqlite::params![future_schema, bad_key, imported.item_id],
+        )
+        .unwrap();
+    drop(b_conn);
+
+    let err = b.document(&imported.item_id).await.unwrap_err();
+    assert!(
+        matches!(err, eddy_core::EngineError::UpgradeRequired(_)),
+        "expected UpgradeRequired for unreadable future schema, got {err:?}"
+    );
 }

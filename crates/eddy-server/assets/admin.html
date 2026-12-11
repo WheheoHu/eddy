@@ -381,6 +381,7 @@ function render() {
     ["Uptime", span((now - s.service.started_at) / 1000)],
     ["Sync protocol", s.service.min_protocol === s.service.protocol
       ? String(s.service.protocol) : s.service.protocol + " (accepts " + s.service.min_protocol + "+)"],
+    ["Document schema", "v" + s.service.doc_schema],
     ["Changes stored", s.service.ops_count.toLocaleString(), "Cursor " + s.service.cursor.toLocaleString()],
     ["Connected now", s.service.live_connections + (s.service.live_connections === 1 ? " device" : " devices")],
     ["Database", bytes(s.service.database_bytes)],

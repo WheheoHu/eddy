@@ -93,6 +93,9 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Version of the sync protocol this core speaks.
 pub const SYNC_PROTOCOL_VERSION: u32 = eddy_sync::PROTOCOL_VERSION;
 
+/// Version of the reflowed document model produced by this core.
+pub const DOC_SCHEMA_VERSION: u32 = eddy_doc::SCHEMA_VERSION;
+
 /// Short hash of the commit this core was built from, or `unknown`.
 pub const CORE_COMMIT: &str = env!("EDDY_GIT_HASH");
 

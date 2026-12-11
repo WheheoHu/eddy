@@ -12,8 +12,8 @@ change shows up in the app at once.
 - A failed command exits non-zero and, with `--json`, prints
   `{"error": {"code": "...", "message": "..."}}`. Act on `code`; the message
   may be in Chinese. Codes: `not_found`, `invalid`, `no_content`, `offline`,
-  `network`, `not_configured`, `unauthorized`, `app_unreachable`,
-  `version_mismatch`, `store`, `internal`.
+  `network`, `not_configured`, `unauthorized`, `upgrade_required`,
+  `app_unreachable`, `version_mismatch`, `store`, `internal`.
 - Exit status: 0 done, 1 failed, 2 the command was not understood, 3 Eddy
   could not be reached.
 - Items, feeds and series are named by ID (copy them from a listing). Tags and

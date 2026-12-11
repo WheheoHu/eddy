@@ -68,6 +68,8 @@ pub struct ServerStatus {
     pub video_capable: bool,
     /// The server's software version.
     pub version: String,
+    /// Document model schema version the server produces (`None` on older servers).
+    pub doc_schema: Option<u32>,
 }
 
 impl HubUpstream {
@@ -228,30 +230,62 @@ impl HubUpstream {
         Ok(())
     }
 
-    /// Downloads document blobs for content that should be readable offline:
+    /// Downloads document blobs (or raw blobs when the synced document schema
+    /// differs from this build's `SCHEMA_VERSION`, so the client upgrades and
+    /// indexes them locally) for content that should be readable offline:
     /// unread, starred, saved or in progress.
     async fn prefetch(&self, inner: &Inner, versions: Vec<String>) {
         use futures::StreamExt;
         // Newest first: after a long catch-up the cap is spent on what the
-        // reader is likeliest to open.
-        let wanted: Vec<(String, String)> = versions
-            .into_iter()
-            .rev()
-            .filter_map(|hash| {
-                let version = inner.store.content_version(&hash).ok()??;
-                let row = inner.store.item(&version.item_id).ok()??;
-                let wanted = !row.item.read
-                    || row.item.starred
-                    || row.item.kind != eddy_model::ItemKind::Feed
-                    || (row.item.progress > 0.0 && !row.item.finished);
-                if !wanted || row.item.current_version.as_deref() != Some(hash.as_str()) {
-                    return None;
+        // reader is likeliest to open. Deduplicate by blob key so a multi-
+        // chapter EPUB only downloads its archive once.
+        let mut wanted: Vec<(String, bool, Vec<String>)> = Vec::new();
+        let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for hash in versions.into_iter().rev() {
+            let Some(version) = inner.store.content_version(&hash).ok().flatten() else {
+                continue;
+            };
+            let Some(row) = inner.store.item(&version.item_id).ok().flatten() else {
+                continue;
+            };
+            let keep = !row.item.read
+                || row.item.starred
+                || row.item.kind != eddy_model::ItemKind::Feed
+                || (row.item.progress > 0.0 && !row.item.finished);
+            if !keep || row.item.current_version.as_deref() != Some(hash.as_str()) {
+                continue;
+            }
+            let schema_matches = version.doc_schema == Some(eddy_doc::SCHEMA_VERSION);
+            let (key, pinned) = if schema_matches {
+                match version.doc_blob {
+                    Some(doc_key) => (doc_key, false),
+                    None if version.raw_mime != eddy_model::PDF_MIME => (
+                        version.raw_blob,
+                        row.item.kind != eddy_model::ItemKind::Feed,
+                    ),
+                    None => continue,
                 }
-                let key = version.doc_blob?;
-                (!inner.store.has_blob(&key).unwrap_or(true)).then_some((key, version.item_id))
-            })
-            .take(PREFETCH_CAP)
-            .collect();
+            } else if version.raw_mime != eddy_model::PDF_MIME {
+                (
+                    version.raw_blob,
+                    row.item.kind != eddy_model::ItemKind::Feed,
+                )
+            } else if let Some(doc_key) = version.doc_blob {
+                (doc_key, false)
+            } else {
+                continue;
+            };
+            if inner.store.has_blob(&key).unwrap_or(true) {
+                continue;
+            }
+            if let Some(&idx) = by_key.get(&key) {
+                wanted[idx].1 |= pinned;
+                wanted[idx].2.push(version.item_id);
+            } else if wanted.len() < PREFETCH_CAP {
+                by_key.insert(key.clone(), wanted.len());
+                wanted.push((key, pinned, vec![version.item_id]));
+            }
+        }
         let total = wanted.len();
         let report = |done: usize| {
             if total >= PREFETCH_SHOWN_FROM {
@@ -264,20 +298,22 @@ impl HubUpstream {
         };
         report(0);
         let mut downloads = futures::stream::iter(wanted)
-            .map(|(key, item_id)| async move {
+            .map(|(key, pinned, item_ids)| async move {
                 let blob = self.client.get_blob(&key).await;
-                (key, item_id, blob)
+                (key, pinned, item_ids, blob)
             })
             .buffer_unordered(PREFETCH_CONCURRENCY);
         let mut done = 0;
-        while let Some((key, item_id, blob)) = downloads.next().await {
+        while let Some((key, pinned, item_ids, blob)) = downloads.next().await {
             if let Ok(Some((bytes, mime))) = blob
                 && inner
                     .store
-                    .put_blob_keyed(&key, &bytes, &mime, false)
+                    .put_blob_keyed(&key, &bytes, &mime, pinned)
                     .is_ok()
             {
-                inner.index_current(&item_id);
+                for item_id in item_ids {
+                    inner.index_current(&item_id);
+                }
             }
             done += 1;
             report(done);
@@ -670,6 +706,7 @@ impl Engine {
             cursor,
             video_capable: info.video_capable,
             version: info.version,
+            doc_schema: info.doc_schema,
         })
     }
 
@@ -719,6 +756,7 @@ impl Engine {
             cursor,
             video_capable: info.video_capable,
             version: info.version,
+            doc_schema: info.doc_schema,
         }))
     }
 
@@ -849,7 +887,9 @@ impl Engine {
     }
 
     /// Ensures blobs of the item's current version are local, downloading
-    /// them from the server when needed.
+    /// them from the server when needed (including `raw_blob` when the local
+    /// `doc_blob` was produced by a different document schema and needs local
+    /// regeneration).
     pub(crate) async fn fetch_missing_blobs(&self, item_id: &str) -> Result<bool> {
         let inner = &self.inner;
         let Some(row) = inner.store.item(item_id)? else {
@@ -865,34 +905,43 @@ impl Engine {
         let Some(upstream) = upstream else {
             return Ok(false);
         };
-        let mut fetched = false;
+        let schema_matches = version.doc_schema == Some(eddy_doc::SCHEMA_VERSION);
         let doc_missing = version
             .doc_blob
             .as_ref()
             .is_none_or(|k| !inner.store.has_blob(k).unwrap_or(false));
         let raw_missing = !inner.store.has_blob(&version.raw_blob)?;
-        let keys: Vec<&String> = if doc_missing {
-            [
-                version.doc_blob.as_ref(),
-                raw_missing.then_some(&version.raw_blob),
-            ]
-            .into_iter()
-            .flatten()
-            .collect()
-        } else {
-            Vec::new()
-        };
-        for key in keys {
-            if let Some((bytes, mime)) = upstream.fetch_blob(key).await? {
-                inner.store.put_blob_keyed(
-                    key,
-                    &bytes,
-                    &mime,
-                    row.item.kind != eddy_model::ItemKind::Feed && key == &version.raw_blob,
-                )?;
-                fetched = true;
-            }
+        let pin_raw = row.item.kind != eddy_model::ItemKind::Feed;
+
+        let mut fetched = false;
+        if schema_matches
+            && doc_missing
+            && let Some(doc_key) = version.doc_blob.as_ref()
+            && let Some((bytes, mime)) = upstream.fetch_blob(doc_key).await?
+        {
+            inner.store.put_blob_keyed(doc_key, &bytes, &mime, false)?;
+            fetched = true;
         }
+
+        let mut fetched_raw = false;
+        if raw_missing && let Some((bytes, mime)) = upstream.fetch_blob(&version.raw_blob).await? {
+            inner
+                .store
+                .put_blob_keyed(&version.raw_blob, &bytes, &mime, pin_raw)?;
+            fetched = true;
+            fetched_raw = true;
+        }
+
+        if !schema_matches
+            && !fetched_raw
+            && doc_missing
+            && let Some(doc_key) = version.doc_blob.as_ref()
+            && let Some((bytes, mime)) = upstream.fetch_blob(doc_key).await?
+        {
+            inner.store.put_blob_keyed(doc_key, &bytes, &mime, false)?;
+            fetched = true;
+        }
+
         if fetched {
             inner.index_current(item_id);
             inner.commit_index();

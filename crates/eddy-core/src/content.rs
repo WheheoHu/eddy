@@ -205,6 +205,32 @@ impl Inner {
         Ok(document.map(|document| LoadedDocument { version, document }))
     }
 
+    /// Reads a locally cached `doc_blob` even when its `doc_schema` differs
+    /// from `SCHEMA_VERSION`, without updating `doc_schema` in the store.
+    /// Used as an offline/last-resort fallback after regeneration from the
+    /// raw source could not run, so the item still upgrades once its raw
+    /// source is reachable.
+    pub(crate) fn fallback_document(&self, item_id: &str) -> Result<Option<LoadedDocument>> {
+        let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
+        let Some(hash) = row.item.current_version.as_deref() else {
+            return Ok(None);
+        };
+        let Some(version) = self.store.content_version(hash)? else {
+            return Ok(None);
+        };
+        let Some(blob) = version.doc_blob.as_deref() else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.store.get_blob(blob)? else {
+            return Ok(None);
+        };
+        let Ok(mut document) = serde_json::from_slice::<Document>(&bytes) else {
+            return Ok(None);
+        };
+        self.apply_code_languages(item_id, &mut document)?;
+        Ok(Some(LoadedDocument { version, document }))
+    }
+
     /// The languages the user set on the item's code blocks, by block ID.
     /// Local to this device: a reading preference, not content.
     pub(crate) fn code_languages(&self, item_id: &str) -> Result<HashMap<String, String>> {

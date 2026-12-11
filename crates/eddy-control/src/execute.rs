@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eddy_core::{
-    CORE_VERSION, Engine, ExportContentMode, ExportRequest, ExportScope, ItemFilter, ItemQuery,
-    ItemRow, Mode, SYNC_PROTOCOL_VERSION, SyncPhase, TextFormat, core_version,
+    CORE_VERSION, DOC_SCHEMA_VERSION, Engine, ExportContentMode, ExportRequest, ExportScope,
+    ItemFilter, ItemQuery, ItemRow, Mode, SYNC_PROTOCOL_VERSION, SyncPhase, TextFormat,
+    core_version,
 };
 use eddy_model::{BlockKind, Document, MarkdownOptions, SourceKind, ids, now_ms};
 use serde::Serialize;
@@ -683,6 +684,7 @@ async fn status(engine: &Engine) -> Outcome<StatusDto> {
             url: info.as_ref().map(|s| s.url.clone()),
             version: info.as_ref().map(|s| s.version.clone()),
             cursor: info.as_ref().map(|s| s.cursor),
+            doc_schema: info.as_ref().and_then(|s| s.doc_schema),
             error,
             pending_uploads: status.pending_uploads,
             rejected_uploads: status.rejected_uploads,
@@ -705,6 +707,7 @@ async fn status(engine: &Engine) -> Outcome<StatusDto> {
         server,
         core: CORE_VERSION.to_string(),
         sync_protocol: SYNC_PROTOCOL_VERSION,
+        doc_schema: Some(DOC_SCHEMA_VERSION),
     })
 }
 

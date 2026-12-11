@@ -57,6 +57,8 @@ struct ReaderPane: View {
     @State private var resumePage: PageTarget?
     @State private var lastPage: (page: Int, count: Int)?
     @State private var loading = true
+    @State private var loadError: String?
+    @State private var needsUpgrade = false
     @State private var switchingFullText = false
     /// The rules are fetching the full text the item opened without.
     @State private var fetchingFullText = false
@@ -313,8 +315,23 @@ struct ReaderPane: View {
                 .transition(.push(from: rendererArrival))
                 .background(Color(nsColor: .textBackgroundColor))
                 .accessibilityLabel(Text("Article: \(item.title)"))
-            } else {
+            } else if loading {
                 LateProgress()
+            } else if needsUpgrade {
+                ContentUnavailableView(
+                    "Update Eddy to Read This Item",
+                    systemImage: "arrow.down.circle",
+                    description: Text(loadError ?? "This item was created by a newer version of Eddy.")
+                )
+            } else {
+                ContentUnavailableView {
+                    Label("Content Unavailable", systemImage: "doc.text")
+                } description: {
+                    Text(loadError ?? "This item’s text isn’t on this Mac and couldn’t be downloaded.")
+                } actions: {
+                    Button("Retry") { Task { await load() } }
+                        .buttonStyle(KeyButtonStyle())
+                }
             }
         } else {
             ContentUnavailableView("Not Found", systemImage: "doc")
@@ -779,6 +796,8 @@ struct ReaderPane: View {
 
     private func load() async {
         loading = true
+        loadError = nil
+        needsUpgrade = false
         if summaryByRule { showSummary = false }
         if translationByRule { mode = .original }
         summaryByRule = false
@@ -857,7 +876,21 @@ struct ReaderPane: View {
     }
 
     private func reloadDocument() async {
-        document = await model.document(itemID)
+        loadError = nil
+        needsUpgrade = false
+        switch await model.loadDocument(itemID) {
+        case let .loaded(doc):
+            document = doc
+        case .missing:
+            document = nil
+        case let .upgradeRequired(message):
+            document = nil
+            needsUpgrade = true
+            loadError = message
+        case let .failed(message):
+            document = nil
+            loadError = message
+        }
         loading = false
     }
 

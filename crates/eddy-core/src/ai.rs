@@ -351,6 +351,7 @@ impl Inner {
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
         let doc = self
             .current_document(item_id)?
+            .or(self.fallback_document(item_id)?)
             .ok_or_else(|| EngineError::Invalid("这篇内容还没有正文。".into()))?;
         Ok((doc, row.item.title))
     }
@@ -1033,6 +1034,9 @@ impl Engine {
         force: bool,
         on_batch: Option<BatchCallback>,
     ) -> Result<TranslationResult> {
+        if self.inner.current_document(item_id)?.is_none() {
+            let _ = self.document(item_id).await?;
+        }
         self.inner.translate(item_id, force, on_batch).await
     }
 
@@ -1051,6 +1055,9 @@ impl Engine {
     }
 
     pub async fn summarize(&self, item_id: &str, force: bool) -> Result<SummaryResult> {
+        if self.inner.current_document(item_id)?.is_none() {
+            let _ = self.document(item_id).await?;
+        }
         self.inner.summarize(item_id, force).await
     }
 
@@ -1059,6 +1066,9 @@ impl Engine {
     }
 
     pub async fn suggest_tags(&self, item_id: &str) -> Result<ItemTagsResult> {
+        if self.inner.current_document(item_id)?.is_none() {
+            let _ = self.document(item_id).await?;
+        }
         self.inner.suggest_tags(item_id).await
     }
 

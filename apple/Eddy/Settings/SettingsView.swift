@@ -258,6 +258,16 @@ private struct AccountsSettings: View {
                     }
                     if let server {
                         LabeledContent("Server version", value: server.version.isEmpty ? "Unknown" : server.version)
+                        if let mismatch = ServerSchemaMismatch(server: server) {
+                            LabeledContent("Document schema") {
+                                StatusValue(text: mismatch.statusLabel, good: false)
+                            }
+                            Text(mismatch.detail)
+                                .foregroundStyle(Theme.text2)
+                                .font(.callout)
+                        } else if let schema = server.docSchema {
+                            LabeledContent("Document schema", value: "v\(schema)")
+                        }
                     }
                     if let sync = status.sync {
                         VStack(alignment: .leading, spacing: 4) {
@@ -454,9 +464,11 @@ private struct AccountsSettings: View {
     private func loadServer() async {
         guard serverMode, let engine = model.engine else {
             server = nil
+            model.updateServerSchema(from: nil)
             return
         }
         server = try? await engine.serverStatus()
+        model.updateServerSchema(from: server)
         model.reload()
     }
 
@@ -581,6 +593,7 @@ private struct AboutSettings: View {
                 LabeledContent("Eddy for Mac", value: appVersion)
                 LabeledContent("Core", value: EddyCore.build)
                 LabeledContent("Sync protocol", value: "\(coreProtocolVersion())")
+                LabeledContent("Document schema", value: "v\(coreDocSchemaVersion())")
             } header: {
                 Text("Versions")
             } footer: {
