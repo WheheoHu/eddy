@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Eddy Server</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/admin/assets/icon-32.png">
+<link rel="icon" type="image/png" sizes="128x128" href="/admin/assets/icon-128.png">
+<link rel="apple-touch-icon" sizes="128x128" href="/admin/assets/icon-128.png">
+<link rel="stylesheet" href="/admin/assets/admin.css">
+</head>
+<body>
+
+<main id="login-view" class="login-shell" hidden>
+  <section class="panel login-card" aria-labelledby="login-title">
+    <div class="login-brand">
+      <img class="brand-logo lg" src="/admin/assets/icon-128.png" width="36" height="36" alt="">
+      <div>
+        <h1 id="login-title">Eddy Server</h1>
+        <p class="muted small">Administrator console</p>
+      </div>
+    </div>
+    <p class="muted small login-desc">Sign in with the admin password configured on this server (<code>EDDY_ADMIN_PASSWORD</code>).</p>
+    <form id="login-form" class="stack-md">
+      <label class="field">
+        <span class="field-label">Password</span>
+        <input id="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button class="btn primary full" type="submit">Sign In</button>
+      <div id="login-error" class="error-text small" role="alert"></div>
+    </form>
+  </section>
+</main>
+
+<div id="app-shell" class="app-shell" hidden>
+  <aside class="sidebar">
+    <div class="sidebar-top">
+      <div class="brand">
+        <img class="brand-logo" src="/admin/assets/icon-128.png" width="30" height="30" alt="">
+        <div class="brand-text">
+          <div class="brand-name">Eddy Server</div>
+          <div id="version" class="brand-sub muted"></div>
+        </div>
+      </div>
+      <div id="stale-banner" class="stale-chip" hidden>
+        <span class="dot warn" aria-hidden="true"></span>
+        <span>Not updating</span>
+      </div>
+      <button id="logout-mobile" type="button" class="btn small mobile-only">Sign Out</button>
+    </div>
+
+    <nav class="nav" aria-label="Admin sections">
+      <button type="button" class="nav-item" data-nav="overview">
+        <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+          <rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+          <rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+          <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+        </svg>
+        <span class="nav-label">Overview</span>
+        <span id="nav-dot-overview" class="dot" aria-hidden="true"></span>
+      </button>
+
+      <button type="button" class="nav-item" data-nav="devices">
+        <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="8.5" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+          <path d="M4.5 12h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="11" y="5.5" width="3.5" height="7" rx="1" stroke="currentColor" stroke-width="1.3"/>
+        </svg>
+        <span class="nav-label">Devices</span>
+        <span id="nav-count-devices" class="nav-count">0</span>
+      </button>
+
+      <button type="button" class="nav-item" data-nav="freshrss">
+        <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="4" cy="12" r="1.25" fill="currentColor"/>
+          <path d="M3 8.2a4.8 4.8 0 0 1 4.8 4.8M3 4.2a8.8 8.8 0 0 1 8.8 8.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+        </svg>
+        <span class="nav-label">FreshRSS</span>
+        <span id="nav-dot-freshrss" class="dot" aria-hidden="true"></span>
+      </button>
+
+      <button type="button" class="nav-item" data-nav="video">
+        <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.3"/>
+          <path d="M6.75 6.1v3.8l3.25-1.9-3.25-1.9Z" fill="currentColor"/>
+        </svg>
+        <span class="nav-label">Video to Book</span>
+        <span id="nav-badge-video" class="nav-count" hidden>0</span>
+        <span id="nav-dot-video" class="dot" aria-hidden="true"></span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <button id="logout" type="button" class="btn full">Sign Out</button>
+    </div>
+  </aside>
+
+  <main class="content">
+    <div class="content-inner">
+
+      <!-- Overview -->
+      <section id="view-overview" class="view" aria-labelledby="h-overview" hidden>
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1 id="h-overview">Overview</h1>
+            <span id="service-status" class="status-tag"></span>
+          </div>
+        </header>
+
+        <div class="summary-grid">
+          <button type="button" class="summary-tile" data-jump="devices">
+            <div class="summary-top">
+              <span class="summary-title">Devices</span>
+              <span id="sum-devices-count" class="summary-metric">0</span>
+            </div>
+            <div id="sum-devices-sub" class="summary-sub muted"></div>
+          </button>
+
+          <button type="button" class="summary-tile" data-jump="freshrss">
+            <div class="summary-top">
+              <span class="summary-title">FreshRSS</span>
+              <span id="sum-fresh-status" class="status-tag compact"></span>
+            </div>
+            <div id="sum-fresh-sub" class="summary-sub muted"></div>
+          </button>
+
+          <button type="button" class="summary-tile" data-jump="video">
+            <div class="summary-top">
+              <span class="summary-title">Video to Book</span>
+              <span id="sum-video-status" class="status-tag compact"></span>
+            </div>
+            <div id="sum-video-sub" class="summary-sub muted"></div>
+          </button>
+        </div>
+
+        <section class="panel" aria-labelledby="h-service">
+          <div class="panel-head">
+            <h2 id="h-service">Service</h2>
+          </div>
+          <dl id="service-facts" class="facts"></dl>
+        </section>
+      </section>
+
+      <!-- Devices -->
+      <section id="view-devices" class="view" aria-labelledby="h-devices" hidden>
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1 id="h-devices">Devices</h1>
+          </div>
+          <div class="head-actions">
+            <label class="inline-select">
+              <span class="muted small">Valid for</span>
+              <select id="code-minutes">
+                <option value="15">15 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="1440">24 hours</option>
+              </select>
+            </label>
+            <button id="new-code" type="button" class="btn primary">New Pairing Code</button>
+          </div>
+        </header>
+
+        <section id="code-box" class="panel code-panel" hidden>
+          <div class="code-row">
+            <span id="code" class="code-value mono"></span>
+            <button id="copy-code" type="button" class="btn">Copy</button>
+            <span id="code-note" class="muted small"></span>
+          </div>
+          <p class="muted small code-help">Enter this code in Eddy under Settings → Accounts. It works once and grants full library access.</p>
+        </section>
+
+        <section class="panel" aria-labelledby="h-paired">
+          <div class="panel-head">
+            <h2 id="h-paired">Paired Devices</h2>
+            <span id="devices-meta" class="muted small"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Paired</th>
+                  <th>Last seen</th>
+                  <th>Sync</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="devices"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- FreshRSS -->
+      <section id="view-freshrss" class="view" aria-labelledby="h-fresh" hidden>
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1 id="h-fresh">FreshRSS</h1>
+            <span id="fresh-status" class="status-tag"></span>
+          </div>
+          <div class="head-actions">
+            <button id="refresh" type="button" class="btn">Refresh Now</button>
+          </div>
+        </header>
+
+        <div id="fresh-error" class="callout bad" role="alert" hidden></div>
+
+        <section class="panel" aria-labelledby="h-fresh-stats">
+          <div class="panel-head">
+            <h2 id="h-fresh-stats">Status</h2>
+          </div>
+          <dl id="fresh-facts" class="facts"></dl>
+        </section>
+
+        <section class="panel" aria-labelledby="h-fresh-account">
+          <div class="panel-head">
+            <h2 id="h-fresh-account">Account</h2>
+            <span id="account-mode-hint" class="muted small"></span>
+          </div>
+          <form id="account-form" class="stack-md">
+            <div class="field-grid cols-3">
+              <label class="field">
+                <span class="field-label">Address</span>
+                <input id="acct-url" type="url" placeholder="https://rss.example.com" required>
+              </label>
+              <label class="field">
+                <span class="field-label">Username</span>
+                <input id="acct-user" autocomplete="off" required>
+              </label>
+              <label class="field">
+                <span class="field-label">API password</span>
+                <input id="acct-pass" type="password" autocomplete="off" placeholder="Enter API password" required>
+              </label>
+            </div>
+            <div class="form-footer">
+              <p class="muted small">Use the exact address your devices use for FreshRSS, because article IDs are derived from it. Switching accounts keeps existing articles.</p>
+              <button class="btn primary" type="submit">Save Account</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- Video to Book -->
+      <section id="view-video" class="view" aria-labelledby="h-video" hidden>
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1 id="h-video">Video to Book</h1>
+            <span id="video-status" class="status-tag"></span>
+          </div>
+          <div class="switch-bar" role="tablist" aria-label="Video to Book sections">
+            <button id="tab-video-jobs" type="button" class="switch-opt" role="tab" data-video-tab="jobs">Jobs</button>
+            <button id="tab-video-config" type="button" class="switch-opt" role="tab" data-video-tab="config">Configuration</button>
+          </div>
+        </header>
+
+        <!-- Subtab: Jobs -->
+        <div id="video-panel-jobs" class="stack-lg">
+          <div id="video-setup-callout" class="callout warn" hidden>
+            <div class="callout-body">
+              <strong>Video jobs are not set up on this server.</strong>
+              <span>Configure Stage 2 in Configuration (or set <code>EDDY_VIDEO_STAGE2_*</code> in <code>.env</code>) to start converting videos.</span>
+            </div>
+            <button id="goto-video-config" type="button" class="btn">Open Configuration</button>
+          </div>
+
+          <section id="video-submit-panel" class="panel" aria-labelledby="h-convert">
+            <div class="panel-head">
+              <h2 id="h-convert">Convert Video</h2>
+              <span id="video-quick-meta" class="muted small"></span>
+            </div>
+            <form id="video-form" class="inline-form">
+              <label class="field grow">
+                <span class="sr-only">Video link</span>
+                <input id="video-url" type="url" placeholder="https://www.youtube.com/watch?v=…" required>
+              </label>
+              <button class="btn primary" type="submit">Convert</button>
+            </form>
+          </section>
+
+          <section class="panel" aria-labelledby="h-jobs">
+            <div class="panel-head">
+              <h2 id="h-jobs">Jobs</h2>
+              <span id="jobs-meta" class="muted small"></span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Video</th>
+                    <th>Status</th>
+                    <th>Updated</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="jobs"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <!-- Subtab: Configuration -->
+        <div id="video-panel-config" class="stack-lg" hidden>
+          <section class="panel" aria-labelledby="h-toolchain">
+            <div class="panel-head">
+              <h2 id="h-toolchain">Server Toolchain</h2>
+            </div>
+            <dl id="video-facts" class="facts"></dl>
+          </section>
+
+          <form id="video-config-form" class="stack-lg">
+            <section class="panel" aria-labelledby="h-vc-defaults">
+              <div class="panel-head">
+                <div>
+                  <h2 id="h-vc-defaults">Defaults &amp; Shared Endpoint</h2>
+                  <p class="muted small panel-sub">Fields show the server’s active values directly. Only edited fields are saved as overrides; API keys are encrypted at rest. <strong>Test</strong> checks unsaved changes live.</p>
+                </div>
+              </div>
+
+              <div class="field-grid cols-2">
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-target_language">Book language</label>
+                    <span id="badge-target_language" class="field-badge"></span>
+                  </div>
+                  <input id="vc-target_language" type="text" list="vc-lang-list" placeholder="简体中文" autocomplete="off">
+                  <datalist id="vc-lang-list">
+                    <option value="简体中文"></option>
+                    <option value="English"></option>
+                  </datalist>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-chapter_concurrency">Concurrent chapters</label>
+                    <span id="badge-chapter_concurrency" class="field-badge"></span>
+                  </div>
+                  <input id="vc-chapter_concurrency" type="number" min="1" max="6" step="1" placeholder="2">
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-pipeline">Visual pipeline</label>
+                    <span id="badge-pipeline" class="field-badge"></span>
+                  </div>
+                  <select id="vc-pipeline">
+                    <option value="auto">Automatic</option>
+                    <option value="gemini_two_stage">Gemini Native Video + HD Capture</option>
+                    <option value="local_frames_two_stage">Local Scene Detection + VLM</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-transcript_policy">Transcript policy</label>
+                    <span id="badge-transcript_policy" class="field-badge"></span>
+                  </div>
+                  <select id="vc-transcript_policy">
+                    <option value="prefer_any_subtitles">Prefer Any Subtitles, Fallback to ASR</option>
+                    <option value="prefer_manual_subtitles">Prefer Manual Subtitles Only</option>
+                    <option value="always_asr">Always Run ASR</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-default_url">Default API URL</label>
+                    <span id="badge-default_url" class="field-badge"></span>
+                  </div>
+                  <input id="vc-default_url" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label class="field-label" for="vc-key-default">Default API Key</label>
+                    <span id="badge-key-default" class="field-badge"></span>
+                  </div>
+                  <input id="vc-key-default" type="password" autocomplete="new-password" placeholder="Enter API key">
+                </div>
+              </div>
+            </section>
+
+            <div id="vc-stages" class="stack-lg"></div>
+
+            <div id="vc-action-bar" class="action-bar">
+              <div class="action-bar-left">
+                <span id="vc-dirty-badge" class="status-tag compact" hidden>
+                  <span class="dot warn" aria-hidden="true"></span>
+                  <span>Unsaved changes</span>
+                </span>
+                <button id="vc-save" class="btn primary" type="submit" disabled>Save Changes</button>
+                <button id="vc-discard" class="btn" type="button" disabled>Discard</button>
+              </div>
+              <button id="vc-reset-all" class="btn danger" type="button" disabled>Reset All to ENV</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<dialog id="confirm-dialog" class="dialog">
+  <form method="dialog" class="dialog-body">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-message" class="muted"></p>
+    <div class="dialog-actions">
+      <button id="confirm-cancel" value="cancel" class="btn" type="submit">Cancel</button>
+      <button id="confirm-ok" value="ok" class="btn danger" type="submit">Confirm</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="/admin/assets/app.mjs"></script>
+</body>
+</html>

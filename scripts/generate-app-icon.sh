@@ -62,3 +62,9 @@ for pixels in 16 32 48 128; do
 done
 echo "Wrote extension icons to $EXTENSION_ICONS"
 
+ADMIN_ASSETS="$ROOT/crates/eddy-server/assets/admin"
+mkdir -p "$ADMIN_ASSETS"
+cp "$EXTENSION_ICONS/icon-32.png" "$ADMIN_ASSETS/icon-32.png"
+cp "$EXTENSION_ICONS/icon-128.png" "$ADMIN_ASSETS/icon-128.png"
+echo "Wrote admin icons to $ADMIN_ASSETS"
+
