@@ -73,6 +73,13 @@ async fn without_a_password_the_admin_page_does_not_exist() {
         .await
         .unwrap();
     assert_eq!(page.status(), StatusCode::NOT_FOUND);
+    let asset = browser
+        .http
+        .get(format!("{}/admin/assets/app.mjs", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::NOT_FOUND);
     for (method, path) in [
         (reqwest::Method::GET, "state"),
         (reqwest::Method::POST, "login"),
@@ -101,15 +108,47 @@ async fn only_a_signed_in_session_gets_in() {
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.headers()["x-frame-options"], "DENY");
-    assert!(
-        page.headers()["content-security-policy"]
-            .to_str()
-            .unwrap()
-            .contains("frame-ancestors 'none'")
-    );
+    assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Eddy Server"));
     assert!(!html.contains(PASSWORD));
+
+    // Embedded static assets load with strict types; unknown files 404.
+    for (file, expected_ct) in [
+        ("admin.css", "text/css"),
+        ("api.mjs", "text/javascript"),
+        ("format.mjs", "text/javascript"),
+        ("video-config.mjs", "text/javascript"),
+        ("app.mjs", "text/javascript"),
+    ] {
+        let res = browser
+            .http
+            .get(format!("{}/admin/assets/{file}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{file}");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        assert!(
+            res.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(expected_ct),
+            "{file}"
+        );
+    }
+    let missing = browser
+        .http
+        .get(format!("{}/admin/assets/missing.js", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     // Nothing works before signing in.
     let res = browser.send(reqwest::Method::GET, "state", None).await;

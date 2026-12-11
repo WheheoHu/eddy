@@ -31,9 +31,9 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
-      # The browser extension's own logic: rule matching, the popup, its
-      # settings, the number on its icon.
-      - run: for test in extensions/tests/*.test.js; do node "$test" || exit 1; done
+      # The browser extension's own logic and the server admin console's
+      # Video-to-Book form model.
+      - run: for test in extensions/tests/*.test.js crates/eddy-server/tests/*.test.mjs; do node "$test" || exit 1; done
 
   core:
     # The whole workspace builds on macOS: eddy-pdf links the static pdfium

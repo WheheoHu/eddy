@@ -31,7 +31,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ApiError, AppState, create_pairing_code, secrets};
 
-const PAGE: &str = include_str!("../assets/admin.html");
+const PAGE: &str = include_str!("../assets/admin/index.html");
+const ASSET_CSS: &str = include_str!("../assets/admin/admin.css");
+const ASSET_API: &str = include_str!("../assets/admin/api.mjs");
+const ASSET_FORMAT: &str = include_str!("../assets/admin/format.mjs");
+const ASSET_VIDEO_CONFIG: &str = include_str!("../assets/admin/video-config.mjs");
+const ASSET_APP: &str = include_str!("../assets/admin/app.mjs");
 const COOKIE: &str = "eddy_admin";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 /// Header every state-changing request must carry.
@@ -152,6 +157,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin", get(page))
         .route("/admin/", get(page))
+        .route("/admin/assets/{file}", get(asset))
         .route("/admin/api/login", post(login))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/state", get(state))
@@ -175,14 +181,42 @@ async fn page(State(s): State<Arc<AppState>>) -> Result<Response, ApiError> {
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::REFERRER_POLICY, "no-referrer"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             ),
         ],
         Html(PAGE),
+    )
+        .into_response())
+}
+
+async fn asset(
+    State(s): State<Arc<AppState>>,
+    Path(file): Path<String>,
+) -> Result<Response, ApiError> {
+    if s.admin.is_none() {
+        return Err(not_found());
+    }
+    let (content_type, body) = match file.as_str() {
+        "admin.css" => ("text/css; charset=utf-8", ASSET_CSS),
+        "api.mjs" => ("text/javascript; charset=utf-8", ASSET_API),
+        "format.mjs" => ("text/javascript; charset=utf-8", ASSET_FORMAT),
+        "video-config.mjs" => ("text/javascript; charset=utf-8", ASSET_VIDEO_CONFIG),
+        "app.mjs" => ("text/javascript; charset=utf-8", ASSET_APP),
+        _ => return Err(not_found()),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
     )
         .into_response())
 }
