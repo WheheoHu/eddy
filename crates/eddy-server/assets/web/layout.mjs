@@ -12,14 +12,14 @@ export const SLACK = 16;
 
 export const SWIPE_COMMIT = 90;
 export const TOUCH_SWIPE_COMMIT = 72;
-export const PULL_THRESHOLD = 260;
-export const TOUCH_PULL_THRESHOLD = 140;
-export const SWIPE_IDLE_MS = 130;
-export const PULL_IDLE_MS = 420;
+export const PULL_THRESHOLD = 180;
+export const TOUCH_PULL_THRESHOLD = 130;
+export const SWIPE_IDLE_MS = 140;
+export const PULL_IDLE_MS = 480;
 export const SINK_DEPTH = 0.06;
 export const PANEL_RADIUS = 8;
 
-const RETRACT_CANCEL_PX = 14;
+const RETRACT_CANCEL_PX = 12;
 const SWIPE_RETRACT_CANCEL_PX = 12;
 
 export const TIER_RANK = {
@@ -469,9 +469,9 @@ export function createWheelTracker(handlers) {
   let distance = 0;
   let maxDistance = 0;
   let retracted = false;
-  let inMomentum = false;
+  let peakStep = 0;
   let prevAbsStep = 0;
-  let decayCount = 0;
+  let strictDecayCount = 0;
 
   function resetGesture() {
     mode = "idle";
@@ -485,9 +485,9 @@ export function createWheelTracker(handlers) {
     distance = 0;
     maxDistance = 0;
     retracted = false;
-    inMomentum = false;
+    peakStep = 0;
     prevAbsStep = 0;
-    decayCount = 0;
+    strictDecayCount = 0;
   }
 
   function enterAbsorbing(now, absStep) {
@@ -571,9 +571,9 @@ export function createWheelTracker(handlers) {
           distance = Math.abs(classifyX);
           maxDistance = distance;
           retracted = false;
-          inMomentum = false;
+          peakStep = Math.abs(rightward);
           prevAbsStep = Math.abs(rightward);
-          decayCount = 0;
+          strictDecayCount = 0;
           if (handlers.onSwipeMove) handlers.onSwipeMove(target, distance);
           return true;
         }
@@ -587,9 +587,9 @@ export function createWheelTracker(handlers) {
             distance = Math.abs(dy);
             maxDistance = distance;
             retracted = false;
-            inMomentum = false;
+            peakStep = Math.abs(dy);
             prevAbsStep = Math.abs(dy);
-            decayCount = 0;
+            strictDecayCount = 0;
             const progress = distance / PULL_THRESHOLD;
             if (handlers.onPullMove) {
               handlers.onPullMove({
@@ -607,9 +607,9 @@ export function createWheelTracker(handlers) {
             distance = Math.abs(dy);
             maxDistance = distance;
             retracted = false;
-            inMomentum = false;
+            peakStep = Math.abs(dy);
             prevAbsStep = Math.abs(dy);
-            decayCount = 0;
+            strictDecayCount = 0;
             const progress = distance / PULL_THRESHOLD;
             if (handlers.onPullMove) {
               handlers.onPullMove({
@@ -633,8 +633,7 @@ export function createWheelTracker(handlers) {
         const step = swipeFingers === "right" ? rightward : -rightward;
         if (step < 0) {
           distance += step;
-          inMomentum = false;
-          decayCount = 0;
+          strictDecayCount = 0;
           if (distance <= 0) {
             const tgt = swipeTarget;
             resetGesture();
@@ -645,21 +644,16 @@ export function createWheelTracker(handlers) {
             retracted = true;
           }
         } else if (step > 0) {
-          if (prevAbsStep > 0 && step < prevAbsStep * 0.95) {
-            decayCount++;
-          } else if (step > prevAbsStep * 1.08 + 2) {
-            decayCount = 0;
-            inMomentum = false;
+          if (step > peakStep) peakStep = step;
+          if (prevAbsStep > 0 && step < prevAbsStep * 0.94) {
+            strictDecayCount++;
+          } else if (step >= prevAbsStep * 0.98) {
+            strictDecayCount = 0;
           }
-          if (decayCount >= 2 && distance < swipeTarget.commit) {
-            inMomentum = true;
-          }
-          if (!inMomentum) {
-            distance += step;
-            if (distance > maxDistance) {
-              maxDistance = distance;
-              retracted = false;
-            }
+          distance += step;
+          if (distance > maxDistance) {
+            maxDistance = distance;
+            retracted = false;
           }
         }
         prevAbsStep = Math.abs(step);
@@ -669,15 +663,12 @@ export function createWheelTracker(handlers) {
         if (
           !retracted &&
           distance >= swipeTarget.commit &&
-          (decayCount >= 3 || distance >= swipeTarget.travel * 0.94)
+          ((peakStep >= 22 && strictDecayCount >= 4) ||
+            distance >= swipeTarget.travel * 0.94)
         ) {
           const tgt = swipeTarget;
           enterAbsorbing(now, mag);
           if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, true);
-        } else if (inMomentum && decayCount >= 3 && distance < swipeTarget.commit) {
-          const tgt = swipeTarget;
-          enterAbsorbing(now, mag);
-          if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, false);
         }
         return true;
       }
@@ -686,8 +677,7 @@ export function createWheelTracker(handlers) {
         const step = pullDirection === "next" ? dy : -dy;
         if (step < 0) {
           distance = Math.max(0, distance + step);
-          inMomentum = false;
-          decayCount = 0;
+          strictDecayCount = 0;
           if (distance <= 0) {
             const dir = pullDirection;
             resetGesture();
@@ -698,33 +688,23 @@ export function createWheelTracker(handlers) {
             retracted = true;
           }
         } else if (step > 0) {
-          if (prevAbsStep > 0 && step < prevAbsStep * 0.95) {
-            decayCount++;
-          } else if (step > prevAbsStep * 1.12 + 2) {
-            decayCount = 0;
-            inMomentum = false;
+          if (step > peakStep) peakStep = step;
+          if (prevAbsStep > 0 && step < prevAbsStep * 0.94) {
+            strictDecayCount++;
+          } else if (step >= prevAbsStep * 0.98) {
+            strictDecayCount = 0;
           }
-          if (decayCount >= 2) {
-            inMomentum = true;
-          }
-          if (!inMomentum) {
-            distance += step;
-            if (distance > maxDistance) {
-              maxDistance = distance;
-              retracted = false;
-            }
+          // Only attenuate long strictly-decaying OS inertia after a brisk flick
+          // that fell short of threshold; slow & normal human drags track 1:1.
+          const isPostFlickCoast =
+            peakStep >= 28 && strictDecayCount >= 5 && distance < PULL_THRESHOLD;
+          distance += isPostFlickCoast ? step * 0.2 : step;
+          if (distance > maxDistance) {
+            maxDistance = distance;
+            retracted = false;
           }
         }
         prevAbsStep = Math.abs(step);
-
-        // If momentum began before reaching the threshold, fingers lifted
-        // short: spring back immediately and absorb the rest of the inertia.
-        if (inMomentum && decayCount >= 3 && distance < PULL_THRESHOLD) {
-          const dir = pullDirection;
-          enterAbsorbing(now, mag);
-          if (handlers.onPullEnd) handlers.onPullEnd(dir, false);
-          return true;
-        }
 
         const progress = distance / PULL_THRESHOLD;
         const armed = progress >= 1 && !retracted;
@@ -735,6 +715,19 @@ export function createWheelTracker(handlers) {
             armed,
             retracted,
           });
+        }
+
+        // Fast-flick release past threshold: 5 strictly decaying OS inertia
+        // frames confirm fingers lifted; commit and swallow leftover inertia.
+        if (
+          !retracted &&
+          distance >= PULL_THRESHOLD &&
+          peakStep >= 28 &&
+          strictDecayCount >= 5
+        ) {
+          const dir = pullDirection;
+          enterAbsorbing(now, mag);
+          if (handlers.onPullEnd) handlers.onPullEnd(dir, true);
         }
         return true;
       }

@@ -339,55 +339,55 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
     },
   });
 
-  // Two-finger swipe right (deltaX < 0) commits past 90px after 3 decaying momentum steps
+  // Two-finger swipe right (deltaX < 0) commits past 90px after 4 strictly decaying momentum steps
   assertEq(tracker.onWheel({ deltaX: -35, deltaY: 0, now: 100 }), true, "claims horizontal swipe");
   assertEq(tracker.onWheel({ deltaX: -45, deltaY: 0, now: 116 }), true, "tracks horizontal swipe");
   assertEq(tracker.onWheel({ deltaX: -30, deltaY: 0, now: 132 }), true, "decay 1");
   assertEq(tracker.onWheel({ deltaX: -20, deltaY: 0, now: 148 }), true, "decay 2");
-  assertEq(tracker.onWheel({ deltaX: -12, deltaY: 0, now: 164 }), true, "decay 3 commits");
+  assertEq(tracker.onWheel({ deltaX: -12, deltaY: 0, now: 164 }), true, "decay 3");
+  assertEq(tracker.onWheel({ deltaX: -8, deltaY: 0, now: 180 }), true, "decay 4 commits");
   assertEq(ends.length, 1, "committed once");
   assertEq(ends[0].committed, true, "swipe committed");
 
   // Trailing momentum events (< 95ms apart, decaying) are absorbed without starting a second swipe
-  assertEq(tracker.onWheel({ deltaX: -8, deltaY: 0, now: 180 }), true, "absorbs momentum 1");
-  assertEq(tracker.onWheel({ deltaX: -4, deltaY: 0, now: 196 }), true, "absorbs momentum 2");
+  assertEq(tracker.onWheel({ deltaX: -5, deltaY: 0, now: 196 }), true, "absorbs momentum 1");
+  assertEq(tracker.onWheel({ deltaX: -3, deltaY: 0, now: 212 }), true, "absorbs momentum 2");
   assertEq(ends.length, 1, "still only 1 commit during momentum");
 
   // After > 95ms idle gap, a new vertical scroll inside article passes through untouched
-  tracker.onIdle(320);
+  tracker.onIdle(340);
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 30, now: 350, inReader: true, atBottom: false, canPullNext: true }),
+    tracker.onWheel({ deltaX: 0, deltaY: 30, now: 370, inReader: true, atBottom: false, canPullNext: true }),
     false,
     "normal middle-of-article scroll passes through"
   );
 
-  // After idle gap, scrolling INTO the bottom mid-gesture (atBottom false -> true)
-  // or while not settled at edge must NEVER trigger an edge pull.
-  tracker.onIdle(520);
+  // 1. Mid-scroll arrival at bottom (atBottom false -> true) or unsettled at bottom never pulls
+  tracker.onIdle(550);
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 5, now: 550, inReader: true, atBottom: false, settledAtEdge: true, canPullNext: true }),
+    tracker.onWheel({ deltaX: 0, deltaY: 5, now: 580, inReader: true, atBottom: false, settledAtEdge: true, canPullNext: true }),
     false,
     "frame 1 before bottom stays unclaimed"
   );
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 566, inReader: true, atBottom: true, settledAtEdge: true, canPullNext: true }),
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 596, inReader: true, atBottom: true, settledAtEdge: true, canPullNext: true }),
     false,
     "frame 2 arriving at bottom during same burst never starts pull"
   );
-  tracker.onIdle(760);
+  tracker.onIdle(790);
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 800, inReader: true, atBottom: true, settledAtEdge: false, canPullNext: true }),
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 820, inReader: true, atBottom: true, settledAtEdge: false, canPullNext: true }),
     false,
     "unsettled at bottom (just finished scrolling) never starts pull"
   );
 
-  // Light flick at bottom + long decaying momentum tail (> 340px total) must NOT coast into flip!
-  tracker.onIdle(1000);
+  // 2. Slow wobbling human drag (5-11px/frame with 3-frame downward wobbles) tracks 1:1 and commits!
+  tracker.onIdle(1020);
   pulls = [];
   pullEnds = [];
-  const flickFrames = [70, 65, 55, 45, 38, 30, 24, 18];
-  flickFrames.forEach((dy, i) => {
-    tracker.onWheel({
+  const slowDrag = [8, 7, 6, 7, 8, 7, 6, 5, 7, 8, 9, 8, 7, 8, 9, 10, 9, 8, 9, 10, 11, 10, 9, 8];
+  slowDrag.forEach((dy, i) => {
+    const claimed = tracker.onWheel({
       deltaX: 0,
       deltaY: dy,
       now: 1100 + i * 16,
@@ -396,39 +396,84 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
       settledAtEdge: true,
       canPullNext: true,
     });
+    if (i > 0) assertEq(claimed, true, `slow drag frame ${i} stays claimed`);
   });
-  tracker.onIdle(1650);
-  assertEq(pullEnds.length, 1, "light flick + momentum ends cleanly once");
-  assertEq(pullEnds[0].committed, false, "light flick + momentum never commits page flip");
+  assertEq(pullEnds.length, 0, "slow drag never aborts mid-gesture");
+  assertEq(pulls[pulls.length - 1].armed, true, "slow drag reaches armed >= 180px");
+  tracker.onIdle(2000);
+  assertEq(pullEnds.length, 1, "slow drag finishes on idle");
+  assertEq(pullEnds[0].committed, true, "slow drag commits cleanly");
 
-  // Pull past 260px, decelerate to stop (must NOT auto-commit!), then retract -18px -> cancels!
+  // 3. Normal steady drag (12-16px/frame) reaches armed >= 180px and commits!
   pulls = [];
   pullEnds = [];
-  const pullAndStop = [90, 95, 95, 60, 40, 15];
-  pullAndStop.forEach((dy, i) => {
+  const normalDrag = [16, 15, 13, 15, 14, 12, 14, 15, 14, 13, 15, 14, 13, 12];
+  normalDrag.forEach((dy, i) => {
     assertEq(
       tracker.onWheel({
         deltaX: 0,
         deltaY: dy,
-        now: 1800 + i * 16,
+        now: 2200 + i * 16,
         inReader: true,
         atBottom: true,
         settledAtEdge: true,
         canPullNext: true,
       }),
       true,
-      `pull frame ${i} claimed`
+      `normal drag frame ${i} claimed`
     );
   });
-  assertEq(pullEnds.length, 0, "decelerating to stop at bottom never auto-commits mid-gesture");
-  assertEq(pulls[pulls.length - 1].armed, true, "armed after pulling past 260px");
-  assertEq(tracker.idleDelayMs(), 420, "pull uses 420ms settle window");
-  // Ease fingers back by 18px -> disarms and cancels on idle
+  assertEq(pulls[pulls.length - 1].armed, true, "normal drag armed at >= 180px");
+  tracker.onIdle(2950);
+  assertEq(pullEnds.length, 1, "normal drag finishes on idle");
+  assertEq(pullEnds[0].committed, true, "normal drag commits cleanly");
+
+  // 4. Short fast tap-flick (81px) + long decaying OS momentum tail stays < 180px and cancels!
+  pulls = [];
+  pullEnds = [];
+  const flickFrames = [45, 36, 29, 23, 19, 15, 12, 10, 8, 6, 5];
+  flickFrames.forEach((dy, i) => {
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 3100 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
+  });
+  tracker.onIdle(3800);
+  assertEq(pullEnds.length, 1, "short flick + momentum ends cleanly once");
+  assertEq(pullEnds[0].committed, false, "short flick + damped momentum tail never commits");
+
+  // 5. Drag past 180px, decelerate to stop, then retract -14px -> cancels!
+  pulls = [];
+  pullEnds = [];
+  const pullAndStop = [40, 50, 55, 35, 20, 10, 4];
+  pullAndStop.forEach((dy, i) => {
+    assertEq(
+      tracker.onWheel({
+        deltaX: 0,
+        deltaY: dy,
+        now: 4000 + i * 16,
+        inReader: true,
+        atBottom: true,
+        settledAtEdge: true,
+        canPullNext: true,
+      }),
+      true,
+      `pull-and-stop frame ${i} claimed`
+    );
+  });
+  assertEq(pullEnds.length, 0, "decelerating to stop never auto-commits mid-gesture");
+  assertEq(pulls[pulls.length - 1].armed, true, "armed after pulling past 180px");
+  assertEq(tracker.idleDelayMs(), 480, "pull uses 480ms settle window");
   assertEq(
     tracker.onWheel({
       deltaX: 0,
-      deltaY: -18,
-      now: 1920,
+      deltaY: -14,
+      now: 4160,
       inReader: true,
       atBottom: true,
       settledAtEdge: true,
@@ -439,33 +484,27 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   );
   assertEq(pulls[pulls.length - 1].armed, false, "retraction disarms pull");
   assertEq(pulls[pulls.length - 1].retracted, true, "retraction flag set");
-  tracker.onIdle(2400);
+  tracker.onIdle(4700);
   assertEq(pullEnds.length, 1, "retracted pull ends on idle");
   assertEq(pullEnds[0].committed, false, "retracted pull cancels cleanly");
 
-  // Deliberate settled pull past 260px without retraction commits cleanly on release
+  // 6. Brisk swipe past 180px + OS lift decay commits immediately and absorbs tail
   pulls = [];
   pullEnds = [];
-  [95, 100, 95].forEach((dy, i) => {
-    assertEq(
-      tracker.onWheel({
-        deltaX: 0,
-        deltaY: dy,
-        now: 2600 + i * 16,
-        inReader: true,
-        atBottom: true,
-        settledAtEdge: true,
-        canPullNext: true,
-      }),
-      true,
-      `deliberate pull frame ${i}`
-    );
+  [55, 65, 70, 50, 38, 28, 20, 14].forEach((dy, i) => {
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 5000 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
   });
-  assertEq(pulls[pulls.length - 1].armed, true, "deliberate pull armed at >= 260px");
-  tracker.onIdle(3100);
-  assertEq(pullEnds.length, 1, "deliberate pull commits on idle");
-  assertEq(pullEnds[0].committed, true, "deliberate pull committed");
-  assertEq(pullEnds[0].dir, "next", "deliberate pull direction next");
+  assertEq(pullEnds.length, 1, "brisk swipe commits after lift decay");
+  assertEq(pullEnds[0].committed, true, "brisk swipe committed");
+  assertEq(pullEnds[0].dir, "next", "brisk swipe direction next");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");

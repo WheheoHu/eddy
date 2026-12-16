@@ -1211,6 +1211,8 @@ function renderReader() {
     requestAnimationFrame(() => {
       const scroller = $("reader-scroll");
       scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      state.lastReaderScrollTop = scroller.scrollTop;
+      state.lastScrollTopChangeAt = 0;
     });
   } else {
     restoreResumePosition(b.resume);
@@ -1221,6 +1223,8 @@ function restoreResumePosition(resume) {
   const scroller = $("reader-scroll");
   if (!resume || !resume.block_id) {
     scroller.scrollTop = 0;
+    state.lastReaderScrollTop = 0;
+    state.lastScrollTopChangeAt = 0;
     return;
   }
   const blockEl = $("doc-body")?.querySelector(
@@ -1228,6 +1232,8 @@ function restoreResumePosition(resume) {
   );
   if (!blockEl) {
     scroller.scrollTop = 0;
+    state.lastReaderScrollTop = 0;
+    state.lastScrollTopChangeAt = 0;
     return;
   }
   requestAnimationFrame(() => {
@@ -1247,12 +1253,16 @@ function restoreResumePosition(resume) {
         const scrollerRect = scroller.getBoundingClientRect();
         if (rect.height > 0 || rect.top !== 0) {
           scroller.scrollTop += rect.top - scrollerRect.top - 24;
+          state.lastReaderScrollTop = scroller.scrollTop;
+          state.lastScrollTopChangeAt = 0;
           return;
         }
       } catch (_) {}
     }
     blockEl.scrollIntoView({ block: "start" });
     scroller.scrollTop = Math.max(0, scroller.scrollTop - 20);
+    state.lastReaderScrollTop = scroller.scrollTop;
+    state.lastScrollTopChangeAt = 0;
   });
 }
 
@@ -1578,7 +1588,7 @@ function setupGestures() {
       const atBottom =
         inReader &&
         scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
-      const settledAtEdge = now - state.lastScrollTopChangeAt >= 280;
+      const settledAtEdge = now - state.lastScrollTopChangeAt >= 260;
       const neighbors = inReader ? getReaderNeighbors() : null;
 
       const claimed = wheelTracker.onWheel({
@@ -1696,7 +1706,7 @@ function setupGestures() {
         if (dist > touch.maxDistance) {
           touch.maxDistance = dist;
           touch.retracted = false;
-        } else if (touch.maxDistance - dist >= 14) {
+        } else if (touch.maxDistance - dist >= 12) {
           touch.retracted = true;
         }
         const progress = dist / TOUCH_PULL_THRESHOLD;
