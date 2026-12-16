@@ -237,22 +237,29 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
-    assert!(page.text().await.unwrap().contains("Pair This Browser"));
-
-    let asset = browser
-        .http
-        .get(format!("{}/assets/app.mjs", server.url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(asset.status(), StatusCode::OK);
-    assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Pair This Browser"));
     assert!(
-        asset.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .contains("javascript")
+        !html.contains("style="),
+        "index.html must not contain inline style attributes"
     );
+
+    for asset_name in ["app.mjs", "layout.mjs"] {
+        let asset = browser
+            .http
+            .get(format!("{}/assets/{asset_name}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
+        assert!(
+            asset.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+    }
 
     assert_eq!(
         browser.get("session").await.status(),

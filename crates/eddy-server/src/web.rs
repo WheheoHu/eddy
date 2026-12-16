@@ -36,6 +36,7 @@ const ASSET_CSS: &str = include_str!("../assets/web/web.css");
 const ASSET_FORMAT: &str = include_str!("../assets/web/format.mjs");
 const ASSET_MATH: &str = include_str!("../assets/web/math.mjs");
 const ASSET_DOC_RENDER: &str = include_str!("../assets/web/doc-render.mjs");
+const ASSET_LAYOUT: &str = include_str!("../assets/web/layout.mjs");
 const ASSET_API: &str = include_str!("../assets/web/api.mjs");
 const ASSET_APP: &str = include_str!("../assets/web/app.mjs");
 const ASSET_ICON_32: &[u8] = include_bytes!("../assets/admin/icon-32.png");
@@ -240,6 +241,7 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
             "text/javascript; charset=utf-8",
             ASSET_DOC_RENDER.as_bytes(),
         ),
+        "layout.mjs" => ("text/javascript; charset=utf-8", ASSET_LAYOUT.as_bytes()),
         "api.mjs" => ("text/javascript; charset=utf-8", ASSET_API.as_bytes()),
         "app.mjs" => ("text/javascript; charset=utf-8", ASSET_APP.as_bytes()),
         "icon-32.png" => ("image/png", ASSET_ICON_32),

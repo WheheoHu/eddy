@@ -174,7 +174,9 @@ function renderTranslationHtml(text) {
 
 export function renderBlocksHtml(blocks, options = {}) {
   if (!Array.isArray(blocks) || blocks.length === 0) return "";
-  const showTr = Boolean(options.showTranslation);
+  const readingMode =
+    options.readingMode || (options.showTranslation ? "bilingual" : "original");
+  const showTr = readingMode !== "original";
   const segs = options.segments || {};
   let out = "";
 
@@ -185,15 +187,16 @@ export function renderBlocksHtml(blocks, options = {}) {
     const qAttr = quoteDepth > 0 ? ` data-quote-depth="${quoteDepth}"` : "";
     const kind = block.kind;
     const tr = showTr && segs[block.id] ? renderTranslationHtml(segs[block.id]) : "";
+    const trCls = tr ? " has-translation" : "";
 
     switch (kind.type) {
       case "heading": {
         const lvl = Math.min(6, Math.max(2, (Number(kind.level) || 2) + 1));
-        out += `<div class="doc-block doc-heading" data-block-id="${idAttr}"${qAttr}><h${lvl} class="block-content">${renderRunsHtml(kind.runs)}</h${lvl}>${tr}</div>`;
+        out += `<div class="doc-block doc-heading${trCls}" data-block-id="${idAttr}"${qAttr}><h${lvl} class="block-content">${renderRunsHtml(kind.runs)}</h${lvl}>${tr}</div>`;
         break;
       }
       case "paragraph": {
-        out += `<div class="doc-block doc-paragraph" data-block-id="${idAttr}"${qAttr}><p class="block-content">${renderRunsHtml(kind.runs)}</p>${tr}</div>`;
+        out += `<div class="doc-block doc-paragraph${trCls}" data-block-id="${idAttr}"${qAttr}><p class="block-content">${renderRunsHtml(kind.runs)}</p>${tr}</div>`;
         break;
       }
       case "list_item": {
@@ -203,7 +206,7 @@ export function renderBlocksHtml(blocks, options = {}) {
             ? `${Number(kind.index) || 1}.`
             : "\u2022"
           : "";
-        out += `<div class="doc-block doc-list-item" data-block-id="${idAttr}" data-list-depth="${depth}"${qAttr}><span class="list-marker" aria-hidden="true">${escapeHtml(marker)}</span><div class="list-body"><div class="block-content">${renderRunsHtml(kind.runs)}</div>${tr}</div></div>`;
+        out += `<div class="doc-block doc-list-item${trCls}" data-block-id="${idAttr}" data-list-depth="${depth}"${qAttr}><span class="list-marker" aria-hidden="true">${escapeHtml(marker)}</span><div class="list-body"><div class="block-content">${renderRunsHtml(kind.runs)}</div>${tr}</div></div>`;
         break;
       }
       case "code": {
@@ -228,10 +231,14 @@ export function renderBlocksHtml(blocks, options = {}) {
         const capTr = showTr && segs[`${block.id}#caption`]
           ? renderTranslationHtml(segs[`${block.id}#caption`])
           : "";
-        const capHtml =
-          capRuns || capTr
-            ? `<figcaption class="block-content">${capRuns}${capTr}</figcaption>`
-            : "";
+        let capHtml = "";
+        if (capRuns || capTr) {
+          if (capTr) {
+            capHtml = `<figcaption class="block-content has-translation"><span class="caption-original">${capRuns}</span>${capTr}</figcaption>`;
+          } else {
+            capHtml = `<figcaption class="block-content">${capRuns}</figcaption>`;
+          }
+        }
         out += `<figure class="doc-block doc-image" data-block-id="${idAttr}"${qAttr}><img src="${escapeAttr(proxy)}" alt="${alt}" loading="lazy" class="reader-img"${dimAttrs}>${capHtml}</figure>`;
         break;
       }
@@ -249,7 +256,12 @@ export function renderBlocksHtml(blocks, options = {}) {
             const cellTr = showTr && segs[`${block.id}#r${r}c${c}`]
               ? renderTranslationHtml(segs[`${block.id}#r${r}c${c}`])
               : "";
-            cellsHtml += `<${tag}${cs}${rs}>${renderRunsHtml(cell.runs)}${cellTr}</${tag}>`;
+            const cellRuns = renderRunsHtml(cell.runs);
+            if (cellTr && readingMode === "translation") {
+              cellsHtml += `<${tag}${cs}${rs} class="has-translation"><span class="cell-original">${cellRuns}</span>${cellTr}</${tag}>`;
+            } else {
+              cellsHtml += `<${tag}${cs}${rs}>${cellRuns}${cellTr}</${tag}>`;
+            }
           }
           rowsHtml += `<tr>${cellsHtml}</tr>`;
         }

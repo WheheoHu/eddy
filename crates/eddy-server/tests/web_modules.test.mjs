@@ -15,6 +15,14 @@ import {
   hostOf,
   readingMinutes,
 } from "../assets/web/format.mjs";
+import {
+  computePaneLayout,
+  createWheelTracker,
+  edgePullTravel,
+  fitTier,
+  resolveSwipeTarget,
+  tierAt,
+} from "../assets/web/layout.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
 
 function assert(cond, msg) {
@@ -180,6 +188,196 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   const pt = domPointFromUtf16Offset(blockEl, 4);
   assertEq(pt.node, textB, "domPointFromUtf16Offset finds textB");
   assertEq(pt.offset, 1, "domPointFromUtf16Offset restores offset 1");
+}
+
+// 7. Translation-only readingMode in doc-render.mjs
+{
+  const html = renderBlocksHtml(
+    [
+      {
+        id: "p1",
+        quote_depth: 0,
+        kind: { type: "paragraph", runs: [{ text: "Original", style: 0, link: null, math: false }] },
+      },
+      {
+        id: "t1",
+        quote_depth: 0,
+        kind: {
+          type: "table",
+          rows: [
+            {
+              cells: [
+                { header: true, colspan: 1, rowspan: 1, runs: [{ text: "Head", style: 0, link: null, math: false }] },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+    {
+      readingMode: "translation",
+      segments: { p1: "译文", "t1#r0c0": "表头" },
+    }
+  );
+  assert(html.includes('class="doc-block doc-paragraph has-translation"'), "paragraph has-translation");
+  assert(html.includes('<th class="has-translation"><span class="cell-original">Head</span><div class="block-translation">表头</div></th>'), "table cell translation wrapper");
+}
+
+// 8. Four-tier PaneLayout, hysteresis, sinking & sliding geometry
+{
+  // Tier thresholds + 16px hysteresis slack
+  assertEq(tierAt(1180, "medium"), "wide", "enters wide at 1180");
+  assertEq(tierAt(1179, "medium"), "medium", "stays medium below 1180 when growing");
+  assertEq(tierAt(1164, "wide"), "wide", "keeps wide down to 1164 (16px slack)");
+  assertEq(tierAt(1163, "wide"), "medium", "drops to medium at 1163");
+  assertEq(tierAt(940, "narrow"), "medium", "enters medium at 940");
+  assertEq(tierAt(700, "narrowest"), "narrow", "enters narrow at 700");
+  assertEq(tierAt(684, "narrow"), "narrow", "keeps narrow down to 684");
+  assertEq(tierAt(683, "narrow"), "narrowest", "drops to narrowest at 683");
+
+  // fitTier rules
+  assertEq(fitTier("wide", "narrow", "list", true), "reader", "wide->narrow keeps reader when open");
+  assertEq(fitTier("wide", "narrow", "list", false), "list", "wide->narrow shows list when nothing open");
+  assertEq(fitTier("narrow", "medium", "sidebar", true), "list", "narrow->medium clears sidebar to list");
+
+  // Wide tier at rest and mid-drag
+  const wideOpen = computePaneLayout({ tier: "wide", place: "list", sidebarOpen: true, canRead: true, listWidth: 360, viewportWidth: 1400 });
+  assertEq(wideOpen.sidebar.x, 0, "wide open sidebar x");
+  assertEq(wideOpen.list.x, 240, "wide open list x");
+  assertEq(wideOpen.reader.left, 600, "wide open reader left");
+  assertEq(wideOpen.leading, "sidebar", "wide open leading");
+
+  const wideClosed = computePaneLayout({ tier: "wide", place: "list", sidebarOpen: false, canRead: true, listWidth: 360, viewportWidth: 1400 });
+  assertEq(wideClosed.sidebar.x, -241, "wide closed sidebar x");
+  assertEq(wideClosed.list.x, 0, "wide closed list x");
+  assertEq(wideClosed.reader.left, 360, "wide closed reader left");
+  assertEq(wideClosed.leading, "list", "wide closed leading");
+
+  const wideMid = computePaneLayout(
+    { tier: "wide", place: "list", sidebarOpen: true, canRead: true, listWidth: 360, viewportWidth: 1400 },
+    { kind: "wide-sidebar", sidebarOpen: false, distance: 120 }
+  );
+  assertEq(wideMid.list.x, 120, "wide mid-drag list x");
+  assertEq(wideMid.reader.left, 480, "wide mid-drag reader left");
+
+  // Medium tier: sidebar slides over reader while reader sinks (0.94 scale, 8px radius, scrim=1)
+  const medList = computePaneLayout({ tier: "medium", place: "list", canRead: true, listWidth: 360, viewportWidth: 1020 });
+  assertEq(medList.list.x, 0, "medium list at rest");
+  assertEq(medList.reader.scale, 1, "medium reader unsunk at list");
+  assertEq(medList.dismissal, null, "medium no dismissal at list");
+
+  const medSide = computePaneLayout({ tier: "medium", place: "sidebar", canRead: true, listWidth: 360, viewportWidth: 1020 });
+  assertEq(medSide.sidebar.x, 0, "medium sidebar open x");
+  assertEq(medSide.list.x, 240, "medium list pushed by 240");
+  assertEq(medSide.reader.scale, 0.94, "medium reader sinks to 0.94");
+  assertEq(medSide.reader.radius, 8, "medium reader radius 8");
+  assertEq(medSide.reader.scrim, 1, "medium reader scrim 1");
+  assertEq(medSide.dismissal, "list", "medium dismissal -> list");
+
+  const medMid = computePaneLayout(
+    { tier: "medium", place: "list", canRead: true, listWidth: 360, viewportWidth: 1020 },
+    { kind: "place", place: "sidebar", distance: 120 }
+  );
+  assertEq(medMid.reader.scale, 0.97, "medium mid-drag reader scale 0.97");
+  assertEq(medMid.reader.scrim, 0.5, "medium mid-drag reader scrim 0.5");
+
+  // Narrow tier: sidebar + list move together (600px) over sinking reader
+  const narList = computePaneLayout({ tier: "narrow", place: "list", canRead: true, listWidth: 420, viewportWidth: 820 });
+  assertEq(narList.sidebar.x, 0, "narrow sidebar x");
+  assertEq(narList.list.x, 240, "narrow list x beside sidebar");
+  assertEq(narList.list.width, 360, "narrow clamps list width to 360");
+  assertEq(narList.reader.scale, 0.94, "narrow reader sunk behind sidebar+list");
+  assertEq(narList.listLeadsOn, true, "narrow list click leads on to reader");
+  assertEq(narList.dismissal, "reader", "narrow dismissal -> reader");
+
+  // Narrowest tier (phone): sidebar pushes & sinks list, reader hidden behind sunk list
+  const phoneSide = computePaneLayout({ tier: "narrowest", place: "sidebar", canRead: true, viewportWidth: 390 });
+  assertEq(phoneSide.sidebar.x, 0, "narrowest sidebar x");
+  assertEq(phoneSide.list.x, 240, "narrowest list pushed by 240");
+  assertEq(phoneSide.list.scale, 0.94, "narrowest list sinks to 0.94");
+  assertEq(phoneSide.reader.opacity, 0, "narrowest reader hidden behind sunk list");
+  assertEq(phoneSide.dismissal, "list", "narrowest sidebar dismissal -> list");
+
+  const phoneReader = computePaneLayout({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 });
+  assertEq(phoneReader.list.x, -391, "narrowest list off left edge");
+  assertEq(phoneReader.reader.scale, 1, "narrowest reader full scale");
+  assertEq(phoneReader.leading, "reader", "narrowest reader leads");
+
+  // Swipe targets across tiers
+  assertEq(resolveSwipeTarget({ tier: "medium", place: "list", canRead: true, listWidth: 360 }, "right", 100)?.place, "sidebar", "medium swipe right opens sidebar");
+  assertEq(resolveSwipeTarget({ tier: "medium", place: "sidebar", canRead: true, listWidth: 360 }, "left", 100)?.place, "list", "medium swipe left closes sidebar");
+  assertEq(resolveSwipeTarget({ tier: "narrow", place: "reader", canRead: true, listWidth: 360 }, "right", 400)?.place, "list", "narrow swipe right pulls sidebar+list");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "list", "narrowest reader -> list");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "sidebar", "narrowest list -> sidebar");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "left", 100)?.place, "reader", "narrowest list -> reader");
+  assert(edgePullTravel(1) === 116 && edgePullTravel(2) > 116 && edgePullTravel(2) < 164, "edgePullTravel rubber-band");
+}
+
+// 9. Trackpad wheel classifier, momentum absorption & vertical edge pull
+{
+  let moves = [];
+  let ends = [];
+  let pulls = [];
+  let pullEnds = [];
+  const tracker = createWheelTracker({
+    getSwipeTarget(fingers) {
+      return fingers === "right"
+        ? { kind: "place", place: "sidebar", travel: 240, commit: 90 }
+        : null;
+    },
+    onSwipeMove(target, dist) {
+      moves.push(dist);
+    },
+    onSwipeEnd(target, committed) {
+      ends.push({ place: target.place, committed });
+    },
+    onPullMove(info) {
+      pulls.push(info);
+    },
+    onPullEnd(dir, committed) {
+      pullEnds.push({ dir, committed });
+    },
+  });
+
+  // Two-finger swipe right (deltaX < 0) commits past 90px after 3 decaying momentum steps
+  assertEq(tracker.onWheel({ deltaX: -35, deltaY: 0, now: 100 }), true, "claims horizontal swipe");
+  assertEq(tracker.onWheel({ deltaX: -45, deltaY: 0, now: 116 }), true, "tracks horizontal swipe");
+  assertEq(tracker.onWheel({ deltaX: -30, deltaY: 0, now: 132 }), true, "decay 1");
+  assertEq(tracker.onWheel({ deltaX: -20, deltaY: 0, now: 148 }), true, "decay 2");
+  assertEq(tracker.onWheel({ deltaX: -12, deltaY: 0, now: 164 }), true, "decay 3 commits");
+  assertEq(ends.length, 1, "committed once");
+  assertEq(ends[0].committed, true, "swipe committed");
+
+  // Trailing momentum events (< 95ms apart, decaying) are absorbed without starting a second swipe
+  assertEq(tracker.onWheel({ deltaX: -8, deltaY: 0, now: 180 }), true, "absorbs momentum 1");
+  assertEq(tracker.onWheel({ deltaX: -4, deltaY: 0, now: 196 }), true, "absorbs momentum 2");
+  assertEq(ends.length, 1, "still only 1 commit during momentum");
+
+  // After > 95ms idle gap, a new vertical scroll inside article passes through untouched
+  tracker.onIdle(320);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 30, now: 350, inReader: true, atBottom: false, canPullNext: true }),
+    false,
+    "normal middle-of-article scroll passes through"
+  );
+
+  // After idle gap, pulling down at bottom of article claims and commits at 180px
+  tracker.onIdle(520);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 80, now: 550, inReader: true, atBottom: true, canPullNext: true }),
+    true,
+    "claims bottom edge pull"
+  );
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 110, now: 566, inReader: true, atBottom: true, canPullNext: true }),
+    true,
+    "arms bottom edge pull"
+  );
+  assert(pulls[pulls.length - 1].armed === true, "edge pull armed at >= 180px");
+  tracker.onIdle(700);
+  assertEq(pullEnds.length, 1, "edge pull ended on idle");
+  assertEq(pullEnds[0].committed, true, "edge pull committed");
+  assertEq(pullEnds[0].dir, "next", "edge pull direction next");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");
