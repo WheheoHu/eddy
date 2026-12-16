@@ -117,6 +117,7 @@ const state = {
   drag: null,
   fitted: false,
   layout: null,
+  suppressNextPop: false,
 
   // Preferences
   prefs: {
@@ -242,6 +243,8 @@ function applyLayout() {
   ws.dataset.tier = layout.tier;
   ws.classList.toggle("is-dragging", Boolean(state.drag));
   $("reader-col").dataset.tier = layout.tier;
+  const compact = layout.tier === "narrowest" || layout.reader.width < 580;
+  $("reader-col").dataset.compact = compact ? "true" : "false";
 
   // Sidebar column
   const sideCol = $("sidebar-col");
@@ -363,11 +366,29 @@ function handleViewportResize() {
   applyLayout();
 }
 
-function go(newPlace) {
+function go(newPlace, opts = {}) {
   if (newPlace === "reader" && !state.activeItemId) return;
+  const prevPlace = state.place;
   state.place = newPlace;
   state.drag = null;
   applyLayout();
+  if (
+    state.tier === "narrowest" &&
+    !opts.fromPopState &&
+    typeof history !== "undefined" &&
+    typeof history.pushState === "function"
+  ) {
+    if (newPlace === "reader" && history.state?.eddyPlace !== "reader") {
+      history.pushState({ eddyPlace: "reader" }, "");
+    } else if (
+      prevPlace === "reader" &&
+      newPlace === "list" &&
+      history.state?.eddyPlace === "reader"
+    ) {
+      state.suppressNextPop = true;
+      history.back();
+    }
+  }
 }
 
 function toggleSidebarAction() {
@@ -408,6 +429,9 @@ async function enterApp(session) {
   $("workspace").hidden = false;
   state.fitted = false;
   $("workspace").classList.add("is-unfitted");
+  if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+    history.replaceState({ eddyPlace: "list" }, "");
+  }
   handleViewportResize();
   updateSessionInfo();
   startLiveSocket();
@@ -1504,7 +1528,8 @@ function hasModalOpen() {
   return (
     !$("add-modal").hidden ||
     !$("search-modal").hidden ||
-    !$("lightbox").hidden
+    !$("lightbox").hidden ||
+    !$("popover-backdrop").hidden
   );
 }
 
@@ -1626,6 +1651,7 @@ function setupGestures() {
       if (hasModalOpen() || e.touches.length !== 1) return;
       const t = e.touches[0];
       const now = performance.now();
+      const vw = window.innerWidth || 390;
       const scroller = $("reader-scroll");
       const inReader =
         Boolean(state.reader) &&
@@ -1641,6 +1667,7 @@ function setupGestures() {
         distance: 0,
         maxDistance: 0,
         retracted: false,
+        canHorizontalTouch: t.clientX >= 22 && t.clientX <= vw - 22,
         canEdgePull: now - state.lastScrollTopChangeAt >= 150,
         inReader,
         atTop: inReader && scroller.scrollTop <= 1,
@@ -1664,7 +1691,7 @@ function setupGestures() {
       if (touch.mode === "undecided") {
         if (Math.hypot(dx, dy) < 10) return;
         if (Math.abs(dx) > 1.45 * Math.abs(dy)) {
-          if (canScrollHorizontallyAt(touch.el, -dx)) {
+          if (!touch.canHorizontalTouch || canScrollHorizontallyAt(touch.el, -dx)) {
             touch.mode = "scroll";
             return;
           }
@@ -1896,6 +1923,7 @@ function activatePaletteIndex(idx) {
 /* ---------- Popovers & Modals ---------- */
 
 const POPOVER_IDS = [
+  "more-popover",
   "typography-popover",
   "translate-popover",
   "sort-popover",
@@ -1907,6 +1935,8 @@ function closePopovers() {
   for (const id of POPOVER_IDS) {
     $(id).hidden = true;
   }
+  $("popover-backdrop").hidden = true;
+  $("btn-reader-more").classList.remove("on");
   $("btn-typography").classList.remove("on");
   $("btn-tags").classList.remove("on");
   $("btn-sort-collection").classList.remove("on");
@@ -1914,6 +1944,14 @@ function closePopovers() {
 }
 
 function positionPopover(pop, anchor) {
+  if (window.innerWidth <= 700) {
+    $("popover-backdrop").hidden = false;
+    pop.style.left = "";
+    pop.style.top = "";
+    pop.hidden = false;
+    return;
+  }
+  $("popover-backdrop").hidden = true;
   pop.hidden = false;
   const a = anchor.getBoundingClientRect();
   const p = pop.getBoundingClientRect();
@@ -1924,6 +1962,50 @@ function positionPopover(pop, anchor) {
   }
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = `${Math.round(top)}px`;
+}
+
+function renderMorePopover() {
+  const b = state.reader;
+  if (!b) return;
+  const item = b.item;
+  const isPdf = item.format === "pdf" && b.has_raw_file;
+
+  const trGroup = $("more-translate-group");
+  trGroup.hidden = !b.translation;
+  if (b.translation) {
+    for (const btn of $("more-reading-mode").querySelectorAll("[data-reading-mode]")) {
+      btn.classList.toggle("active", btn.dataset.readingMode === state.readingMode);
+    }
+  }
+
+  $("more-summary-badge").textContent = state.showSummary
+    ? "On"
+    : b.summary
+      ? "Available"
+      : "None";
+
+  const canFullText = item.kind === "feed" && Boolean(item.url);
+  $("more-fulltext").hidden = !canFullText;
+  if (canFullText) {
+    $("more-fulltext-badge").textContent = b.origin === "extracted" ? "Extracted" : "Feed";
+  }
+
+  const tagCount = item.tags?.length || 0;
+  $("more-tags-badge").textContent = tagCount > 0 ? String(tagCount) : "";
+
+  const dlPdf = $("more-download-pdf");
+  dlPdf.hidden = !isPdf;
+  if (isPdf) {
+    dlPdf.href = "/api/items/" + encodeURIComponent(item.id) + "/file";
+  }
+
+  const orig = $("more-original");
+  orig.hidden = !item.url;
+  if (item.url) {
+    orig.href = item.url;
+  }
+
+  $("more-delete").hidden = item.kind === "feed";
 }
 
 function renderTagsPopover() {
@@ -1965,6 +2047,40 @@ function switchAddTab(tab) {
 
 function wireEvents() {
   window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("popstate", () => {
+    if (state.suppressNextPop) {
+      state.suppressNextPop = false;
+      return;
+    }
+    if (!$("lightbox").hidden) {
+      $("lightbox").hidden = true;
+      $("lightbox-img").removeAttribute("src");
+      return;
+    }
+    if (state.paletteOpen) {
+      closeSearchPalette();
+      return;
+    }
+    if (!$("add-modal").hidden) {
+      $("add-modal").hidden = true;
+      return;
+    }
+    if (POPOVER_IDS.some((id) => !$(id).hidden)) {
+      closePopovers();
+      return;
+    }
+    if (state.tocOpen && state.tier === "narrowest") {
+      state.tocOpen = false;
+      syncTocClasses();
+      return;
+    }
+    if (state.tier === "narrowest" && state.place === "reader") {
+      flushProgress(true).catch(() => {});
+      go("list", { fromPopState: true });
+    } else if (state.tier === "narrowest" && state.place === "sidebar") {
+      go("list", { fromPopState: true });
+    }
+  });
 
   // Pairing form
   $("pair-form").addEventListener("submit", async (e) => {
@@ -2460,9 +2576,56 @@ function wireEvents() {
     showPairView();
   });
 
+  // Compact reader More actions sheet
+  $("popover-backdrop").addEventListener("click", closePopovers);
+  $("btn-reader-more").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("more-popover");
+    const wasHidden = pop.hidden;
+    closePopovers();
+    if (wasHidden && state.reader) {
+      renderMorePopover();
+      $("btn-reader-more").classList.add("on");
+      positionPopover(pop, $("btn-reader-more"));
+    }
+  });
+  $("more-reading-mode").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-reading-mode]");
+    if (!btn) return;
+    state.readingMode = btn.dataset.readingMode;
+    localStorage.setItem("eddy.web.readingMode", state.readingMode);
+    closePopovers();
+    renderReader();
+  });
+  $("more-summary").addEventListener("click", () => {
+    if (!state.reader) return;
+    closePopovers();
+    state.showSummary = !state.showSummary;
+    renderSummaryPanel(state.reader);
+  });
+  $("more-fulltext").addEventListener("click", () => {
+    closePopovers();
+    toggleFullText();
+  });
+  $("more-tags").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!state.reader) return;
+    closePopovers();
+    renderTagsPopover();
+    $("btn-reader-more").classList.add("on");
+    positionPopover($("tags-popover"), $("btn-reader-more"));
+  });
+  $("more-download-pdf").addEventListener("click", closePopovers);
+  $("more-original").addEventListener("click", closePopovers);
+  $("more-delete").addEventListener("click", () => {
+    closePopovers();
+    deleteActiveItem();
+  });
+
   document.addEventListener("click", (e) => {
     if (
       !e.target.closest(".popover-menu") &&
+      !e.target.closest("#btn-reader-more") &&
       !e.target.closest("#btn-typography") &&
       !e.target.closest("#btn-translate") &&
       !e.target.closest("#btn-sort-collection") &&

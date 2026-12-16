@@ -3,6 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Eddy">
 <meta name="robots" content="noindex">
 <title>Eddy</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
@@ -81,9 +85,6 @@
                   <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
                 </svg>
               </button>
-            </div>
-
-            <div id="reader-actions" class="strip-right" hidden>
               <button id="btn-toc" type="button" class="icon-btn" title="Contents (Cmd+B)" hidden>
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M2.5 4h11M5 8h8.5M5 12h6.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
@@ -91,7 +92,9 @@
                   <circle cx="2.75" cy="12" r="0.85" fill="currentColor"/>
                 </svg>
               </button>
+            </div>
 
+            <div id="reader-actions" class="strip-right" hidden>
               <div id="pdf-mode-switch" class="switch-bar switch-bar-compact" role="radiogroup" aria-label="Document view" hidden>
                 <span class="switch-knob" aria-hidden="true"></span>
                 <button id="view-pdf" type="button" class="switch-seg active" data-seg-idx="0" title="PDF view" aria-checked="true" role="radio">
@@ -107,14 +110,14 @@
                 </button>
               </div>
 
-              <button id="btn-translate" type="button" class="icon-btn" title="Language & translation">
+              <button id="btn-translate" type="button" class="icon-btn compact-hide" title="Language & translation">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M2.25 4.25h5.5M5 2.75v1.5M6.75 4.25c-.4 2.1-1.7 3.9-4 5M3.5 5.75c.6 1.3 1.7 2.5 3.1 3.3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
                   <path d="M8.75 13.25l2.35-6.25h.55l2.35 6.25M9.55 11.25h3.65" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
               </button>
 
-              <button id="btn-summary" type="button" class="icon-btn" title="Summary">
+              <button id="btn-summary" type="button" class="icon-btn compact-hide" title="Summary">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M6.5 2.25l1.05 2.85L10.4 6.15 7.55 7.2 6.5 10.05 5.45 7.2 2.6 6.15 5.45 5.1 6.5 2.25z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
                   <path d="M11.6 8.8l.55 1.5 1.5.55-1.5.55-.55 1.5-.55-1.5-1.5-.55 1.5-.55.55-1.5z" fill="currentColor"/>
@@ -125,7 +128,7 @@
                 <span class="aa-glyph" aria-hidden="true"><span class="aa-sm">A</span><span class="aa-lg">A</span></span>
               </button>
 
-              <button id="btn-fulltext" type="button" class="icon-btn" title="Full text (f)" hidden>
+              <button id="btn-fulltext" type="button" class="icon-btn compact-hide" title="Full text (f)" hidden>
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M4 2.25h5.25L12.5 5.5v2.75M9 2.25V5.5h3.5M7 13.75H4a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
                   <path d="M5.25 7.25h3.5M5.25 9.75h2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
@@ -134,7 +137,7 @@
                 </svg>
               </button>
 
-              <button id="btn-tags" type="button" class="icon-btn" title="Tags">
+              <button id="btn-tags" type="button" class="icon-btn compact-hide" title="Tags">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M6.2 2.5L4.8 13.5M11.2 2.5L9.8 13.5M3 5.8h10.5M2.5 10.2H13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
                 </svg>
@@ -160,25 +163,33 @@
                 </svg>
               </button>
 
-              <a id="btn-download-pdf" class="icon-btn" download title="Download PDF" hidden>
+              <a id="btn-download-pdf" class="icon-btn compact-hide" download title="Download PDF" hidden>
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M4 2.25h5.25L12.5 5.5v8.25a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
                   <path d="M8 6.5v4.5M6.1 9.25L8 11.15l1.9-1.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
               </a>
 
-              <button id="btn-delete-item" type="button" class="icon-btn danger-btn" title="Delete from Collection" hidden>
+              <button id="btn-delete-item" type="button" class="icon-btn danger-btn compact-hide" title="Delete from Collection" hidden>
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M3.25 4.5h9.5M6 4.5V3.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75V4.5M4.5 4.5l.65 8.25a1 1 0 0 0 1 .95h3.7a1 1 0 0 0 1-.95l.65-8.25" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
               </button>
 
-              <a id="btn-original" class="icon-btn" target="_blank" rel="noopener noreferrer" title="Open in Browser (v)" hidden>
+              <a id="btn-original" class="icon-btn compact-hide" target="_blank" rel="noopener noreferrer" title="Open in Browser (v)" hidden>
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.3"/>
                   <path d="M10.5 5.5L8.95 8.95 5.5 10.5l1.55-3.45L10.5 5.5z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
                 </svg>
               </a>
+
+              <button id="btn-reader-more" type="button" class="icon-btn compact-only" title="More actions">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="3.25" cy="8" r="1.2" fill="currentColor"/>
+                  <circle cx="8" cy="8" r="1.2" fill="currentColor"/>
+                  <circle cx="12.75" cy="8" r="1.2" fill="currentColor"/>
+                </svg>
+              </button>
             </div>
           </header>
 
@@ -482,6 +493,42 @@
 
     <div id="add-modal-error" class="error-text small" role="alert"></div>
   </section>
+</div>
+
+<!-- Mobile Bottom-Sheet Backdrop -->
+<div id="popover-backdrop" class="popover-backdrop" hidden></div>
+
+<!-- Popover / Mobile Sheet: Compact Reader More Actions -->
+<div id="more-popover" class="popover-menu more-popover menu-list" hidden>
+  <div id="more-translate-group" class="more-group" hidden>
+    <div class="menu-heading">Language</div>
+    <div id="more-reading-mode" class="segmented full">
+      <button type="button" class="grow" data-reading-mode="original">Original</button>
+      <button type="button" class="grow" data-reading-mode="bilingual">Bilingual</button>
+      <button type="button" class="grow" data-reading-mode="translation">Translation</button>
+    </div>
+  </div>
+  <button id="more-summary" type="button" class="menu-item">
+    <span class="menu-item-left">AI Summary</span>
+    <span id="more-summary-badge" class="menu-badge"></span>
+  </button>
+  <button id="more-fulltext" type="button" class="menu-item" hidden>
+    <span class="menu-item-left">Full Text</span>
+    <span id="more-fulltext-badge" class="menu-badge"></span>
+  </button>
+  <button id="more-tags" type="button" class="menu-item">
+    <span class="menu-item-left">Tags…</span>
+    <span id="more-tags-badge" class="menu-badge"></span>
+  </button>
+  <a id="more-download-pdf" class="menu-item menu-link" download hidden>
+    <span class="menu-item-left">Download PDF</span>
+  </a>
+  <a id="more-original" class="menu-item menu-link" target="_blank" rel="noopener noreferrer" hidden>
+    <span class="menu-item-left">Open in Browser</span>
+  </a>
+  <button id="more-delete" type="button" class="menu-item danger" hidden>
+    <span class="menu-item-left">Delete from Collection</span>
+  </button>
 </div>
 
 <!-- Popover: Text Style (anchored under AA in Reader strip) -->
