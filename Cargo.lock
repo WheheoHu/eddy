@@ -1339,6 +1339,7 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64 0.23.1",
+ "eddy-control",
  "eddy-core",
  "eddy-doc",
  "eddy-model",

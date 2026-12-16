@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Eddy</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
+<link rel="icon" type="image/png" sizes="128x128" href="/assets/icon-128.png">
+<link rel="apple-touch-icon" sizes="128x128" href="/assets/icon-128.png">
+<link rel="stylesheet" href="/assets/web.css">
+</head>
+<body>
+
+<main id="pair-view" class="pair-shell" hidden>
+  <section class="panel pair-card" aria-labelledby="pair-title">
+    <div class="pair-brand">
+      <img class="brand-logo" src="/assets/icon-128.png" width="38" height="38" alt="">
+      <div>
+        <h1 id="pair-title">Eddy</h1>
+        <p class="muted small">Sign in to your Eddy server</p>
+      </div>
+    </div>
+    <div class="pair-hint small muted">
+      Generate a one-time pairing code from <strong>/admin</strong> or run:
+      <code>eddy-server pairing-code</code>
+    </div>
+    <form id="pair-form" class="stack-md">
+      <label class="field">
+        <span class="field-label">Pairing Code</span>
+        <input id="pair-code" class="input mono" type="text" autocomplete="one-time-code" placeholder="XXXX-XXXX" required>
+      </label>
+      <label class="field">
+        <span class="field-label">Device Name</span>
+        <input id="pair-name" class="input" type="text" maxlength="80" placeholder="Eddy Web">
+      </label>
+      <button id="pair-submit" class="btn primary full" type="submit">Pair This Browser</button>
+      <div id="pair-error" class="error-text small" role="alert"></div>
+    </form>
+  </section>
+</main>
+
+<div id="workspace" class="workspace" hidden>
+  <!-- Left Sidebar -->
+  <aside id="sidebar-col" class="col" aria-label="Library navigation">
+    <div class="strip">
+      <div class="segmented grow" role="tablist" aria-label="View mode">
+        <button id="mode-feeds" type="button" class="active grow" role="tab" aria-selected="true">Feeds</button>
+        <button id="mode-collection" type="button" class="grow" role="tab" aria-selected="false">Collection</button>
+      </div>
+      <button id="btn-refresh" type="button" class="icon-btn" title="Refresh feeds">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="btn-add" type="button" class="icon-btn" title="Add content or feed">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <div id="sidebar-scroll" class="col-scroll">
+      <div id="sidebar-body" class="sidebar-body"></div>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="sync-pill" id="sync-status">
+        <span id="sync-dot" class="dot" aria-hidden="true"></span>
+        <span id="sync-label">Connecting…</span>
+      </div>
+      <div class="row">
+        <button id="btn-prefs" type="button" class="icon-btn" title="Reader appearance & account">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3 12L6.2 4h1.1l3.2 8M4.1 9.5h5.3M11.3 12V7.2M13.5 9.6H9.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Middle List Column -->
+  <section id="list-col" class="col" aria-label="Items">
+    <div class="strip">
+      <button id="btn-toggle-sidebar" type="button" class="icon-btn" title="Toggle sidebar">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.3"/>
+          <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.3"/>
+        </svg>
+      </button>
+      <div id="list-title" class="list-title">All Articles</div>
+      <div id="unread-filter-wrap" class="segmented">
+        <button id="filter-unread" type="button">Unread</button>
+        <button id="filter-all" type="button" class="active">All</button>
+      </div>
+      <button id="btn-mark-all-read" type="button" class="icon-btn" title="Mark all read">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 8.5l3 3 7.5-7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <form id="search-form" class="search-bar">
+      <input id="search-input" class="input grow" type="search" placeholder="Search full history (/)">
+      <button id="search-clear" type="button" class="btn small" hidden>Clear</button>
+    </form>
+
+    <div id="list-scroll" class="col-scroll">
+      <div id="item-list" class="item-list"></div>
+      <div id="list-footer" class="list-footer" hidden>
+        <button id="btn-load-more" type="button" class="btn small">Load More</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right Reader Column -->
+  <main id="reader-col" class="col" data-reader-font="sans" data-reader-size="17">
+    <div class="strip">
+      <div class="reader-strip-left">
+        <button id="btn-mobile-back" type="button" class="icon-btn mobile-back" title="Back to list">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Back</span>
+        </button>
+        <button id="btn-toc" type="button" class="icon-btn" title="Table of contents" hidden>
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3 4h10M3 8h10M3 12h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span>Contents</span>
+        </button>
+        <div id="pdf-mode-switch" class="segmented" hidden>
+          <button id="view-pdf" type="button" class="active">PDF</button>
+          <button id="view-text" type="button">Text</button>
+        </div>
+      </div>
+
+      <div id="reader-actions" class="reader-strip-right" hidden>
+        <button id="btn-read" type="button" class="icon-btn" title="Toggle read (m)">Read</button>
+        <button id="btn-star" type="button" class="icon-btn" title="Toggle star (s)">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.2l1.8 3.65 4.03.58-2.92 2.84.69 4.01L8 11.38 4.4 13.28l.69-4.01-2.92-2.84 4.03-.58L8 2.2z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="btn-fulltext" type="button" class="icon-btn" title="Toggle full text (f)" hidden>Full Text</button>
+        <button id="btn-summary" type="button" class="icon-btn" title="Toggle synced summary" hidden>Summary</button>
+        <button id="btn-translate" type="button" class="icon-btn" title="Toggle synced translation" hidden>Translate</button>
+        <button id="btn-tags" type="button" class="icon-btn" title="Edit tags">Tags</button>
+        <a id="btn-original" class="icon-btn" target="_blank" rel="noopener noreferrer" title="Open original page (v)" hidden>
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.5 3h3.5v3.5M13 3L7 9M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+        <button id="btn-delete-item" type="button" class="icon-btn danger-btn" title="Delete from Collection" hidden>Delete</button>
+      </div>
+    </div>
+
+    <aside id="toc-drawer" class="toc-drawer" hidden>
+      <div class="toc-head">
+        <strong id="toc-title" class="small">Contents</strong>
+        <button id="toc-close" type="button" class="btn small">Close</button>
+      </div>
+      <div id="toc-list" class="toc-list"></div>
+    </aside>
+
+    <div id="pdf-container" class="pdf-container" hidden>
+      <iframe id="pdf-frame" class="pdf-frame" title="PDF document"></iframe>
+    </div>
+
+    <div id="reader-scroll" class="reader-scroll">
+      <div id="reader-empty" class="empty-state">
+        <div>Select an article or book to start reading.</div>
+        <div class="small faint">Shortcuts: j / k next &amp; prev, m read, s star, f full text, / search</div>
+      </div>
+      <article id="reader-article" class="reader-article" hidden></article>
+    </div>
+  </main>
+</div>
+
+<!-- Add Modal -->
+<div id="add-modal" class="modal-backdrop" hidden>
+  <section class="panel modal-card stack-md" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+    <div class="modal-head">
+      <h2 id="add-modal-title">Add to Eddy</h2>
+      <button id="add-modal-close" type="button" class="btn small">Close</button>
+    </div>
+    <div class="segmented full" id="add-tabs">
+      <button type="button" class="active grow" data-tab="url">Save URL</button>
+      <button type="button" class="grow" data-tab="note">Note</button>
+      <button type="button" class="grow" data-tab="feed">Feed</button>
+      <button type="button" class="grow" data-tab="series">Series</button>
+    </div>
+
+    <form id="form-add-url" class="stack-md" data-pane="url">
+      <label class="field">
+        <span class="field-label">Web Page URL</span>
+        <input id="add-url-input" class="input" type="url" placeholder="https://example.com/article" required>
+      </label>
+      <button class="btn primary" type="submit">Save Page</button>
+    </form>
+
+    <form id="form-add-note" class="stack-md" data-pane="note" hidden>
+      <label class="field">
+        <span class="field-label">Title (optional)</span>
+        <input id="add-note-title" class="input" type="text" placeholder="Reading notes">
+      </label>
+      <label class="field">
+        <span class="field-label">Markdown</span>
+        <textarea id="add-note-body" class="input" placeholder="Write or paste Markdown..." required></textarea>
+      </label>
+      <button class="btn primary" type="submit">Save Note</button>
+    </form>
+
+    <form id="form-add-feed" class="stack-md" data-pane="feed" hidden>
+      <label class="field">
+        <span class="field-label">Feed or Site URL</span>
+        <input id="add-feed-url" class="input" type="url" placeholder="https://blog.example/feed.xml" required>
+      </label>
+      <label class="field">
+        <span class="field-label">Folder (optional)</span>
+        <input id="add-feed-folder" class="input" type="text" list="folder-datalist" placeholder="Tech">
+        <datalist id="folder-datalist"></datalist>
+      </label>
+      <button class="btn primary" type="submit">Subscribe</button>
+    </form>
+
+    <form id="form-add-series" class="stack-md" data-pane="series" hidden>
+      <label class="field">
+        <span class="field-label">Table of Contents URL</span>
+        <input id="add-series-url" class="input" type="url" placeholder="https://book.example/toc" required>
+      </label>
+      <div class="row">
+        <button id="btn-detect-series" type="button" class="btn">Detect Chapters</button>
+      </div>
+      <div id="series-preview" class="stack-sm" hidden>
+        <label class="field">
+          <span class="field-label">Series Title</span>
+          <input id="add-series-title" class="input" type="text">
+        </label>
+        <div id="series-preview-count" class="small muted"></div>
+        <div id="series-preview-list" class="series-preview-list"></div>
+        <button class="btn primary" type="submit">Create Series</button>
+      </div>
+    </form>
+
+    <div id="add-modal-error" class="error-text small" role="alert"></div>
+  </section>
+</div>
+
+<!-- Popover: Reader Preferences & Account -->
+<div id="prefs-popover" class="popover-menu stack-md" hidden>
+  <div class="stack-sm">
+    <div class="field-label">Typeface</div>
+    <div class="segmented full" id="pref-font">
+      <button type="button" class="grow" data-font="sans">Sans-Serif</button>
+      <button type="button" class="grow" data-font="serif">Serif</button>
+    </div>
+  </div>
+  <div class="stack-sm">
+    <div class="field-label">Text Size</div>
+    <div class="row">
+      <button id="pref-size-dec" type="button" class="btn small grow">A-</button>
+      <span id="pref-size-val" class="small muted">17px</span>
+      <button id="pref-size-inc" type="button" class="btn small grow">A+</button>
+    </div>
+  </div>
+  <div class="stack-sm">
+    <div id="pref-device-info" class="small muted"></div>
+    <button id="btn-sign-out" type="button" class="btn danger small full">Sign Out &amp; Unpair</button>
+  </div>
+</div>
+
+<!-- Popover: Item Tags -->
+<div id="tags-popover" class="popover-menu stack-sm" hidden>
+  <div class="field-label">Tags</div>
+  <div id="tags-popover-list" class="stack-sm"></div>
+  <form id="tags-popover-form" class="row">
+    <input id="tags-popover-input" class="input grow" type="text" placeholder="New tag">
+    <button type="submit" class="btn small primary">Add</button>
+  </form>
+</div>
+
+<!-- Image Lightbox -->
+<div id="lightbox" class="lightbox" hidden>
+  <img id="lightbox-img" alt="">
+</div>
+
+<div id="toast" class="toast" hidden role="status"></div>
+
+<script type="module" src="/assets/app.mjs"></script>
+</body>
+</html>

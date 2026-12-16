@@ -30,6 +30,16 @@ Instead of building, the image can be pulled from GitHub's registry:
 
 To use one, replace the `build:` section of `compose.yaml` with `image: ghcr.io/wheheohu/eddy/eddy-server:<tag>`. While the package is private, sign in first with `docker login ghcr.io` and a token that can read packages.
 
+## Web reader
+
+The server includes a built-in web reader at <http://127.0.0.1:8787/>. Open it in any browser and sign in with a one-time pairing code (generated with `eddy-server pairing-code` or from `/admin`).
+
+A signed-in browser is registered as a normal paired device in the server's device list, synced in real time over WebSocket:
+
+- read feeds and Collection items (books, web series, saved web pages and PDFs), fetch full text, search the full history, save URLs or notes, manage subscriptions and tags, and resume reading progress across devices;
+- view synced AI summaries and translations produced by other devices;
+- revoke a browser session at any time from `/admin` or with `eddy-server remove-device <device ID>` (or by signing out in the web reader).
+
 ## Admin page
 
 Set `EDDY_ADMIN_PASSWORD` in `.env` and restart (`docker compose up -d`) to turn on the admin page at <http://127.0.0.1:8787/admin>. Signed in with that password you can:

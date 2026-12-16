@@ -1,0 +1,655 @@
+//! Built-in web reader client: pairing session, CSRF/lockout/revocation,
+//! full reading & management RPC loop, bidirectional sync with a native Engine,
+//! EPUB/PDF serving, and pure JS module checks.
+
+mod common;
+
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+
+use common::*;
+use eddy_server::web::WEB_HEADER;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A browser paired with `/api/pair`: holds cookies and sends `x-eddy-web`.
+struct WebBrowser {
+    http: reqwest::Client,
+    base: String,
+    cookie_header: Option<String>,
+}
+
+impl WebBrowser {
+    fn new(server: &TestServer) -> WebBrowser {
+        WebBrowser {
+            http: reqwest::Client::builder()
+                .cookie_store(true)
+                .build()
+                .unwrap(),
+            base: server.url.clone(),
+            cookie_header: None,
+        }
+    }
+
+    async fn pair(&mut self, code: &str, name: &str) -> reqwest::Response {
+        let res = self
+            .http
+            .post(format!("{}/api/pair", self.base))
+            .header(WEB_HEADER, "1")
+            .json(&json!({ "code": code, "device_name": name }))
+            .send()
+            .await
+            .unwrap();
+        if let Some(sc) = res.headers().get(reqwest::header::SET_COOKIE) {
+            let s = sc.to_str().unwrap();
+            if let Some(pair) = s.split(';').next() {
+                self.cookie_header = Some(pair.to_string());
+            }
+        }
+        res
+    }
+
+    async fn get(&self, path: &str) -> reqwest::Response {
+        self.http
+            .get(format!("{}/api/{path}", self.base))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> reqwest::Response {
+        self.http
+            .post(format!("{}/api/{path}", self.base))
+            .header(WEB_HEADER, "1")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn rpc(&self, cmd: &str, args: Option<Value>) -> Value {
+        let payload = match args {
+            Some(a) => json!({ "cmd": cmd, "args": a }),
+            None => json!({ "cmd": cmd }),
+        };
+        let res = self.post("rpc", payload).await;
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "rpc {cmd} failed: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+/// Opens a raw RFC 6455 WebSocket to `/api/ws` with cookie and optional Origin.
+async fn connect_ws(
+    addr: std::net::SocketAddr,
+    cookie: &str,
+    origin: Option<&str>,
+) -> Result<tokio::net::TcpStream, String> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "GET /api/ws HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Cookie: {cookie}\r\n"
+    );
+    if let Some(o) = origin {
+        req.push_str(&format!("Origin: {o}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut b).await.unwrap();
+        if n == 0 {
+            return Err("EOF during handshake".into());
+        }
+        buf.push(b[0]);
+    }
+    let header_str = String::from_utf8_lossy(&buf).to_string();
+    if header_str.starts_with("HTTP/1.1 101") {
+        Ok(stream)
+    } else {
+        Err(header_str)
+    }
+}
+
+/// Reads the next text frame from an unmasked server->client WebSocket stream.
+/// Returns `None` on close frame or EOF.
+async fn read_ws_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut hdr = [0u8; 2];
+    if stream.read_exact(&mut hdr).await.is_err() {
+        return None;
+    }
+    let opcode = hdr[0] & 0x0f;
+    let mut len = (hdr[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload).await.ok()?;
+    }
+    if opcode == 0x8 {
+        return None;
+    }
+    if opcode == 0x1 {
+        return String::from_utf8(payload).ok();
+    }
+    None
+}
+
+/// Two-chapter EPUB with an embedded PNG and a cross-chapter internal link.
+fn two_chapter_epub() -> Vec<u8> {
+    let files: [(&str, &[u8]); 6] = [
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "content.opf",
+            br#"<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Web Test Book</dc:title><dc:creator>Eddy Author</dc:creator></metadata>
+<manifest>
+  <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+  <item id="img" href="fig.png" media-type="image/png"/>
+</manifest>
+<spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#,
+        ),
+        (
+            "c1.xhtml",
+            br#"<html><body><h1>Chapter One</h1><p>Opening paragraph with a <a href="c2.xhtml">jump to chapter two</a>.</p><img src="fig.png" alt="Figure"/></body></html>"#,
+        ),
+        (
+            "c2.xhtml",
+            br#"<html><body><h1>Chapter Two</h1><p>Second chapter content.</p></body></html>"#,
+        ),
+        ("fig.png", b"\x89PNG\r\n\x1a\nfake-epub-png"),
+        ("mimetype", b"application/epub+zip"),
+    ];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in files {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn web_js_modules_pass() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("tests/web_modules.test.mjs");
+    let jsc =
+        Path::new("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc");
+    let output = if jsc.exists() {
+        Command::new(jsc)
+            .arg("-m")
+            .arg(&script)
+            .output()
+            .expect("failed to execute jsc")
+    } else if let Ok(out) = Command::new("node").arg(&script).output() {
+        out
+    } else {
+        eprintln!("skipping web_js_modules_pass: neither jsc nor node found");
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "JS module tests failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_shell_auth_csrf_lockout_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let mut browser = WebBrowser::new(&server);
+
+    // 1. Shell & assets are public with strict security headers; API requires auth.
+    let page = browser
+        .http
+        .get(format!("{}/", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(page.headers()["x-frame-options"], "SAMEORIGIN");
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(page.text().await.unwrap().contains("Pair This Browser"));
+
+    let asset = browser
+        .http
+        .get(format!("{}/assets/app.mjs", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        asset.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+
+    assert_eq!(
+        browser.get("session").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Missing x-eddy-web CSRF header is rejected with 403.
+    let no_hdr = browser
+        .http
+        .post(format!("{}/api/pair", server.url))
+        .json(&json!({ "code": "WRONG" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_hdr.status(), StatusCode::FORBIDDEN);
+
+    // 3. Five wrong pairing codes trigger exponential lockout (429 on 6th).
+    for _ in 0..5 {
+        let res = browser.pair("WRONG-CODE", "Web").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    let locked = browser.pair("WRONG-CODE", "Web").await;
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    server.stop().await;
+
+    // 4. Fresh server: pair cleanly, check cookie & device registration, test CSRF + WS + revocation.
+    let dir2 = tempfile::tempdir().unwrap();
+    let server2 = TestServer::start(dir2.path()).await;
+    let mut browser2 = WebBrowser::new(&server2);
+    let code = server2.code();
+    let paired = browser2.pair(&code, "Safari on Mac").await;
+    assert_eq!(paired.status(), StatusCode::OK);
+    let sc = paired.headers()[reqwest::header::SET_COOKIE]
+        .to_str()
+        .unwrap();
+    assert!(sc.contains("eddy_web="));
+    assert!(sc.contains("HttpOnly"));
+    assert!(sc.contains("SameSite=Strict"));
+    let session_body: Value = paired.json().await.unwrap();
+    let device_id = session_body["device_id"].as_str().unwrap().to_string();
+    assert_eq!(session_body["device_name"], "Safari on Mac");
+
+    // Device appears in server's standard devices table.
+    let devices = server2.state.store.devices().unwrap();
+    assert!(
+        devices
+            .iter()
+            .any(|d| d.id == device_id && d.name == "Safari on Mac")
+    );
+
+    // State-changing RPC without x-eddy-web fails with 403 even with valid cookie.
+    let csrf_fail = browser2
+        .http
+        .post(format!("{}/api/rpc", server2.url))
+        .json(&json!({ "cmd": "feeds.list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_fail.status(), StatusCode::FORBIDDEN);
+
+    // Cross-origin WebSocket upgrade is rejected with 403.
+    let cookie = browser2.cookie_header.as_deref().unwrap();
+    let cross_origin = connect_ws(server2.addr, cookie, Some("https://evil.example")).await;
+    assert!(
+        cross_origin
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.starts_with("HTTP/1.1 403")),
+        "expected 403 for cross-origin ws, got: {cross_origin:?}"
+    );
+
+    // Same-origin WebSocket connects and emits initial cursor frame.
+    let mut ws = connect_ws(
+        server2.addr,
+        cookie,
+        Some(&format!("http://{}", server2.addr)),
+    )
+    .await
+    .expect("same-origin ws should connect");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_text(&mut ws))
+        .await
+        .unwrap()
+        .expect("initial cursor frame");
+    let first_json: Value = serde_json::from_str(&first).unwrap();
+    assert!(first_json["cursor"].is_i64());
+
+    // Revoking the device immediately disconnects its WS and invalidates its cookie.
+    server2.state.revoke_device(&device_id).unwrap();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_text(&mut ws))
+        .await
+        .unwrap();
+    assert!(closed.is_none(), "revoked web device socket must close");
+    assert_eq!(
+        browser2.get("session").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Pairing a second time and calling /api/logout revokes cleanly too.
+    let code2 = server2.code();
+    assert_eq!(
+        browser2.pair(&code2, "Chrome").await.status(),
+        StatusCode::OK
+    );
+    let out = browser2.post("logout", json!({})).await;
+    assert_eq!(out.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        browser2.get("session").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    server2.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_reader_and_native_client_sync_roundtrip() {
+    let (fresh, _fresh_state) = stateful_freshrss().await;
+    let site = MockServer::start().await;
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-web-image";
+    Mock::given(method("GET"))
+        .and(path("/pic.png"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(png_bytes.as_slice()),
+        )
+        .mount(&site)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/article"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(format!(
+                    "<html><head><title>Deep Ray Essay</title></head><body><article>\
+                     <h1>Deep Ray Essay</h1>\
+                     <p>Opening paragraph explaining Monte Carlo path tracing estimators in detail.</p>\
+                     <pre><code class=\"language-rust\">fn trace() {{ let x = 1; }}</code></pre>\
+                     <p>Second paragraph with enough length for extraction and progress anchoring.</p>\
+                     <img src=\"{}/pic.png\" alt=\"Diagram\"/>\
+                     </article></body></html>",
+                    site.uri()
+                )),
+        )
+        .mount(&site)
+        .await;
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(server_dir.path()).await;
+
+    // Pair native client Mac A with FreshRSS account handed over to server.
+    let dir_a = tempfile::tempdir().unwrap();
+    let mac_a = client(dir_a.path());
+    mac_a
+        .configure_freshrss(&fresh.uri(), "me", "pw")
+        .await
+        .unwrap();
+    mac_a.refresh().await.unwrap();
+    mac_a
+        .connect_server(&server.url, &server.code(), "Mac A")
+        .await
+        .unwrap();
+    server.state.refresh().await.unwrap();
+
+    // Pair Web browser and connect live WebSocket.
+    let mut web = WebBrowser::new(&server);
+    assert_eq!(
+        web.pair(&server.code(), "Web Reader").await.status(),
+        StatusCode::OK
+    );
+    let mut ws = connect_ws(server.addr, web.cookie_header.as_deref().unwrap(), None)
+        .await
+        .unwrap();
+    let _initial = read_ws_text(&mut ws).await.unwrap();
+
+    // 1. Web lists feeds, folders, unread items, and opens a feed article.
+    let feeds = web.rpc("feeds.list", None).await;
+    assert_eq!(feeds["feeds"].as_array().unwrap().len(), 1);
+    let folders = web.rpc("folders", None).await;
+    assert_eq!(folders["folders"][0]["name"], "Tech");
+    let unread = web
+        .rpc(
+            "items.list",
+            Some(json!({ "scope": "all", "unread": true, "limit": 50, "offset": 0 })),
+        )
+        .await;
+    let items = unread["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let new_post_id = items.iter().find(|i| i["title"] == "New post").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bundle: Value = web
+        .get(&format!("reader/{new_post_id}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bundle["item"]["title"], "New post");
+    assert!(!bundle["document"]["blocks"].as_array().unwrap().is_empty());
+
+    // 2. Web refuses server filesystem commands on /api/rpc.
+    let bad_file = web
+        .post(
+            "rpc",
+            json!({ "cmd": "add.file", "args": { "path": "/etc/passwd" } }),
+        )
+        .await;
+    assert_eq!(bad_file.status(), StatusCode::BAD_REQUEST);
+    let bad_export = web
+        .post(
+            "rpc",
+            json!({ "cmd": "export.epub", "args": { "id": new_post_id, "path": "/tmp/out.epub" } }),
+        )
+        .await;
+    assert_eq!(bad_export.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Web saves a URL, fetches its proxied image, tags & stars it, and records block progress.
+    let saved = web
+        .rpc(
+            "add.url",
+            Some(json!({ "url": format!("{}/article", site.uri()) })),
+        )
+        .await;
+    let saved_id = saved["id"].as_str().unwrap().to_string();
+    assert_eq!(saved["title"], "Deep Ray Essay");
+
+    // WebSocket received a cursor broadcast from add.url.
+    let bump = tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_text(&mut ws))
+        .await
+        .unwrap()
+        .expect("cursor broadcast after save");
+    assert!(
+        serde_json::from_str::<Value>(&bump).unwrap()["cursor"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+
+    // Proxied image carries sandbox CSP and exact bytes.
+    let img_res = web
+        .get(&format!(
+            "image?u={}",
+            url::form_urlencoded::byte_serialize(format!("{}/pic.png", site.uri()).as_bytes())
+                .collect::<String>()
+        ))
+        .await;
+    assert_eq!(img_res.status(), StatusCode::OK);
+    assert!(
+        img_res.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    assert_eq!(img_res.bytes().await.unwrap().as_ref(), png_bytes);
+
+    let saved_bundle: Value = web
+        .get(&format!("reader/{saved_id}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let blocks = saved_bundle["document"]["blocks"].as_array().unwrap();
+    let target_block = blocks
+        .iter()
+        .find(|b| b["kind"]["type"] == "paragraph")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    web.rpc(
+        "items.mark",
+        Some(json!({ "ids": [&saved_id], "mark": "star" })),
+    )
+    .await;
+    web.rpc(
+        "items.tag",
+        Some(json!({ "id": &saved_id, "names": ["Rendering"], "on": true })),
+    )
+    .await;
+    let prog_res = web
+        .post(
+            &format!("items/{saved_id}/progress"),
+            json!({ "block_id": &target_block, "offset": 7, "at_end": false, "force": true }),
+        )
+        .await;
+    assert_eq!(prog_res.status(), StatusCode::OK);
+
+    // Search hits the saved article through server's Tantivy+Jieba index.
+    let hits = web
+        .rpc(
+            "search",
+            Some(json!({ "query": "Monte Carlo", "limit": 20, "local": false })),
+        )
+        .await;
+    assert!(
+        hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["item"]["id"] == saved_id)
+    );
+
+    // 4. Native client Mac A refreshes and receives Web's saved page, star, tag, and exact Locator!
+    mac_a.refresh().await.unwrap();
+    let synced_item = mac_a
+        .item(&saved_id)
+        .unwrap()
+        .expect("saved page synced to Mac A");
+    assert!(synced_item.item.starred);
+    let mac_tags = mac_a.item_tags(&saved_id).unwrap();
+    assert!(mac_tags.tags.iter().any(|t| t.name == "Rendering"));
+    let resume = mac_a
+        .resume_point(&saved_id)
+        .unwrap()
+        .expect("progress synced to Mac A");
+    assert_eq!(resume.block_id.as_deref(), Some(target_block.as_str()));
+    assert_eq!(resume.offset, 7);
+    assert!(resume.from_other_device);
+
+    // 5. Mac A imports a two-chapter EPUB and syncs to server -> Web reads book, TOC, epub:// link & image.
+    let epub_path = dir_a.path().join("book.epub");
+    std::fs::write(&epub_path, two_chapter_epub()).unwrap();
+    let imported = mac_a.import_file(&epub_path).await.unwrap();
+    mac_a.refresh().await.unwrap();
+
+    let coll = web.rpc("collection", Some(json!({ "kind": "book" }))).await;
+    let books = coll["entries"].as_array().unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0]["title"], "Web Test Book");
+    assert_eq!(books[0]["chapters"], 2);
+
+    let ch1_bundle: Value = web
+        .get(&format!("reader/{}", imported.item_id))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let series = &ch1_bundle["series"];
+    assert_eq!(series["title"], "Web Test Book");
+    assert_eq!(series["chapters"].as_array().unwrap().len(), 2);
+    let ch2_id = series["next_item_id"].as_str().unwrap().to_string();
+
+    // Extract epub:// link and epub:// image from chapter 1 blocks.
+    let ch1_blocks = ch1_bundle["document"]["blocks"].as_array().unwrap();
+    let epub_link = ch1_blocks
+        .iter()
+        .filter_map(|b| b["kind"]["runs"].as_array())
+        .flatten()
+        .find_map(|r| r["link"].as_str())
+        .expect("chapter 1 epub link");
+    let link_res: Value = web
+        .get(&format!(
+            "link?u={}",
+            url::form_urlencoded::byte_serialize(epub_link.as_bytes()).collect::<String>()
+        ))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(link_res["item_id"], ch2_id);
+
+    let epub_img = ch1_blocks
+        .iter()
+        .find(|b| b["kind"]["type"] == "image")
+        .unwrap()["kind"]["src"]
+        .as_str()
+        .unwrap();
+    let epub_img_res = web
+        .get(&format!(
+            "image?u={}",
+            url::form_urlencoded::byte_serialize(epub_img.as_bytes()).collect::<String>()
+        ))
+        .await;
+    assert_eq!(epub_img_res.status(), StatusCode::OK);
+    assert_eq!(
+        epub_img_res.bytes().await.unwrap().as_ref(),
+        b"\x89PNG\r\n\x1a\nfake-epub-png"
+    );
+
+    // 6. Verify /api/items/{id}/file refuses raw HTML (XSS protection) and serves PDFs inline.
+    assert_eq!(
+        web.get(&format!("items/{saved_id}/file")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let pdf_path = dir_a.path().join("paper.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n%fake-pdf-body\n%%EOF\n").unwrap();
+    let pdf_imported = mac_a.import_file(&pdf_path).await.unwrap();
+    mac_a.refresh().await.unwrap();
+    let pdf_res = web
+        .get(&format!("items/{}/file", pdf_imported.item_id))
+        .await;
+    assert_eq!(pdf_res.status(), StatusCode::OK);
+    assert_eq!(pdf_res.headers()["content-type"], "application/pdf");
+    assert_eq!(pdf_res.headers()["x-frame-options"], "SAMEORIGIN");
+    assert!(pdf_res.bytes().await.unwrap().starts_with(b"%PDF-1.4"));
+
+    server.stop().await;
+}
