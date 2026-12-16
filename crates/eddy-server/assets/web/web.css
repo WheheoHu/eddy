@@ -1099,6 +1099,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  background: var(--bg);
 }
 
 .edge-indicator {
@@ -1154,16 +1155,49 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
 /* Reader Scroll & Typography */
 .reader-scroll {
+  position: relative;
+  z-index: 2;
   flex: 1 1 auto;
   overflow-y: auto;
   overflow-x: hidden;
   min-height: 0;
   padding: 28px 36px 84px;
-  overscroll-behavior-x: none;
+  background: var(--page);
+  overscroll-behavior: contain;
   will-change: transform;
 }
-.reader-scroll.is-springing {
+.reader-outgoing {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--page);
+  will-change: transform, opacity;
+}
+.reader-outgoing.is-animating {
+  transition:
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.reader-scroll.is-pulling {
+  box-shadow: 0 0 24px rgba(0, 0, 0, 0.10);
+}
+.reader-scroll.is-springing,
+.reader-scroll.is-committing {
   transition: transform 0.22s ease-out;
+}
+.reader-scroll.is-page-turning,
+.pdf-container.is-page-turning {
+  transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.reader-scroll.is-page-from-below,
+.pdf-container.is-page-from-below {
+  box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.14), 0 -1px 0 var(--line);
+}
+.reader-scroll.is-page-from-above,
+.pdf-container.is-page-from-above {
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.14), 0 1px 0 var(--line);
 }
 .reader-article {
   width: 100%;
@@ -1196,26 +1230,15 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   font-family: "Iowan Old Style", "New York", Georgia, "Songti SC", "Noto Serif CJK SC", serif;
 }
 
-@keyframes arrive-below {
-  from { opacity: 0.01; transform: translateY(16px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@keyframes arrive-above {
-  from { opacity: 0.01; transform: translateY(-16px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-.reader-article.arrive-below { animation: arrive-below 0.22s var(--ease-pane) both; }
-.reader-article.arrive-above { animation: arrive-above 0.22s var(--ease-pane) both; }
-
 /* Translation-only reading mode */
-#reader-col[data-reading-mode="translation"] .doc-block.has-translation > .block-content,
-#reader-col[data-reading-mode="translation"] .doc-list-item.has-translation .list-body > .block-content,
-#reader-col[data-reading-mode="translation"] th.has-translation > .cell-original,
-#reader-col[data-reading-mode="translation"] td.has-translation > .cell-original,
-#reader-col[data-reading-mode="translation"] figcaption.has-translation > .caption-original {
+.reader-scroll[data-reading-mode="translation"] .doc-block.has-translation > .block-content,
+.reader-scroll[data-reading-mode="translation"] .doc-list-item.has-translation .list-body > .block-content,
+.reader-scroll[data-reading-mode="translation"] th.has-translation > .cell-original,
+.reader-scroll[data-reading-mode="translation"] td.has-translation > .cell-original,
+.reader-scroll[data-reading-mode="translation"] figcaption.has-translation > .caption-original {
   display: none;
 }
-#reader-col[data-reading-mode="translation"] .block-translation {
+.reader-scroll[data-reading-mode="translation"] .block-translation {
   margin-top: 0;
   padding-left: 0;
   border-left: none;
@@ -1518,10 +1541,14 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
 /* Inline PDF view */
 .pdf-container {
+  position: relative;
+  z-index: 2;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  background: var(--page);
+  will-change: transform;
 }
 .pdf-frame {
   flex: 1 1 auto;

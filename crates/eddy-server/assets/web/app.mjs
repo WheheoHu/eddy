@@ -108,6 +108,10 @@ const state = {
   tocOpen: localStorage.getItem("eddy.web.tocOpen") === "true",
   nextArrival: null, // "below" | "above" | null
   landAtEndId: null,
+  prevReaderTitle: "",
+  edgePullShift: 0,
+  springTimer: null,
+  pageTurnTimer: null,
 
   // Four-tier pane layout state
   tier: "wide",
@@ -945,8 +949,82 @@ function inferArrivalSide(oldId, newId) {
   return "below";
 }
 
+function cancelPageTurn() {
+  clearTimeout(state.pageTurnTimer);
+  state.pageTurnTimer = null;
+  clearTimeout(state.springTimer);
+  state.springTimer = null;
+
+  const outgoing = $("reader-outgoing");
+  const outgoingArticle = $("reader-outgoing-article");
+  outgoing.hidden = true;
+  outgoing.classList.remove("is-animating");
+  outgoing.style.transform = "";
+  outgoing.style.opacity = "";
+  outgoingArticle.replaceChildren();
+
+  for (const el of [$("reader-scroll"), $("pdf-container")]) {
+    el.classList.remove(
+      "is-pulling",
+      "is-springing",
+      "is-committing",
+      "is-page-turning",
+      "is-page-from-below",
+      "is-page-from-above"
+    );
+    el.style.transform = "";
+  }
+}
+
+function springBackReaderScroll() {
+  const scroller = $("reader-scroll");
+  state.edgePullShift = 0;
+  scroller.classList.remove("is-pulling", "is-committing");
+  scroller.classList.add("is-springing");
+  scroller.style.transform = "translate3d(0, 0, 0)";
+  clearTimeout(state.springTimer);
+  state.springTimer = setTimeout(() => {
+    scroller.classList.remove("is-springing");
+    scroller.style.transform = "";
+    state.springTimer = null;
+  }, 240);
+}
+
+function runIncomingPageTurn(incomingSurface, arrival) {
+  const stage = $("reader-stage");
+  const outgoing = $("reader-outgoing");
+  const inStart = arrival === "above" ? "-100%" : "100%";
+  const outEnd = arrival === "above" ? "100%" : "-100%";
+  incomingSurface.classList.add(
+    arrival === "above" ? "is-page-from-above" : "is-page-from-below"
+  );
+  incomingSurface.style.transform = `translate3d(0, ${inStart}, 0)`;
+  void stage.offsetHeight;
+  outgoing.classList.add("is-animating");
+  outgoing.style.transform = `translate3d(0, ${outEnd}, 0) scale(0.985)`;
+  outgoing.style.opacity = "0.35";
+  incomingSurface.classList.add("is-page-turning");
+  incomingSurface.style.transform = "translate3d(0, 0, 0)";
+  state.pageTurnTimer = setTimeout(cancelPageTurn, 360);
+}
+
+function syncReaderStatusButtons() {
+  const item = state.reader?.item;
+  if (!item) return;
+  const starBtn = $("btn-star");
+  starBtn.classList.toggle("star-on", Boolean(item.starred));
+  starBtn.classList.toggle("is-filled", Boolean(item.starred));
+  starBtn.title = item.starred ? "Unstar (s)" : "Star (s)";
+
+  const readBtn = $("btn-read");
+  readBtn.classList.toggle("is-filled", Boolean(item.read));
+  readBtn.title = item.read ? "Mark as unread (m)" : "Mark as read (m)";
+}
+
 function closeActiveItem() {
   flushProgress(true).catch(() => {});
+  cancelPageTurn();
+  state.nextArrival = null;
   state.activeItemId = null;
   state.activeEntryId = null;
   state.reader = null;
@@ -961,9 +1039,14 @@ function closeActiveItem() {
 
 async function openItem(id, opts = {}) {
   if (!id) return;
-  await flushProgress(true);
+  flushProgress(true).catch(() => {});
   const prevId = state.activeItemId;
-  state.nextArrival = opts.arrival || inferArrivalSide(prevId, id);
+  const readerWasVisible = state.tier !== "narrowest" || state.place === "reader";
+  state.prevReaderTitle = state.reader?.item?.title || "";
+  state.nextArrival =
+    prevId && prevId !== id && readerWasVisible
+      ? opts.arrival || inferArrivalSide(prevId, id)
+      : null;
   state.landAtEndId = opts.landAtEnd ? id : null;
   state.activeItemId = id;
   if (opts.entryId !== undefined) state.activeEntryId = opts.entryId;
@@ -993,6 +1076,11 @@ async function openItem(id, opts = {}) {
       await markItemState(id, "read", { silent: true });
     }
   } catch (err) {
+    state.nextArrival = null;
+    const scroller = $("reader-scroll");
+    if (scroller.classList.contains("is-committing") || scroller.style.transform) {
+      springBackReaderScroll();
+    }
     handleError(err);
   }
 }
@@ -1049,6 +1137,7 @@ function updateSortMenu() {
 function renderReader() {
   const b = state.reader;
   if (!b) {
+    cancelPageTurn();
     $("reader-empty").hidden = false;
     $("reader-article").hidden = true;
     $("reader-actions").hidden = true;
@@ -1061,6 +1150,62 @@ function renderReader() {
     return;
   }
 
+  const arrival = state.nextArrival;
+  state.nextArrival = null;
+  const reduceMotion = Boolean(
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  );
+  const scroller = $("reader-scroll");
+  const articleEl = $("reader-article");
+  const pdfContainer = $("pdf-container");
+  const prevWasPdf = !pdfContainer.hidden;
+  const hadOutgoingContent =
+    prevWasPdf ||
+    (!scroller.hidden && !articleEl.hidden && articleEl.childNodes.length > 0);
+  const shouldTurnPage = Boolean(
+    (arrival === "below" || arrival === "above") &&
+      hadOutgoingContent &&
+      !reduceMotion
+  );
+
+  if (shouldTurnPage) {
+    const stage = $("reader-stage");
+    const stageRect = stage.getBoundingClientRect();
+    const prevSurface = prevWasPdf ? pdfContainer : scroller;
+    const liveOffsetY =
+      stageRect.height > 0
+        ? Math.max(
+            -stageRect.height,
+            Math.min(
+              stageRect.height,
+              prevSurface.getBoundingClientRect().top - stageRect.top
+            )
+          )
+        : 0;
+    const prevScrollTop = prevWasPdf ? 0 : scroller.scrollTop;
+    const prevReadingMode = scroller.dataset.readingMode || "original";
+
+    cancelPageTurn();
+
+    const outgoing = $("reader-outgoing");
+    const outgoingArticle = $("reader-outgoing-article");
+    if (!prevWasPdf) {
+      for (const el of articleEl.querySelectorAll("[id]")) {
+        el.removeAttribute("id");
+      }
+      outgoingArticle.replaceChildren(...articleEl.childNodes);
+    } else {
+      outgoingArticle.innerHTML = `<header class="article-header"><div class="article-crumb">PDF</div><h1 class="article-title">${escapeHtml(state.prevReaderTitle || "Document")}</h1></header>`;
+    }
+    outgoing.dataset.readingMode = prevReadingMode;
+    outgoing.hidden = false;
+    outgoing.scrollTop = prevScrollTop;
+    outgoing.style.transform = `translate3d(0, ${liveOffsetY.toFixed(1)}px, 0)`;
+    outgoing.style.opacity = "1";
+  } else {
+    cancelPageTurn();
+  }
+
   $("reader-empty").hidden = true;
   $("reader-actions").hidden = false;
 
@@ -1070,6 +1215,7 @@ function renderReader() {
   const effectiveReadingMode = b.translation ? state.readingMode : "original";
 
   $("reader-col").dataset.readingMode = effectiveReadingMode;
+  scroller.dataset.readingMode = effectiveReadingMode;
 
   // Strip buttons (exact macOS order)
   $("btn-toc").hidden = !b.series;
@@ -1092,14 +1238,7 @@ function renderReader() {
   $("btn-fulltext").hidden = !canFullText;
   $("btn-fulltext").classList.toggle("on", b.origin === "extracted");
 
-  const starBtn = $("btn-star");
-  starBtn.classList.toggle("star-on", item.starred);
-  starBtn.classList.toggle("is-filled", item.starred);
-  starBtn.title = item.starred ? "Unstar (s)" : "Star (s)";
-
-  const readBtn = $("btn-read");
-  readBtn.classList.toggle("is-filled", item.read);
-  readBtn.title = item.read ? "Mark as unread (m)" : "Mark as read (m)";
+  syncReaderStatusButtons();
 
   const dlPdf = $("btn-download-pdf");
   if (isPdf) {
@@ -1144,18 +1283,20 @@ function renderReader() {
 
   // PDF view vs Reflowed text view
   if (isPdf && state.pdfMode === "pdf") {
-    $("reader-scroll").hidden = true;
-    $("pdf-container").hidden = false;
+    scroller.hidden = true;
+    pdfContainer.hidden = false;
     const targetSrc = "/api/items/" + encodeURIComponent(item.id) + "/file";
     if ($("pdf-frame").getAttribute("src") !== targetSrc) {
       $("pdf-frame").setAttribute("src", targetSrc);
     }
+    if (shouldTurnPage) {
+      runIncomingPageTurn(pdfContainer, arrival);
+    }
     return;
   }
 
-  $("pdf-container").hidden = true;
-  $("reader-scroll").hidden = false;
-  const articleEl = $("reader-article");
+  pdfContainer.hidden = true;
+  scroller.hidden = false;
   articleEl.hidden = false;
 
   const metaParts = [];
@@ -1205,7 +1346,6 @@ function renderReader() {
       </nav>`
     : "";
 
-  articleEl.classList.remove("arrive-below", "arrive-above");
   articleEl.innerHTML = `<header class="article-header">
       ${crumb ? `<div class="article-crumb">${escapeHtml(crumb)}</div>` : ""}
       <h1 class="article-title">${escapeHtml(item.title || "Untitled")}</h1>
@@ -1216,14 +1356,6 @@ function renderReader() {
     <div id="doc-body" class="doc-body">${bodyHtml}</div>
     ${seriesFooter}`;
 
-  if (state.nextArrival) {
-    void articleEl.offsetWidth; // trigger reflow for arrival animation
-    articleEl.classList.add(
-      state.nextArrival === "above" ? "arrive-above" : "arrive-below"
-    );
-    state.nextArrival = null;
-  }
-
   for (const img of articleEl.querySelectorAll("img.reader-img")) {
     img.addEventListener("error", () => img.classList.add("broken"));
   }
@@ -1232,14 +1364,15 @@ function renderReader() {
   state.lastSentOffset = 0;
   if (state.landAtEndId === item.id) {
     state.landAtEndId = null;
-    requestAnimationFrame(() => {
-      const scroller = $("reader-scroll");
-      scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      state.lastReaderScrollTop = scroller.scrollTop;
-      state.lastScrollTopChangeAt = 0;
-    });
+    scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    state.lastReaderScrollTop = scroller.scrollTop;
+    state.lastScrollTopChangeAt = 0;
   } else {
     restoreResumePosition(b.resume);
+  }
+
+  if (shouldTurnPage) {
+    runIncomingPageTurn(scroller, arrival);
   }
 }
 
@@ -1260,34 +1393,32 @@ function restoreResumePosition(resume) {
     state.lastScrollTopChangeAt = 0;
     return;
   }
-  requestAnimationFrame(() => {
-    const point = domPointFromUtf16Offset(blockEl, resume.offset || 0);
-    if (point && point.node) {
-      try {
-        const range = document.createRange();
-        if (point.element) {
-          range.selectNode(point.element);
-        } else {
-          const maxOff = (point.node.nodeValue || "").length;
-          const off = Math.min(point.offset, maxOff);
-          range.setStart(point.node, off);
-          range.setEnd(point.node, Math.min(maxOff, off + 1));
-        }
-        const rect = range.getBoundingClientRect();
-        const scrollerRect = scroller.getBoundingClientRect();
-        if (rect.height > 0 || rect.top !== 0) {
-          scroller.scrollTop += rect.top - scrollerRect.top - 24;
-          state.lastReaderScrollTop = scroller.scrollTop;
-          state.lastScrollTopChangeAt = 0;
-          return;
-        }
-      } catch (_) {}
-    }
-    blockEl.scrollIntoView({ block: "start" });
-    scroller.scrollTop = Math.max(0, scroller.scrollTop - 20);
-    state.lastReaderScrollTop = scroller.scrollTop;
-    state.lastScrollTopChangeAt = 0;
-  });
+  const point = domPointFromUtf16Offset(blockEl, resume.offset || 0);
+  if (point && point.node) {
+    try {
+      const range = document.createRange();
+      if (point.element) {
+        range.selectNode(point.element);
+      } else {
+        const maxOff = (point.node.nodeValue || "").length;
+        const off = Math.min(point.offset, maxOff);
+        range.setStart(point.node, off);
+        range.setEnd(point.node, Math.min(maxOff, off + 1));
+      }
+      const rect = range.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      if (rect.height > 0 || rect.top !== 0) {
+        scroller.scrollTop += rect.top - scrollerRect.top - 24;
+        state.lastReaderScrollTop = scroller.scrollTop;
+        state.lastScrollTopChangeAt = 0;
+        return;
+      }
+    } catch (_) {}
+  }
+  blockEl.scrollIntoView({ block: "start" });
+  scroller.scrollTop = Math.max(0, scroller.scrollTop - 20);
+  state.lastReaderScrollTop = scroller.scrollTop;
+  state.lastScrollTopChangeAt = 0;
 }
 
 /* ---------- Scroll Progress & Locator Sync ---------- */
@@ -1404,7 +1535,7 @@ async function markItemState(id, mark, opts = {}) {
   apply(state.reader?.item);
   for (const it of state.items) apply(it);
   renderItemList();
-  if (state.reader?.item.id === id) renderReader();
+  if (state.reader?.item.id === id) syncReaderStatusButtons();
   loadNavigation().catch(() => {});
 }
 
@@ -1471,6 +1602,9 @@ async function setTagOnActive(name, on) {
 function showEdgePull(direction, progress, armed) {
   const neighbors = getReaderNeighbors();
   if (!neighbors) return;
+  if (state.pageTurnTimer || state.springTimer) {
+    cancelPageTurn();
+  }
   const target = direction === "previous" ? neighbors.prev : neighbors.next;
   const scroller = $("reader-scroll");
   const ind = $("edge-indicator");
@@ -1479,7 +1613,9 @@ function showEdgePull(direction, progress, armed) {
 
   const travel = edgePullTravel(progress);
   const shift = direction === "next" ? -travel : travel;
-  scroller.classList.remove("is-springing");
+  state.edgePullShift = shift;
+  scroller.classList.remove("is-springing", "is-committing");
+  scroller.classList.add("is-pulling");
   scroller.style.transform = `translate3d(0, ${shift.toFixed(1)}px, 0)`;
 
   ind.hidden = false;
@@ -1506,20 +1642,29 @@ function endEdgePull(direction, committed) {
   const scroller = $("reader-scroll");
   const ind = $("edge-indicator");
   ind.hidden = true;
-  scroller.classList.add("is-springing");
-  scroller.style.transform = "translate3d(0, 0, 0)";
-  setTimeout(() => scroller.classList.remove("is-springing"), 240);
 
-  if (!committed) return;
   const neighbors = getReaderNeighbors();
-  if (!neighbors) return;
-  const target = direction === "previous" ? neighbors.prev : neighbors.next;
-  if (target) {
-    openItem(target.id, {
-      arrival: direction === "next" ? "below" : "above",
-      landAtEnd: target.atEnd,
-    });
+  const target = neighbors
+    ? direction === "previous"
+      ? neighbors.prev
+      : neighbors.next
+    : null;
+
+  if (!committed || !target) {
+    springBackReaderScroll();
+    return;
   }
+
+  const glide = state.edgePullShift + (direction === "next" ? -44 : 44);
+  state.edgePullShift = 0;
+  scroller.classList.remove("is-springing");
+  scroller.classList.add("is-committing");
+  scroller.style.transform = `translate3d(0, ${glide.toFixed(1)}px, 0)`;
+
+  openItem(target.id, {
+    arrival: direction === "next" ? "below" : "above",
+    landAtEnd: target.atEnd,
+  });
 }
 
 /* ---------- Trackpad Wheel & Touch Gestures ---------- */
