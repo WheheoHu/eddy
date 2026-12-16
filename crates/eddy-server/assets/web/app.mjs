@@ -27,7 +27,7 @@ import {
 } from "./format.mjs";
 import {
   DEFAULT_LIST_WIDTH,
-  PULL_THRESHOLD,
+  TOUCH_PULL_THRESHOLD,
   TOUCH_SWIPE_COMMIT,
   clampListWidth,
   computePaneLayout,
@@ -141,6 +141,9 @@ const state = {
   toastTimer: null,
   syncRefreshTimer: null,
   wheelIdleTimer: null,
+  lastScrollTopChangeAt: 0,
+  lastReaderScrollTop: 0,
+  cancelActiveGesture: null,
 };
 
 /* ---------- Preferences & SwitchBar Helpers ---------- */
@@ -1553,6 +1556,10 @@ function setupGestures() {
       endEdgePull(direction, committed);
     },
   });
+  state.cancelActiveGesture = () => {
+    clearTimeout(state.wheelIdleTimer);
+    wheelTracker.cancel();
+  };
 
   ws.addEventListener(
     "wheel",
@@ -1561,6 +1568,7 @@ function setupGestures() {
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && canScrollHorizontallyAt(e.target, e.deltaX)) {
         return;
       }
+      const now = performance.now();
       const scroller = $("reader-scroll");
       const inReader =
         Boolean(state.reader) &&
@@ -1570,6 +1578,7 @@ function setupGestures() {
       const atBottom =
         inReader &&
         scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
+      const settledAtEdge = now - state.lastScrollTopChangeAt >= 280;
       const neighbors = inReader ? getReaderNeighbors() : null;
 
       const claimed = wheelTracker.onWheel({
@@ -1577,11 +1586,12 @@ function setupGestures() {
         deltaY: e.deltaY,
         deltaMode: e.deltaMode,
         ctrlKey: e.ctrlKey,
-        now: performance.now(),
+        now,
         pointerX: e.clientX,
         inReader,
         atTop,
         atBottom,
+        settledAtEdge,
         canPullPrev: Boolean(neighbors),
         canPullNext: Boolean(neighbors),
       });
@@ -1591,7 +1601,7 @@ function setupGestures() {
         clearTimeout(state.wheelIdleTimer);
         state.wheelIdleTimer = setTimeout(() => {
           wheelTracker.onIdle(performance.now());
-        }, 115);
+        }, wheelTracker.idleDelayMs());
       }
     },
     { passive: false }
@@ -1605,6 +1615,7 @@ function setupGestures() {
     (e) => {
       if (hasModalOpen() || e.touches.length !== 1) return;
       const t = e.touches[0];
+      const now = performance.now();
       const scroller = $("reader-scroll");
       const inReader =
         Boolean(state.reader) &&
@@ -1613,11 +1624,14 @@ function setupGestures() {
       touch = {
         startX: t.clientX,
         startY: t.clientY,
-        startTime: performance.now(),
+        startTime: now,
         mode: "undecided", // "undecided" | "swipe" | "pull" | "scroll"
         target: null,
         direction: null,
         distance: 0,
+        maxDistance: 0,
+        retracted: false,
+        canEdgePull: now - state.lastScrollTopChangeAt >= 150,
         inReader,
         atTop: inReader && scroller.scrollTop <= 1,
         atBottom:
@@ -1656,10 +1670,10 @@ function setupGestures() {
           }
         } else {
           const neighbors = touch.inReader ? getReaderNeighbors() : null;
-          if (neighbors && dy > 0 && touch.atTop) {
+          if (touch.canEdgePull && neighbors && dy > 0 && touch.atTop) {
             touch.mode = "pull";
             touch.direction = "previous";
-          } else if (neighbors && dy < 0 && touch.atBottom) {
+          } else if (touch.canEdgePull && neighbors && dy < 0 && touch.atBottom) {
             touch.mode = "pull";
             touch.direction = "next";
           } else {
@@ -1679,8 +1693,14 @@ function setupGestures() {
         e.preventDefault();
         const dist = Math.max(0, touch.direction === "previous" ? dy : -dy);
         touch.distance = dist;
-        const progress = dist / PULL_THRESHOLD;
-        showEdgePull(touch.direction, progress, progress >= 1);
+        if (dist > touch.maxDistance) {
+          touch.maxDistance = dist;
+          touch.retracted = false;
+        } else if (touch.maxDistance - dist >= 14) {
+          touch.retracted = true;
+        }
+        const progress = dist / TOUCH_PULL_THRESHOLD;
+        showEdgePull(touch.direction, progress, progress >= 1 && !touch.retracted);
       }
     },
     { passive: false }
@@ -1701,7 +1721,10 @@ function setupGestures() {
         applyLayout();
       }
     } else if (touch.mode === "pull") {
-      const committed = !cancelled && touch.distance >= PULL_THRESHOLD;
+      const committed =
+        !cancelled &&
+        !touch.retracted &&
+        touch.distance >= TOUCH_PULL_THRESHOLD;
       endEdgePull(touch.direction, committed);
     }
     touch = null;
@@ -2495,10 +2518,19 @@ function wireEvents() {
     $("lightbox-img").removeAttribute("src");
   });
 
-  // Scroll progress tracking
-  $("reader-scroll").addEventListener("scroll", () => scheduleProgressReport(), {
-    passive: true,
-  });
+  // Scroll progress tracking & edge-settle timestamp
+  $("reader-scroll").addEventListener(
+    "scroll",
+    () => {
+      const top = $("reader-scroll").scrollTop;
+      if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
+        state.lastReaderScrollTop = top;
+        state.lastScrollTopChangeAt = performance.now();
+      }
+      scheduleProgressReport();
+    },
+    { passive: true }
+  );
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       flushProgress(true, true).catch(() => {});
@@ -2657,6 +2689,10 @@ function wireEvents() {
     const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
     if (e.key === "Escape") {
+      if (!$("edge-indicator").hidden && state.cancelActiveGesture) {
+        state.cancelActiveGesture();
+        return;
+      }
       if (!$("lightbox").hidden) {
         $("lightbox").hidden = true;
         return;

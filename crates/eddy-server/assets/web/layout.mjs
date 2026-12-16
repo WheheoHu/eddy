@@ -12,9 +12,15 @@ export const SLACK = 16;
 
 export const SWIPE_COMMIT = 90;
 export const TOUCH_SWIPE_COMMIT = 72;
-export const PULL_THRESHOLD = 180;
+export const PULL_THRESHOLD = 260;
+export const TOUCH_PULL_THRESHOLD = 140;
+export const SWIPE_IDLE_MS = 130;
+export const PULL_IDLE_MS = 420;
 export const SINK_DEPTH = 0.06;
 export const PANEL_RADIUS = 8;
+
+const RETRACT_CANCEL_PX = 14;
+const SWIPE_RETRACT_CANCEL_PX = 12;
 
 export const TIER_RANK = {
   narrowest: 0,
@@ -454,11 +460,16 @@ export function createWheelTracker(handlers) {
   let classifyX = 0;
   let classifyY = 0;
   let lastClassifyTime = 0;
+  let startedAtTop = false;
+  let startedAtBottom = false;
 
   let swipeFingers = null;
   let swipeTarget = null;
   let pullDirection = null;
   let distance = 0;
+  let maxDistance = 0;
+  let retracted = false;
+  let inMomentum = false;
   let prevAbsStep = 0;
   let decayCount = 0;
 
@@ -466,10 +477,15 @@ export function createWheelTracker(handlers) {
     mode = "idle";
     classifyX = 0;
     classifyY = 0;
+    startedAtTop = false;
+    startedAtBottom = false;
     swipeFingers = null;
     swipeTarget = null;
     pullDirection = null;
     distance = 0;
+    maxDistance = 0;
+    retracted = false;
+    inMomentum = false;
     prevAbsStep = 0;
     decayCount = 0;
   }
@@ -511,7 +527,7 @@ export function createWheelTracker(handlers) {
       }
 
       if (mode === "passthrough") {
-        if (now - lastEventTime > 140) {
+        if (now - lastEventTime > 160) {
           resetGesture();
         } else {
           lastEventTime = now;
@@ -522,9 +538,14 @@ export function createWheelTracker(handlers) {
       const rightward = -dx;
 
       if (mode === "idle") {
-        if (now - lastClassifyTime > 140) {
+        const freshBurst =
+          (classifyX === 0 && classifyY === 0) || now - lastClassifyTime > 160;
+        if (freshBurst) {
           classifyX = 0;
           classifyY = 0;
+          const settled = ev.settledAtEdge !== false;
+          startedAtTop = Boolean(ev.inReader && ev.atTop && settled);
+          startedAtBottom = Boolean(ev.inReader && ev.atBottom && settled);
         }
         lastClassifyTime = now;
         lastEventTime = now;
@@ -548,18 +569,25 @@ export function createWheelTracker(handlers) {
           swipeFingers = fingers;
           swipeTarget = target;
           distance = Math.abs(classifyX);
+          maxDistance = distance;
+          retracted = false;
+          inMomentum = false;
           prevAbsStep = Math.abs(rightward);
           decayCount = 0;
           if (handlers.onSwipeMove) handlers.onSwipeMove(target, distance);
           return true;
         }
 
-        // Vertical dominant: check reader top/bottom edge pull.
+        // Vertical dominant: only start an edge pull if the burst began
+        // already settled at the edge (scrolling into the bottom never pulls).
         if (ev.inReader) {
-          if (dy < 0 && ev.atTop && ev.canPullPrev) {
+          if (dy < 0 && startedAtTop && ev.atTop && ev.canPullPrev) {
             mode = "pull";
             pullDirection = "previous";
             distance = Math.abs(dy);
+            maxDistance = distance;
+            retracted = false;
+            inMomentum = false;
             prevAbsStep = Math.abs(dy);
             decayCount = 0;
             const progress = distance / PULL_THRESHOLD;
@@ -568,14 +596,18 @@ export function createWheelTracker(handlers) {
                 direction: pullDirection,
                 progress,
                 armed: progress >= 1,
+                retracted: false,
               });
             }
             return true;
           }
-          if (dy > 0 && ev.atBottom && ev.canPullNext) {
+          if (dy > 0 && startedAtBottom && ev.atBottom && ev.canPullNext) {
             mode = "pull";
             pullDirection = "next";
             distance = Math.abs(dy);
+            maxDistance = distance;
+            retracted = false;
+            inMomentum = false;
             prevAbsStep = Math.abs(dy);
             decayCount = 0;
             const progress = distance / PULL_THRESHOLD;
@@ -584,6 +616,7 @@ export function createWheelTracker(handlers) {
                 direction: pullDirection,
                 progress,
                 armed: progress >= 1,
+                retracted: false,
               });
             }
             return true;
@@ -598,71 +631,119 @@ export function createWheelTracker(handlers) {
 
       if (mode === "swipe") {
         const step = swipeFingers === "right" ? rightward : -rightward;
-        distance += step;
-        if (distance <= 0) {
-          const tgt = swipeTarget;
-          resetGesture();
-          if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, false);
-          return false;
-        }
-
-        const absStep = Math.abs(step);
-        if (absStep > 0 && prevAbsStep > 0 && absStep < prevAbsStep * 0.9) {
-          decayCount++;
-        } else if (absStep > prevAbsStep * 1.05) {
+        if (step < 0) {
+          distance += step;
+          inMomentum = false;
           decayCount = 0;
+          if (distance <= 0) {
+            const tgt = swipeTarget;
+            resetGesture();
+            if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, false);
+            return false;
+          }
+          if (maxDistance - distance >= SWIPE_RETRACT_CANCEL_PX) {
+            retracted = true;
+          }
+        } else if (step > 0) {
+          if (prevAbsStep > 0 && step < prevAbsStep * 0.95) {
+            decayCount++;
+          } else if (step > prevAbsStep * 1.08 + 2) {
+            decayCount = 0;
+            inMomentum = false;
+          }
+          if (decayCount >= 2 && distance < swipeTarget.commit) {
+            inMomentum = true;
+          }
+          if (!inMomentum) {
+            distance += step;
+            if (distance > maxDistance) {
+              maxDistance = distance;
+              retracted = false;
+            }
+          }
         }
-        prevAbsStep = absStep;
+        prevAbsStep = Math.abs(step);
 
         if (handlers.onSwipeMove) handlers.onSwipeMove(swipeTarget, distance);
 
         if (
+          !retracted &&
           distance >= swipeTarget.commit &&
           (decayCount >= 3 || distance >= swipeTarget.travel * 0.94)
         ) {
           const tgt = swipeTarget;
           enterAbsorbing(now, mag);
           if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, true);
+        } else if (inMomentum && decayCount >= 3 && distance < swipeTarget.commit) {
+          const tgt = swipeTarget;
+          enterAbsorbing(now, mag);
+          if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, false);
         }
         return true;
       }
 
       if (mode === "pull") {
         const step = pullDirection === "next" ? dy : -dy;
-        distance += step;
-        if (distance <= 0) {
-          const dir = pullDirection;
-          resetGesture();
-          if (handlers.onPullEnd) handlers.onPullEnd(dir, false);
-          return false;
-        }
-
-        const absStep = Math.abs(step);
-        if (absStep > 0 && prevAbsStep > 0 && absStep < prevAbsStep * 0.9) {
-          decayCount++;
-        } else if (absStep > prevAbsStep * 1.05) {
+        if (step < 0) {
+          distance = Math.max(0, distance + step);
+          inMomentum = false;
           decayCount = 0;
+          if (distance <= 0) {
+            const dir = pullDirection;
+            resetGesture();
+            if (handlers.onPullEnd) handlers.onPullEnd(dir, false);
+            return false;
+          }
+          if (maxDistance - distance >= RETRACT_CANCEL_PX) {
+            retracted = true;
+          }
+        } else if (step > 0) {
+          if (prevAbsStep > 0 && step < prevAbsStep * 0.95) {
+            decayCount++;
+          } else if (step > prevAbsStep * 1.12 + 2) {
+            decayCount = 0;
+            inMomentum = false;
+          }
+          if (decayCount >= 2) {
+            inMomentum = true;
+          }
+          if (!inMomentum) {
+            distance += step;
+            if (distance > maxDistance) {
+              maxDistance = distance;
+              retracted = false;
+            }
+          }
         }
-        prevAbsStep = absStep;
+        prevAbsStep = Math.abs(step);
+
+        // If momentum began before reaching the threshold, fingers lifted
+        // short: spring back immediately and absorb the rest of the inertia.
+        if (inMomentum && decayCount >= 3 && distance < PULL_THRESHOLD) {
+          const dir = pullDirection;
+          enterAbsorbing(now, mag);
+          if (handlers.onPullEnd) handlers.onPullEnd(dir, false);
+          return true;
+        }
 
         const progress = distance / PULL_THRESHOLD;
+        const armed = progress >= 1 && !retracted;
         if (handlers.onPullMove) {
           handlers.onPullMove({
             direction: pullDirection,
             progress,
-            armed: progress >= 1,
+            armed,
+            retracted,
           });
-        }
-
-        if (progress >= 1 && decayCount >= 3) {
-          const dir = pullDirection;
-          enterAbsorbing(now, mag);
-          if (handlers.onPullEnd) handlers.onPullEnd(dir, true);
         }
         return true;
       }
 
       return false;
+    },
+
+    idleDelayMs() {
+      return mode === "pull" ? PULL_IDLE_MS : SWIPE_IDLE_MS;
     },
 
     onIdle(now) {
@@ -672,12 +753,12 @@ export function createWheelTracker(handlers) {
       }
       if (mode === "swipe") {
         const tgt = swipeTarget;
-        const committed = distance >= tgt.commit;
+        const committed = !retracted && distance >= tgt.commit;
         resetGesture();
         if (handlers.onSwipeEnd) handlers.onSwipeEnd(tgt, committed);
       } else if (mode === "pull") {
         const dir = pullDirection;
-        const committed = distance >= PULL_THRESHOLD;
+        const committed = !retracted && distance >= PULL_THRESHOLD;
         resetGesture();
         if (handlers.onPullEnd) handlers.onPullEnd(dir, committed);
       } else if (mode === "passthrough") {

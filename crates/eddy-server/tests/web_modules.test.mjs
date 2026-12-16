@@ -361,23 +361,111 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
     "normal middle-of-article scroll passes through"
   );
 
-  // After idle gap, pulling down at bottom of article claims and commits at 180px
+  // After idle gap, scrolling INTO the bottom mid-gesture (atBottom false -> true)
+  // or while not settled at edge must NEVER trigger an edge pull.
   tracker.onIdle(520);
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 80, now: 550, inReader: true, atBottom: true, canPullNext: true }),
-    true,
-    "claims bottom edge pull"
+    tracker.onWheel({ deltaX: 0, deltaY: 5, now: 550, inReader: true, atBottom: false, settledAtEdge: true, canPullNext: true }),
+    false,
+    "frame 1 before bottom stays unclaimed"
   );
   assertEq(
-    tracker.onWheel({ deltaX: 0, deltaY: 110, now: 566, inReader: true, atBottom: true, canPullNext: true }),
-    true,
-    "arms bottom edge pull"
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 566, inReader: true, atBottom: true, settledAtEdge: true, canPullNext: true }),
+    false,
+    "frame 2 arriving at bottom during same burst never starts pull"
   );
-  assert(pulls[pulls.length - 1].armed === true, "edge pull armed at >= 180px");
-  tracker.onIdle(700);
-  assertEq(pullEnds.length, 1, "edge pull ended on idle");
-  assertEq(pullEnds[0].committed, true, "edge pull committed");
-  assertEq(pullEnds[0].dir, "next", "edge pull direction next");
+  tracker.onIdle(760);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 800, inReader: true, atBottom: true, settledAtEdge: false, canPullNext: true }),
+    false,
+    "unsettled at bottom (just finished scrolling) never starts pull"
+  );
+
+  // Light flick at bottom + long decaying momentum tail (> 340px total) must NOT coast into flip!
+  tracker.onIdle(1000);
+  pulls = [];
+  pullEnds = [];
+  const flickFrames = [70, 65, 55, 45, 38, 30, 24, 18];
+  flickFrames.forEach((dy, i) => {
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 1100 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
+  });
+  tracker.onIdle(1650);
+  assertEq(pullEnds.length, 1, "light flick + momentum ends cleanly once");
+  assertEq(pullEnds[0].committed, false, "light flick + momentum never commits page flip");
+
+  // Pull past 260px, decelerate to stop (must NOT auto-commit!), then retract -18px -> cancels!
+  pulls = [];
+  pullEnds = [];
+  const pullAndStop = [90, 95, 95, 60, 40, 15];
+  pullAndStop.forEach((dy, i) => {
+    assertEq(
+      tracker.onWheel({
+        deltaX: 0,
+        deltaY: dy,
+        now: 1800 + i * 16,
+        inReader: true,
+        atBottom: true,
+        settledAtEdge: true,
+        canPullNext: true,
+      }),
+      true,
+      `pull frame ${i} claimed`
+    );
+  });
+  assertEq(pullEnds.length, 0, "decelerating to stop at bottom never auto-commits mid-gesture");
+  assertEq(pulls[pulls.length - 1].armed, true, "armed after pulling past 260px");
+  assertEq(tracker.idleDelayMs(), 420, "pull uses 420ms settle window");
+  // Ease fingers back by 18px -> disarms and cancels on idle
+  assertEq(
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: -18,
+      now: 1920,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    }),
+    true,
+    "retraction tracked"
+  );
+  assertEq(pulls[pulls.length - 1].armed, false, "retraction disarms pull");
+  assertEq(pulls[pulls.length - 1].retracted, true, "retraction flag set");
+  tracker.onIdle(2400);
+  assertEq(pullEnds.length, 1, "retracted pull ends on idle");
+  assertEq(pullEnds[0].committed, false, "retracted pull cancels cleanly");
+
+  // Deliberate settled pull past 260px without retraction commits cleanly on release
+  pulls = [];
+  pullEnds = [];
+  [95, 100, 95].forEach((dy, i) => {
+    assertEq(
+      tracker.onWheel({
+        deltaX: 0,
+        deltaY: dy,
+        now: 2600 + i * 16,
+        inReader: true,
+        atBottom: true,
+        settledAtEdge: true,
+        canPullNext: true,
+      }),
+      true,
+      `deliberate pull frame ${i}`
+    );
+  });
+  assertEq(pulls[pulls.length - 1].armed, true, "deliberate pull armed at >= 260px");
+  tracker.onIdle(3100);
+  assertEq(pullEnds.length, 1, "deliberate pull commits on idle");
+  assertEq(pullEnds[0].committed, true, "deliberate pull committed");
+  assertEq(pullEnds[0].dir, "next", "deliberate pull direction next");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");
