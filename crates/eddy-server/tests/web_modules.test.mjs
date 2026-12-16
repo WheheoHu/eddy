@@ -1,0 +1,510 @@
+import {
+  STYLE,
+  domPointFromUtf16Offset,
+  parseTranslatedRuns,
+  renderBlocksHtml,
+  renderRunsHtml,
+  sanitizeHref,
+  sliceCodeHighlights,
+  utf16OffsetFromDomPoint,
+} from "../assets/web/doc-render.mjs";
+import {
+  ago,
+  defaultDeviceName,
+  escapeHtml,
+  hostOf,
+  readingMinutes,
+} from "../assets/web/format.mjs";
+import {
+  computePaneLayout,
+  createWheelTracker,
+  edgePullTravel,
+  fitTier,
+  resolveSwipeTarget,
+  tierAt,
+} from "../assets/web/layout.mjs";
+import { renderMathToHtml } from "../assets/web/math.mjs";
+
+function assert(cond, msg) {
+  if (!cond) throw new Error("Assertion failed: " + msg);
+}
+
+function assertEq(actual, expected, msg) {
+  if (actual !== expected) {
+    throw new Error(
+      `Assertion failed (${msg}):\n  expected: ${JSON.stringify(expected)}\n  actual:   ${JSON.stringify(actual)}`
+    );
+  }
+}
+
+// 1. Format helpers
+assertEq(escapeHtml(`<a href="x">&'`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;", "escapeHtml");
+assertEq(hostOf("https://www.example.com/a/b"), "example.com", "hostOf");
+assertEq(readingMinutes(1600), "2 min read", "readingMinutes");
+assertEq(ago(1000, 1000 + 120_000), "2m ago", "ago minutes");
+assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605").includes("Safari"), "device name");
+
+// 2. UTF-16 code highlight slicing (including surrogate pair emoji and CJK)
+{
+  // "fn " (3) + "🚀" (2 UTF-16 code units!) + " 你好" (3)
+  const code = "fn 🚀 你好";
+  const html = sliceCodeHighlights(code, [
+    { start: 0, end: 2, class: "keyword" },
+    { start: 3, end: 5, class: "string" },
+    { start: 6, end: 8, class: "comment" },
+  ]);
+  assertEq(
+    html,
+    `<span class="tok-keyword">fn</span> <span class="tok-string">🚀</span> <span class="tok-comment">你好</span>`,
+    "UTF-16 code highlight slicing"
+  );
+  // Escapes HTML and ignores unknown token classes
+  const xss = sliceCodeHighlights("<script>", [{ start: 0, end: 8, class: "evil\" onerror=1" }]);
+  assertEq(xss, "&lt;script&gt;", "code highlight XSS escape");
+}
+
+// 3. Inline runs, bitflags, link sanitization & math UTF-16 atom marker
+{
+  assertEq(sanitizeHref("javascript:alert(1)"), null, "reject javascript:");
+  assertEq(sanitizeHref("data:text/html,<svg>"), null, "reject data:");
+  assertEq(sanitizeHref("epub://abc/ch2.xhtml"), "epub://abc/ch2.xhtml", "allow epub://");
+  assertEq(sanitizeHref("https://eddy.example/a"), "https://eddy.example/a", "allow https://");
+
+  const runsHtml = renderRunsHtml([
+    { text: "Bold", style: STYLE.BOLD | STYLE.ITALIC, link: null, math: false },
+    { text: "x^2", style: 0, link: null, math: true },
+    { text: "Chapter 2", style: 0, link: "epub://blob/c2.xhtml", math: false },
+    { text: "Bad", style: 0, link: "javascript:alert(1)", math: false },
+  ]);
+  assert(runsHtml.includes("<em><strong>Bold</strong></em>"), "bold+italic flags");
+  assert(runsHtml.includes('data-utf16-len="1"'), "inline math carries atomic UTF-16 len=1");
+  assert(runsHtml.includes('data-epub-link="epub://blob/c2.xhtml"'), "epub link attribute");
+  assert(!runsHtml.includes("javascript:"), "javascript link stripped");
+}
+
+// 4. LaTeX -> MathML rendering & safety
+{
+  const frac = renderMathToHtml("\\frac{\\alpha + 1}{\\sqrt{x_i^2}}", true);
+  assert(frac.includes('<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">'), "display math root");
+  assert(frac.includes("<mfrac>"), "fraction");
+  assert(frac.includes("<msqrt>"), "sqrt");
+  assert(frac.includes("<msubsup>"), "sub+sup");
+  assert(frac.includes("\u03B1"), "alpha greek symbol");
+
+  const mat = renderMathToHtml("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}", true);
+  assert(mat.includes("<mtable>") && mat.includes("<mtr>") && mat.includes("<mtd>"), "matrix table");
+
+  const xssMath = renderMathToHtml("\\text{<img src=x onerror=alert(1)>}", false);
+  assert(!xssMath.includes("<img"), "math XSS escaped");
+  assert(xssMath.includes("&lt;img"), "math text escaped");
+}
+
+// 5. Translated runs & full block rendering (tables, quotes, bilingual)
+{
+  const parsed = parseTranslatedRuns("能量公式 $E = mc^2$ 和 \\$5");
+  assertEq(parsed.length, 3, "translated runs split");
+  assertEq(parsed[1].math, true, "middle run is math");
+  assertEq(parsed[1].text, "E = mc^2", "math tex extracted");
+  assert(parsed[2].text.includes("$5"), "escaped dollar preserved");
+
+  const html = renderBlocksHtml(
+    [
+      {
+        id: "b1",
+        quote_depth: 1,
+        kind: { type: "paragraph", runs: [{ text: "Hello", style: 0, link: null, math: false }] },
+      },
+      {
+        id: "b2",
+        quote_depth: 0,
+        kind: {
+          type: "table",
+          rows: [
+            {
+              cells: [
+                { header: true, colspan: 1, rowspan: 1, runs: [{ text: "Col", style: 0, link: null, math: false }] },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: "b3",
+        quote_depth: 0,
+        kind: {
+          type: "image",
+          src: "https://cdn.example/a.png",
+          alt: "Pic",
+          width: 400,
+          height: 300,
+          caption: [{ text: "Figure 1", style: 0, link: null, math: false }],
+        },
+      },
+    ],
+    {
+      showTranslation: true,
+      segments: {
+        b1: "你好 $x$",
+        "b2#r0c0": "列",
+        "b3#caption": "图 1",
+      },
+    }
+  );
+  assert(html.includes('data-quote-depth="1"'), "quote depth attr");
+  assert(html.includes("block-translation") && html.includes("你好"), "paragraph bilingual translation");
+  assert(html.includes("<th>Col<div class=\"block-translation\">列</div></th>"), "table cell bilingual translation");
+  assert(html.includes("/api/image?u=https%3A%2F%2Fcdn.example%2Fa.png"), "proxied image url");
+  assert(html.includes("图 1"), "caption bilingual translation");
+}
+
+// 6. UTF-16 offset round-trip on mock DOM tree with atomic inline math
+{
+  const textA = { nodeType: 3, nodeValue: "AB" };
+  const mathInner = { nodeType: 3, nodeValue: "alpha+beta" };
+  const mathSpan = {
+    nodeType: 1,
+    childNodes: [mathInner],
+    getAttribute: (k) => (k === "data-utf16-len" ? "1" : null),
+    contains: (n) => n === mathSpan || n === mathInner,
+  };
+  const textB = { nodeType: 3, nodeValue: "CD" };
+  const trNode = { nodeType: 3, nodeValue: "IGNORED" };
+  const trEl = {
+    nodeType: 1,
+    classList: { contains: (c) => c === "block-translation" },
+    childNodes: [trNode],
+    getAttribute: () => null,
+    contains: (n) => n === trEl || n === trNode,
+  };
+  const blockEl = {
+    nodeType: 1,
+    childNodes: [textA, mathSpan, textB, trEl],
+    querySelector: () => null,
+    getAttribute: () => null,
+  };
+
+  // Layout text is "AB\uFFFCCD": offset of 'D' in textB (index 1) = 2 + 1 + 1 = 4
+  assertEq(utf16OffsetFromDomPoint(blockEl, textB, 1), 4, "UTF-16 offset counts math as 1");
+  const pt = domPointFromUtf16Offset(blockEl, 4);
+  assertEq(pt.node, textB, "domPointFromUtf16Offset finds textB");
+  assertEq(pt.offset, 1, "domPointFromUtf16Offset restores offset 1");
+}
+
+// 7. Translation-only readingMode in doc-render.mjs
+{
+  const html = renderBlocksHtml(
+    [
+      {
+        id: "p1",
+        quote_depth: 0,
+        kind: { type: "paragraph", runs: [{ text: "Original", style: 0, link: null, math: false }] },
+      },
+      {
+        id: "t1",
+        quote_depth: 0,
+        kind: {
+          type: "table",
+          rows: [
+            {
+              cells: [
+                { header: true, colspan: 1, rowspan: 1, runs: [{ text: "Head", style: 0, link: null, math: false }] },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+    {
+      readingMode: "translation",
+      segments: { p1: "译文", "t1#r0c0": "表头" },
+    }
+  );
+  assert(html.includes('class="doc-block doc-paragraph has-translation"'), "paragraph has-translation");
+  assert(html.includes('<th class="has-translation"><span class="cell-original">Head</span><div class="block-translation">表头</div></th>'), "table cell translation wrapper");
+}
+
+// 8. Four-tier PaneLayout, hysteresis, sinking & sliding geometry
+{
+  // Tier thresholds + 16px hysteresis slack
+  assertEq(tierAt(1180, "medium"), "wide", "enters wide at 1180");
+  assertEq(tierAt(1179, "medium"), "medium", "stays medium below 1180 when growing");
+  assertEq(tierAt(1164, "wide"), "wide", "keeps wide down to 1164 (16px slack)");
+  assertEq(tierAt(1163, "wide"), "medium", "drops to medium at 1163");
+  assertEq(tierAt(940, "narrow"), "medium", "enters medium at 940");
+  assertEq(tierAt(700, "narrowest"), "narrow", "enters narrow at 700");
+  assertEq(tierAt(684, "narrow"), "narrow", "keeps narrow down to 684");
+  assertEq(tierAt(683, "narrow"), "narrowest", "drops to narrowest at 683");
+
+  // fitTier rules
+  assertEq(fitTier("wide", "narrow", "list", true), "reader", "wide->narrow keeps reader when open");
+  assertEq(fitTier("wide", "narrow", "list", false), "list", "wide->narrow shows list when nothing open");
+  assertEq(fitTier("narrow", "medium", "sidebar", true), "list", "narrow->medium clears sidebar to list");
+
+  // Wide tier at rest and mid-drag
+  const wideOpen = computePaneLayout({ tier: "wide", place: "list", sidebarOpen: true, canRead: true, listWidth: 360, viewportWidth: 1400 });
+  assertEq(wideOpen.sidebar.x, 0, "wide open sidebar x");
+  assertEq(wideOpen.list.x, 240, "wide open list x");
+  assertEq(wideOpen.reader.left, 600, "wide open reader left");
+  assertEq(wideOpen.leading, "sidebar", "wide open leading");
+
+  const wideClosed = computePaneLayout({ tier: "wide", place: "list", sidebarOpen: false, canRead: true, listWidth: 360, viewportWidth: 1400 });
+  assertEq(wideClosed.sidebar.x, -241, "wide closed sidebar x");
+  assertEq(wideClosed.list.x, 0, "wide closed list x");
+  assertEq(wideClosed.reader.left, 360, "wide closed reader left");
+  assertEq(wideClosed.leading, "list", "wide closed leading");
+
+  const wideMid = computePaneLayout(
+    { tier: "wide", place: "list", sidebarOpen: true, canRead: true, listWidth: 360, viewportWidth: 1400 },
+    { kind: "wide-sidebar", sidebarOpen: false, distance: 120 }
+  );
+  assertEq(wideMid.list.x, 120, "wide mid-drag list x");
+  assertEq(wideMid.reader.left, 480, "wide mid-drag reader left");
+
+  // Medium tier: sidebar slides over reader while reader sinks (0.94 scale, 8px radius, scrim=1)
+  const medList = computePaneLayout({ tier: "medium", place: "list", canRead: true, listWidth: 360, viewportWidth: 1020 });
+  assertEq(medList.list.x, 0, "medium list at rest");
+  assertEq(medList.reader.scale, 1, "medium reader unsunk at list");
+  assertEq(medList.dismissal, null, "medium no dismissal at list");
+
+  const medSide = computePaneLayout({ tier: "medium", place: "sidebar", canRead: true, listWidth: 360, viewportWidth: 1020 });
+  assertEq(medSide.sidebar.x, 0, "medium sidebar open x");
+  assertEq(medSide.list.x, 240, "medium list pushed by 240");
+  assertEq(medSide.reader.scale, 0.94, "medium reader sinks to 0.94");
+  assertEq(medSide.reader.radius, 8, "medium reader radius 8");
+  assertEq(medSide.reader.scrim, 1, "medium reader scrim 1");
+  assertEq(medSide.dismissal, "list", "medium dismissal -> list");
+
+  const medMid = computePaneLayout(
+    { tier: "medium", place: "list", canRead: true, listWidth: 360, viewportWidth: 1020 },
+    { kind: "place", place: "sidebar", distance: 120 }
+  );
+  assertEq(medMid.reader.scale, 0.97, "medium mid-drag reader scale 0.97");
+  assertEq(medMid.reader.scrim, 0.5, "medium mid-drag reader scrim 0.5");
+
+  // Narrow tier: sidebar + list move together (600px) over sinking reader
+  const narList = computePaneLayout({ tier: "narrow", place: "list", canRead: true, listWidth: 420, viewportWidth: 820 });
+  assertEq(narList.sidebar.x, 0, "narrow sidebar x");
+  assertEq(narList.list.x, 240, "narrow list x beside sidebar");
+  assertEq(narList.list.width, 360, "narrow clamps list width to 360");
+  assertEq(narList.reader.scale, 0.94, "narrow reader sunk behind sidebar+list");
+  assertEq(narList.listLeadsOn, true, "narrow list click leads on to reader");
+  assertEq(narList.dismissal, "reader", "narrow dismissal -> reader");
+
+  // Narrowest tier (phone): sidebar pushes & sinks list, reader hidden behind sunk list
+  const phoneSide = computePaneLayout({ tier: "narrowest", place: "sidebar", canRead: true, viewportWidth: 390 });
+  assertEq(phoneSide.sidebar.x, 0, "narrowest sidebar x");
+  assertEq(phoneSide.list.x, 240, "narrowest list pushed by 240");
+  assertEq(phoneSide.list.scale, 0.94, "narrowest list sinks to 0.94");
+  assertEq(phoneSide.reader.opacity, 0, "narrowest reader hidden behind sunk list");
+  assertEq(phoneSide.dismissal, "list", "narrowest sidebar dismissal -> list");
+
+  const phoneReader = computePaneLayout({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 });
+  assertEq(phoneReader.list.x, -391, "narrowest list off left edge");
+  assertEq(phoneReader.reader.scale, 1, "narrowest reader full scale");
+  assertEq(phoneReader.leading, "reader", "narrowest reader leads");
+
+  // Swipe targets across tiers
+  assertEq(resolveSwipeTarget({ tier: "medium", place: "list", canRead: true, listWidth: 360 }, "right", 100)?.place, "sidebar", "medium swipe right opens sidebar");
+  assertEq(resolveSwipeTarget({ tier: "medium", place: "sidebar", canRead: true, listWidth: 360 }, "left", 100)?.place, "list", "medium swipe left closes sidebar");
+  assertEq(resolveSwipeTarget({ tier: "narrow", place: "reader", canRead: true, listWidth: 360 }, "right", 400)?.place, "list", "narrow swipe right pulls sidebar+list");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "list", "narrowest reader -> list");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "sidebar", "narrowest list -> sidebar");
+  assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "left", 100)?.place, "reader", "narrowest list -> reader");
+  assert(edgePullTravel(1) === 116 && edgePullTravel(2) > 116 && edgePullTravel(2) < 164, "edgePullTravel rubber-band");
+}
+
+// 9. Trackpad wheel classifier, momentum absorption & vertical edge pull
+{
+  let moves = [];
+  let ends = [];
+  let pulls = [];
+  let pullEnds = [];
+  const tracker = createWheelTracker({
+    getSwipeTarget(fingers) {
+      return fingers === "right"
+        ? { kind: "place", place: "sidebar", travel: 240, commit: 90 }
+        : null;
+    },
+    onSwipeMove(target, dist) {
+      moves.push(dist);
+    },
+    onSwipeEnd(target, committed) {
+      ends.push({ place: target.place, committed });
+    },
+    onPullMove(info) {
+      pulls.push(info);
+    },
+    onPullEnd(dir, committed) {
+      pullEnds.push({ dir, committed });
+    },
+  });
+
+  // Two-finger swipe right (deltaX < 0) commits past 90px after 4 strictly decaying momentum steps
+  assertEq(tracker.onWheel({ deltaX: -35, deltaY: 0, now: 100 }), true, "claims horizontal swipe");
+  assertEq(tracker.onWheel({ deltaX: -45, deltaY: 0, now: 116 }), true, "tracks horizontal swipe");
+  assertEq(tracker.onWheel({ deltaX: -30, deltaY: 0, now: 132 }), true, "decay 1");
+  assertEq(tracker.onWheel({ deltaX: -20, deltaY: 0, now: 148 }), true, "decay 2");
+  assertEq(tracker.onWheel({ deltaX: -12, deltaY: 0, now: 164 }), true, "decay 3");
+  assertEq(tracker.onWheel({ deltaX: -8, deltaY: 0, now: 180 }), true, "decay 4 commits");
+  assertEq(ends.length, 1, "committed once");
+  assertEq(ends[0].committed, true, "swipe committed");
+
+  // Trailing momentum events (< 95ms apart, decaying) are absorbed without starting a second swipe
+  assertEq(tracker.onWheel({ deltaX: -5, deltaY: 0, now: 196 }), true, "absorbs momentum 1");
+  assertEq(tracker.onWheel({ deltaX: -3, deltaY: 0, now: 212 }), true, "absorbs momentum 2");
+  assertEq(ends.length, 1, "still only 1 commit during momentum");
+
+  // After > 95ms idle gap, a new vertical scroll inside article passes through untouched
+  tracker.onIdle(340);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 30, now: 370, inReader: true, atBottom: false, canPullNext: true }),
+    false,
+    "normal middle-of-article scroll passes through"
+  );
+
+  // 1. Mid-scroll arrival at bottom (atBottom false -> true) or unsettled at bottom never pulls
+  tracker.onIdle(550);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 5, now: 580, inReader: true, atBottom: false, settledAtEdge: true, canPullNext: true }),
+    false,
+    "frame 1 before bottom stays unclaimed"
+  );
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 596, inReader: true, atBottom: true, settledAtEdge: true, canPullNext: true }),
+    false,
+    "frame 2 arriving at bottom during same burst never starts pull"
+  );
+  tracker.onIdle(790);
+  assertEq(
+    tracker.onWheel({ deltaX: 0, deltaY: 90, now: 820, inReader: true, atBottom: true, settledAtEdge: false, canPullNext: true }),
+    false,
+    "unsettled at bottom (just finished scrolling) never starts pull"
+  );
+
+  // 2. Slow wobbling human drag (5-11px/frame with 3-frame downward wobbles) tracks 1:1 and commits!
+  tracker.onIdle(1020);
+  pulls = [];
+  pullEnds = [];
+  const slowDrag = [8, 7, 6, 7, 8, 7, 6, 5, 7, 8, 9, 8, 7, 8, 9, 10, 9, 8, 9, 10, 11, 10, 9, 8];
+  slowDrag.forEach((dy, i) => {
+    const claimed = tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 1100 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
+    if (i > 0) assertEq(claimed, true, `slow drag frame ${i} stays claimed`);
+  });
+  assertEq(pullEnds.length, 0, "slow drag never aborts mid-gesture");
+  assertEq(pulls[pulls.length - 1].armed, true, "slow drag reaches armed >= 180px");
+  tracker.onIdle(2000);
+  assertEq(pullEnds.length, 1, "slow drag finishes on idle");
+  assertEq(pullEnds[0].committed, true, "slow drag commits cleanly");
+
+  // 3. Normal steady drag (12-16px/frame) reaches armed >= 180px and commits!
+  pulls = [];
+  pullEnds = [];
+  const normalDrag = [16, 15, 13, 15, 14, 12, 14, 15, 14, 13, 15, 14, 13, 12];
+  normalDrag.forEach((dy, i) => {
+    assertEq(
+      tracker.onWheel({
+        deltaX: 0,
+        deltaY: dy,
+        now: 2200 + i * 16,
+        inReader: true,
+        atBottom: true,
+        settledAtEdge: true,
+        canPullNext: true,
+      }),
+      true,
+      `normal drag frame ${i} claimed`
+    );
+  });
+  assertEq(pulls[pulls.length - 1].armed, true, "normal drag armed at >= 180px");
+  tracker.onIdle(2950);
+  assertEq(pullEnds.length, 1, "normal drag finishes on idle");
+  assertEq(pullEnds[0].committed, true, "normal drag commits cleanly");
+
+  // 4. Short fast tap-flick (81px) + long decaying OS momentum tail stays < 180px and cancels!
+  pulls = [];
+  pullEnds = [];
+  const flickFrames = [45, 36, 29, 23, 19, 15, 12, 10, 8, 6, 5];
+  flickFrames.forEach((dy, i) => {
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 3100 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
+  });
+  tracker.onIdle(3800);
+  assertEq(pullEnds.length, 1, "short flick + momentum ends cleanly once");
+  assertEq(pullEnds[0].committed, false, "short flick + damped momentum tail never commits");
+
+  // 5. Drag past 180px, decelerate to stop, then retract -14px -> cancels!
+  pulls = [];
+  pullEnds = [];
+  const pullAndStop = [40, 50, 55, 35, 20, 10, 4];
+  pullAndStop.forEach((dy, i) => {
+    assertEq(
+      tracker.onWheel({
+        deltaX: 0,
+        deltaY: dy,
+        now: 4000 + i * 16,
+        inReader: true,
+        atBottom: true,
+        settledAtEdge: true,
+        canPullNext: true,
+      }),
+      true,
+      `pull-and-stop frame ${i} claimed`
+    );
+  });
+  assertEq(pullEnds.length, 0, "decelerating to stop never auto-commits mid-gesture");
+  assertEq(pulls[pulls.length - 1].armed, true, "armed after pulling past 180px");
+  assertEq(tracker.idleDelayMs(), 480, "pull uses 480ms settle window");
+  assertEq(
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: -14,
+      now: 4160,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    }),
+    true,
+    "retraction tracked"
+  );
+  assertEq(pulls[pulls.length - 1].armed, false, "retraction disarms pull");
+  assertEq(pulls[pulls.length - 1].retracted, true, "retraction flag set");
+  tracker.onIdle(4700);
+  assertEq(pullEnds.length, 1, "retracted pull ends on idle");
+  assertEq(pullEnds[0].committed, false, "retracted pull cancels cleanly");
+
+  // 6. Brisk swipe past 180px + OS lift decay commits immediately and absorbs tail
+  pulls = [];
+  pullEnds = [];
+  [55, 65, 70, 50, 38, 28, 20, 14].forEach((dy, i) => {
+    tracker.onWheel({
+      deltaX: 0,
+      deltaY: dy,
+      now: 5000 + i * 16,
+      inReader: true,
+      atBottom: true,
+      settledAtEdge: true,
+      canPullNext: true,
+    });
+  });
+  assertEq(pullEnds.length, 1, "brisk swipe commits after lift decay");
+  assertEq(pullEnds[0].committed, true, "brisk swipe committed");
+  assertEq(pullEnds[0].dir, "next", "brisk swipe direction next");
+}
+
+if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");

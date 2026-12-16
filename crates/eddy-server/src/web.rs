@@ -1,0 +1,866 @@
+//! The built-in web reader at `/`: a paired-device browser client backed
+//! directly by the server's `Engine` and `eddy-control`.
+//!
+//! A signed-in browser is stored as a normal paired device in `devices`, with
+//! its bearer token kept in an `HttpOnly`, `SameSite=Strict` cookie
+//! (`eddy_web`). Every state-changing request must also carry the `x-eddy-web`
+//! header to prevent cross-site request forgery. Revoking the device from
+//! `/admin` or the CLI immediately invalidates its cookie and closes any live
+//! `/api/ws` socket.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use eddy_control::dto::ItemDto;
+use eddy_control::{ControlError, Request as ControlRequest};
+use eddy_core::{EngineError, ItemFilter, ItemQuery, sanitize_filename};
+use eddy_model::ids::{new_local_id, sha256_hex};
+use eddy_model::{ContentOrigin, Document, PDF_MIME};
+use eddy_sync::AccountInfo;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::{ApiError, AppState, secrets};
+
+const PAGE: &str = include_str!("../assets/web/index.html");
+const ASSET_CSS: &str = include_str!("../assets/web/web.css");
+const ASSET_FORMAT: &str = include_str!("../assets/web/format.mjs");
+const ASSET_MATH: &str = include_str!("../assets/web/math.mjs");
+const ASSET_DOC_RENDER: &str = include_str!("../assets/web/doc-render.mjs");
+const ASSET_LAYOUT: &str = include_str!("../assets/web/layout.mjs");
+const ASSET_API: &str = include_str!("../assets/web/api.mjs");
+const ASSET_APP: &str = include_str!("../assets/web/app.mjs");
+const ASSET_ICON_32: &[u8] = include_bytes!("../assets/admin/icon-32.png");
+const ASSET_ICON_128: &[u8] = include_bytes!("../assets/admin/icon-128.png");
+
+const COOKIE: &str = "eddy_web";
+/// Header every state-changing web API request must carry.
+pub const WEB_HEADER: &str = "x-eddy-web";
+const COOKIE_MAX_AGE: u64 = 180 * 24 * 3600;
+const FREE_ATTEMPTS: u32 = 5;
+const MAX_LOCKOUT: Duration = Duration::from_secs(300);
+
+const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const MEDIA_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/// Tracks consecutive failed web pairing attempts to slow brute-force tries.
+#[derive(Default)]
+pub struct WebAuth {
+    failures: Mutex<(u32, Option<Instant>)>,
+}
+
+impl WebAuth {
+    fn check_lockout(&self) -> Result<(), Duration> {
+        let failures = self.failures.lock();
+        if let Some(until) = failures.1
+            && let Some(wait) = until.checked_duration_since(Instant::now())
+        {
+            return Err(wait);
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self) {
+        let mut failures = self.failures.lock();
+        failures.0 += 1;
+        if failures.0 >= FREE_ATTEMPTS {
+            let doubling = (failures.0 - FREE_ATTEMPTS).min(16);
+            let wait = Duration::from_secs(2u64.pow(doubling)).min(MAX_LOCKOUT);
+            failures.1 = Some(Instant::now() + wait);
+        }
+    }
+
+    fn reset(&self) {
+        *self.failures.lock() = (0, None);
+    }
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, value)| value.to_string())
+}
+
+fn is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+fn session_cookie(token: &str, secure: bool) -> String {
+    format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_MAX_AGE}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn clear_cookie(secure: bool) -> String {
+    format!(
+        "{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "Not found".into())
+}
+
+fn map_engine_error(e: EngineError) -> ApiError {
+    let status = match &e {
+        EngineError::NotFound => StatusCode::NOT_FOUND,
+        EngineError::Invalid(_) | EngineError::NotConfigured => StatusCode::BAD_REQUEST,
+        EngineError::Network(_) | EngineError::Offline(_) | EngineError::Upstream(_) => {
+            StatusCode::BAD_GATEWAY
+        }
+        EngineError::Unauthorized => StatusCode::UNAUTHORIZED,
+        EngineError::UpgradeRequired(_) => StatusCode::UPGRADE_REQUIRED,
+        EngineError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError(status, e.to_string())
+}
+
+fn map_control_error(e: ControlError) -> ApiError {
+    let status = match e.code.as_str() {
+        "not_found" => StatusCode::NOT_FOUND,
+        "invalid" | "bad_request" | "not_configured" | "no_content" => StatusCode::BAD_REQUEST,
+        "network" | "offline" | "upstream" => StatusCode::BAD_GATEWAY,
+        "unauthorized" => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError(status, e.message)
+}
+
+/// A signed-in web client request backed by a paired device cookie.
+pub struct WebDevice {
+    pub device_id: String,
+}
+
+impl FromRequestParts<Arc<AppState>> for WebDevice {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        if parts.method != Method::GET
+            && parts.method != Method::HEAD
+            && !parts.headers.contains_key(WEB_HEADER)
+        {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "This request has to come from the Eddy web app.".into(),
+            ));
+        }
+        let token = cookie_value(&parts.headers, COOKIE).ok_or_else(|| {
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                "Sign in with a pairing code.".into(),
+            )
+        })?;
+        match state
+            .store
+            .device_by_token(&sha256_hex(token.trim().as_bytes()))
+        {
+            Ok(Some(device_id)) => Ok(WebDevice { device_id }),
+            Ok(None) => Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "This browser session is no longer paired.".into(),
+            )),
+            Err(e) => Err(ApiError::internal(e)),
+        }
+    }
+}
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(page))
+        .route("/favicon.ico", get(favicon))
+        .route("/assets/{file}", get(asset))
+        .route("/api/pair", post(pair))
+        .route("/api/logout", post(logout))
+        .route("/api/session", get(session))
+        .route("/api/refresh", post(refresh))
+        .route("/api/rpc", post(rpc))
+        .route("/api/reader/{id}", get(reader))
+        .route("/api/items/{id}/full-text", post(set_full_text))
+        .route("/api/items/{id}/progress", post(record_progress))
+        .route("/api/items/{id}/file", get(item_file))
+        .route("/api/image", get(image))
+        .route("/api/feeds/{id}/icon", get(feed_icon))
+        .route("/api/link", get(resolve_link))
+        .route("/api/ws", get(ws))
+}
+
+async fn page() -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+        ],
+        Html(PAGE),
+    )
+        .into_response()
+}
+
+async fn favicon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        ASSET_ICON_32,
+    )
+        .into_response()
+}
+
+async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
+    let (content_type, body): (&str, &'static [u8]) = match file.as_str() {
+        "web.css" => ("text/css; charset=utf-8", ASSET_CSS.as_bytes()),
+        "format.mjs" => ("text/javascript; charset=utf-8", ASSET_FORMAT.as_bytes()),
+        "math.mjs" => ("text/javascript; charset=utf-8", ASSET_MATH.as_bytes()),
+        "doc-render.mjs" => (
+            "text/javascript; charset=utf-8",
+            ASSET_DOC_RENDER.as_bytes(),
+        ),
+        "layout.mjs" => ("text/javascript; charset=utf-8", ASSET_LAYOUT.as_bytes()),
+        "api.mjs" => ("text/javascript; charset=utf-8", ASSET_API.as_bytes()),
+        "app.mjs" => ("text/javascript; charset=utf-8", ASSET_APP.as_bytes()),
+        "icon-32.png" => ("image/png", ASSET_ICON_32),
+        "icon-128.png" => ("image/png", ASSET_ICON_128),
+        _ => return Err(not_found()),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct WebPairRequest {
+    code: String,
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    device_id: String,
+    device_name: String,
+    server_id: String,
+    version: String,
+    cursor: i64,
+    account: Option<AccountInfo>,
+    refreshing: bool,
+    feeds: u32,
+    articles: u32,
+    loading_history: bool,
+    last_refresh: Option<i64>,
+    last_error: Option<String>,
+}
+
+fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError> {
+    let overview = s.engine.server_overview().map_err(ApiError::internal)?;
+    let cursor = s.engine.server_cursor().map_err(ApiError::internal)?;
+    Ok(SessionView {
+        device_id: device_id.to_string(),
+        device_name: s.device_name(device_id),
+        server_id: s.server_id.clone(),
+        version: eddy_core::core_version(),
+        cursor,
+        account: s.engine.server_account().map(|a| AccountInfo {
+            base_url: a.base_url,
+            username: a.username,
+        }),
+        refreshing: s.refreshing.load(Ordering::SeqCst),
+        feeds: overview.feeds,
+        articles: overview.articles,
+        loading_history: overview.loading_history,
+        last_refresh: overview.last_refresh,
+        last_error: overview.last_error,
+    })
+}
+
+async fn pair(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WebPairRequest>,
+) -> Result<Response, ApiError> {
+    if !headers.contains_key(WEB_HEADER) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "This request has to come from the Eddy web app.".into(),
+        ));
+    }
+    if let Err(wait) = s.web_auth.check_lockout() {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "Too many invalid pairing codes. Try again in {} seconds.",
+                wait.as_secs().max(1)
+            ),
+        ));
+    }
+    let code = req.code.trim().to_uppercase();
+    if code.is_empty()
+        || !s
+            .store
+            .consume_pairing_code(&sha256_hex(code.as_bytes()))
+            .map_err(ApiError::internal)?
+    {
+        s.web_auth.record_failure();
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired pairing code.".into(),
+        ));
+    }
+    s.web_auth.reset();
+    let device_id = new_local_id();
+    let raw_name = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Eddy Web");
+    let name: String = raw_name.chars().take(80).collect();
+    let token = secrets::new_token();
+    s.store
+        .add_device(&device_id, &name, &sha256_hex(token.as_bytes()))
+        .map_err(ApiError::internal)?;
+    tracing::info!("web device paired: {name}");
+    let body = build_session(&s, &device_id)?;
+    let cookie = session_cookie(&token, is_https(&headers));
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+}
+
+async fn logout(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    d: WebDevice,
+) -> Result<Response, ApiError> {
+    let name = s.device_name(&d.device_id);
+    s.revoke_device(&d.device_id).map_err(ApiError::internal)?;
+    tracing::info!("web device signed out: {name}");
+    Ok((
+        [(header::SET_COOKIE, clear_cookie(is_https(&headers)))],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+
+async fn session(
+    State(s): State<Arc<AppState>>,
+    d: WebDevice,
+) -> Result<Json<SessionView>, ApiError> {
+    Ok(Json(build_session(&s, &d.device_id)?))
+}
+
+async fn refresh(
+    State(s): State<Arc<AppState>>,
+    d: WebDevice,
+) -> Result<Json<SessionView>, ApiError> {
+    s.refresh()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(build_session(&s, &d.device_id)?))
+}
+
+async fn rpc(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Json(req): Json<ControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = match req {
+        ControlRequest::AddFile { .. } | ControlRequest::ExportEpub { .. } => {
+            return Err(ApiError::bad(
+                "Server file paths cannot be accessed from the web client.",
+            ));
+        }
+        ControlRequest::Search { query, limit, .. } => ControlRequest::Search {
+            query,
+            limit: limit.min(200),
+            local: true,
+        },
+        other => other,
+    };
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let value = eddy_control::execute(&s.engine, req, Arc::new(|_| {}))
+        .await
+        .map_err(map_control_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    Ok(Json(value))
+}
+
+#[derive(Serialize)]
+struct ReaderBundle {
+    item: ItemDto,
+    document: Option<Document>,
+    origin: Option<String>,
+    has_feed_version: bool,
+    has_extracted_version: bool,
+    has_raw_file: bool,
+    resume: Option<ResumeView>,
+    summary: Option<SummaryView>,
+    translation: Option<TranslationView>,
+    series: Option<ReaderSeriesView>,
+}
+
+#[derive(Serialize)]
+struct ResumeView {
+    block_id: Option<String>,
+    offset: u32,
+    page: Option<u32>,
+    progression: f64,
+    updated_at: i64,
+    from_other_device: bool,
+}
+
+#[derive(Serialize)]
+struct SummaryView {
+    tldr: String,
+    points: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TranslationView {
+    target_language: String,
+    complete: bool,
+    segments: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct ReaderSeriesView {
+    id: String,
+    title: String,
+    toc_url: Option<String>,
+    prev_item_id: Option<String>,
+    next_item_id: Option<String>,
+    chapters: Vec<ReaderChapterView>,
+}
+
+#[derive(Serialize)]
+struct ReaderChapterView {
+    id: String,
+    title: String,
+    chapter_index: Option<u32>,
+    chapter_level: u32,
+    finished: bool,
+    progress: f64,
+}
+
+async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let row = s
+        .engine
+        .item(id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    let loaded = s.engine.document(id).await.map_err(map_engine_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    let row = s.engine.item(id).map_err(map_engine_error)?.unwrap_or(row);
+    let tags = s
+        .engine
+        .item_tags(id)
+        .map_err(map_engine_error)?
+        .tags
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let item = ItemDto {
+        tags: Some(tags),
+        ..ItemDto::from(&row)
+    };
+    let versions = s.store.content_versions(id).map_err(ApiError::internal)?;
+    let has_feed_version = versions.iter().any(|v| v.origin == ContentOrigin::Feed);
+    let has_extracted_version = versions
+        .iter()
+        .any(|v| v.origin == ContentOrigin::Extracted);
+    let origin = loaded
+        .as_ref()
+        .map(|l| l.version.origin.as_str().to_string());
+    let has_raw_file = loaded.as_ref().is_some_and(|l| {
+        l.version.raw_mime == PDF_MIME && s.store.has_blob(&l.version.raw_blob).unwrap_or(false)
+    });
+    let resume = s
+        .engine
+        .resume_point(id)
+        .map_err(map_engine_error)?
+        .map(|r| ResumeView {
+            block_id: r.block_id,
+            offset: r.offset,
+            page: r.page,
+            progression: r.locator.progression,
+            updated_at: r.updated_at,
+            from_other_device: r.from_other_device,
+        });
+    let summary = s
+        .engine
+        .cached_summary(id)
+        .map_err(map_engine_error)?
+        .map(|sum| SummaryView {
+            tldr: sum.tldr,
+            points: sum.points,
+        });
+    let translation = s
+        .engine
+        .cached_translation(id)
+        .map_err(map_engine_error)?
+        .map(|tr| TranslationView {
+            target_language: tr.target_language,
+            complete: tr.complete,
+            segments: tr.segments.into_iter().collect(),
+        });
+    let series = if let Some(sid) = row.item.series_id.as_deref() {
+        if let Some(info) = s.engine.series_info(sid).map_err(map_engine_error)? {
+            let chapters = s
+                .engine
+                .items(&ItemQuery {
+                    filter: ItemFilter::Series(sid.to_string()),
+                    unread_only: false,
+                    keep: Vec::new(),
+                    limit: 10_000,
+                    offset: 0,
+                })
+                .map_err(map_engine_error)?;
+            let pos = chapters.iter().position(|c| c.item.id == id);
+            let prev_item_id = pos
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| chapters.get(i))
+                .map(|c| c.item.id.clone());
+            let next_item_id = pos
+                .and_then(|i| chapters.get(i + 1))
+                .map(|c| c.item.id.clone());
+            Some(ReaderSeriesView {
+                id: info.id,
+                title: info.title,
+                toc_url: info.toc_url,
+                prev_item_id,
+                next_item_id,
+                chapters: chapters
+                    .into_iter()
+                    .map(|c| ReaderChapterView {
+                        id: c.item.id,
+                        title: c.item.title,
+                        chapter_index: c.item.chapter_index,
+                        chapter_level: c.item.chapter_level,
+                        finished: c.item.finished,
+                        progress: c.item.progress,
+                    })
+                    .collect(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ReaderBundle {
+        item,
+        document: loaded.map(|l| l.document),
+        origin,
+        has_feed_version,
+        has_extracted_version,
+        has_raw_file,
+        resume,
+        summary,
+        translation,
+        series,
+    })
+}
+
+async fn reader(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+#[derive(Deserialize)]
+struct FullTextRequest {
+    on: bool,
+}
+
+async fn set_full_text(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<FullTextRequest>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    s.engine
+        .set_full_text(&id, req.on)
+        .await
+        .map_err(map_engine_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+#[derive(Deserialize)]
+struct ProgressRequest {
+    block_id: Option<String>,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    at_end: bool,
+    page: Option<u32>,
+    page_count: Option<u32>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Serialize)]
+struct ProgressResponse {
+    progress: f64,
+    finished: bool,
+    read: bool,
+}
+
+async fn record_progress(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<ProgressRequest>,
+) -> Result<Json<ProgressResponse>, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    if let (Some(page), Some(page_count)) = (req.page, req.page_count) {
+        s.engine
+            .record_page_progress(&id, page, page_count, req.force)
+            .map_err(map_engine_error)?;
+    } else if let Some(block_id) = req.block_id.as_deref() {
+        s.engine
+            .record_progress(&id, block_id, req.offset, req.at_end, req.force)
+            .map_err(map_engine_error)?;
+    } else {
+        return Err(ApiError::bad("Provide block_id or page/page_count."));
+    }
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    let row = s
+        .engine
+        .item(&id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    Ok(Json(ProgressResponse {
+        progress: row.item.progress,
+        finished: row.item.finished,
+        read: row.item.read,
+    }))
+}
+
+#[derive(Deserialize)]
+struct UrlQuery {
+    u: String,
+    #[serde(default)]
+    r: Option<String>,
+}
+
+async fn image(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Query(q): Query<UrlQuery>,
+) -> Result<Response, ApiError> {
+    let (bytes, mime) = s
+        .engine
+        .image(&q.u, q.r.as_deref())
+        .await
+        .map_err(map_engine_error)?;
+    let content_type = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(MEDIA_CSP),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn feed_icon(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some((bytes, mime)) = s.engine.feed_icon(&id).await.map_err(map_engine_error)? else {
+        return Err(not_found());
+    };
+    let content_type = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(MEDIA_CSP),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn item_file(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let row = s
+        .engine
+        .item(&id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    let hash = row.item.current_version.as_deref().ok_or_else(not_found)?;
+    let version = s
+        .store
+        .content_version(hash)
+        .map_err(ApiError::internal)?
+        .ok_or_else(not_found)?;
+    // Only PDF files are streamed inline; raw scraped HTML must never render
+    // on the server's origin.
+    if version.raw_mime != PDF_MIME {
+        return Err(not_found());
+    }
+    let bytes = s
+        .store
+        .get_blob(&version.raw_blob)
+        .map_err(ApiError::internal)?
+        .ok_or_else(not_found)?;
+    let mut filename = sanitize_filename(&row.item.title);
+    if !filename.to_lowercase().ends_with(".pdf") {
+        filename.push_str(".pdf");
+    }
+    let ascii_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disposition = format!("inline; filename=\"{ascii_name}\"");
+    let disposition = HeaderValue::from_str(&disposition)
+        .unwrap_or_else(|_| HeaderValue::from_static("inline; filename=\"document.pdf\""));
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(PDF_MIME)),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("SAMEORIGIN"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Serialize)]
+struct LinkResponse {
+    item_id: Option<String>,
+}
+
+async fn resolve_link(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Query(q): Query<UrlQuery>,
+) -> Result<Json<LinkResponse>, ApiError> {
+    let item_id = s.engine.item_for_link(&q.u).map_err(map_engine_error)?;
+    Ok(Json(LinkResponse { item_id }))
+}
+
+fn same_origin_ws(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(origin_host) = parsed.host_str() else {
+        return false;
+    };
+    let origin_authority = match parsed.port() {
+        Some(port) => format!("{origin_host}:{port}"),
+        None => origin_host.to_string(),
+    };
+    origin_authority.eq_ignore_ascii_case(host)
+}
+
+async fn ws(
+    State(s): State<Arc<AppState>>,
+    d: WebDevice,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !same_origin_ws(&headers) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Cross-origin WebSocket connections are not allowed.".into(),
+        ));
+    }
+    Ok(upgrade.on_upgrade(move |socket| crate::live(socket, s, d.device_id)))
+}

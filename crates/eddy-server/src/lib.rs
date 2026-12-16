@@ -5,6 +5,7 @@
 pub mod admin;
 pub mod progress;
 pub mod secrets;
+pub mod web;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +60,7 @@ pub struct AppState {
     /// Seconds between scheduled refreshes; 0 until the poller starts.
     pub refresh_interval: std::sync::atomic::AtomicU64,
     pub admin: Option<admin::Admin>,
+    pub web_auth: web::WebAuth,
     /// Where each device is in the change feed.
     pub sync_log: progress::SyncLog,
 }
@@ -109,6 +111,7 @@ impl AppState {
                 .as_deref()
                 .filter(|p| !p.is_empty())
                 .map(admin::Admin::new),
+            web_auth: web::WebAuth::default(),
             sync_log: progress::SyncLog::default(),
         }))
     }
@@ -277,6 +280,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/video-jobs/{id}", delete(dismiss_video_job))
         .route("/v1/ws", get(ws))
         .merge(admin::routes())
+        .merge(web::routes())
         .layer(DefaultBodyLimit::max(80 * 1024 * 1024))
         .layer(axum::middleware::from_fn(require_protocol))
         // A first sync is hundreds of megabytes of JSON, which shrinks
@@ -307,10 +311,10 @@ async fn require_protocol(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    // Health checks and the admin page come from curl and browsers, not
-    // from sync clients.
+    // Health checks and browser routes (web reader and admin) come from curl
+    // and browsers, not from sync clients.
     let path = request.uri().path();
-    if path == "/v1/health" || path == "/admin" || path.starts_with("/admin/") {
+    if !path.starts_with("/v1/") || path == "/v1/health" {
         return next.run(request).await;
     }
     let protocol = request
@@ -900,7 +904,7 @@ impl AppState {
     }
 }
 
-async fn live(mut socket: WebSocket, s: Arc<AppState>, device: String) {
+pub(crate) async fn live(mut socket: WebSocket, s: Arc<AppState>, device: String) {
     let mut gone = s.revoked.subscribe();
     let mut rx = s.changes.subscribe();
     let mut vrx = s.video_events.subscribe();
