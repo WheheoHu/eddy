@@ -61,6 +61,41 @@ export function setFullText(id, on) {
   return request("POST", "items/" + encodeURIComponent(id) + "/full-text", { on });
 }
 
+export function getFeedsFullText() {
+  return request("GET", "feeds/full-text");
+}
+
+export function setFeedFullText(id, mode) {
+  return request("POST", "feeds/" + encodeURIComponent(id) + "/full-text", {
+    mode: mode ?? null,
+  });
+}
+
+export function setCodeLanguage(id, blockId, language) {
+  return request(
+    "POST",
+    "items/" + encodeURIComponent(id) + "/code-language",
+    { block_id: blockId, language: language ?? null }
+  );
+}
+
+export function convertItemToSeries(id, { confirm = false, title = null } = {}) {
+  return request(
+    "POST",
+    "items/" + encodeURIComponent(id) + "/convert-series",
+    { confirm: Boolean(confirm), title: title ?? null }
+  );
+}
+
+export function epubExportUrl(id, fromReader = false) {
+  return (
+    "/api/export/" +
+    encodeURIComponent(id) +
+    "/epub" +
+    (fromReader ? "?from_reader=true" : "")
+  );
+}
+
 export function saveProgress(id, payload, keepalive = false) {
   return request(
     "POST",

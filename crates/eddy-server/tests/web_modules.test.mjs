@@ -1,5 +1,6 @@
 import {
   STYLE,
+  codeLanguageDisplayName,
   domPointFromUtf16Offset,
   parseTranslatedRuns,
   renderBlocksHtml,
@@ -505,6 +506,38 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(pullEnds.length, 1, "brisk swipe commits after lift decay");
   assertEq(pullEnds[0].committed, true, "brisk swipe committed");
   assertEq(pullEnds[0].dir, "next", "brisk swipe direction next");
+}
+
+// 6. Code language display names & context-menu metadata attributes
+assertEq(codeLanguageDisplayName("cpp"), "C++", "cpp display name");
+assertEq(codeLanguageDisplayName("csharp"), "C#", "csharp display name");
+assertEq(codeLanguageDisplayName("objc"), "Objective-C", "objc display name");
+assertEq(codeLanguageDisplayName("plaintext"), "Text", "plaintext display name");
+assertEq(codeLanguageDisplayName(""), "Text", "empty language display name");
+assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
+{
+  const html = renderBlocksHtml(
+    [
+      {
+        id: "b-code",
+        kind: { type: "code", language: "cpp", text: "int x = 1;", highlights: [] },
+      },
+      {
+        id: "b-img",
+        kind: { type: "image", src: "https://example.com/pic.png", alt: "pic" },
+      },
+    ],
+    { pageUrl: "https://example.com/post" }
+  );
+  assert(html.includes('data-code-lang="cpp"'), "code block carries data-code-lang");
+  assert(
+    html.includes('data-pick-code-lang="1"') && html.includes(">C++</button>"),
+    "code header renders clickable display language"
+  );
+  assert(
+    html.includes('data-orig-src="https://example.com/pic.png"'),
+    "image carries sanitized data-orig-src"
+  );
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");

@@ -22,9 +22,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use eddy_control::dto::ItemDto;
 use eddy_control::{ControlError, Request as ControlRequest};
-use eddy_core::{EngineError, ItemFilter, ItemQuery, sanitize_filename};
+use eddy_core::{
+    EngineError, ExportContentMode, ExportRequest, ExportScope, ItemFilter, ItemQuery,
+    sanitize_filename,
+};
 use eddy_model::ids::{new_local_id, sha256_hex};
-use eddy_model::{ContentOrigin, Document, PDF_MIME};
+use eddy_model::{
+    ContentOrigin, Document, EPUB_MIME, FullTextMode, FullTextScope, PDF_MIME, resolve_full_text,
+};
 use eddy_sync::AccountInfo;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -198,8 +203,19 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/rpc", post(rpc))
         .route("/api/reader/{id}", get(reader))
         .route("/api/items/{id}/full-text", post(set_full_text))
+        .route(
+            "/api/items/{id}/code-language",
+            post(set_item_code_language),
+        )
+        .route(
+            "/api/items/{id}/convert-series",
+            post(convert_item_to_series),
+        )
         .route("/api/items/{id}/progress", post(record_progress))
         .route("/api/items/{id}/file", get(item_file))
+        .route("/api/export/{id}/epub", get(export_epub))
+        .route("/api/feeds/full-text", get(feeds_full_text))
+        .route("/api/feeds/{id}/full-text", post(set_feed_full_text))
         .route("/api/image", get(image))
         .route("/api/feeds/{id}/icon", get(feed_icon))
         .route("/api/link", get(resolve_link))
@@ -281,11 +297,12 @@ struct SessionView {
     loading_history: bool,
     last_refresh: Option<i64>,
     last_error: Option<String>,
+    code_languages: Vec<&'static str>,
 }
 
 fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError> {
     let overview = s.engine.server_overview().map_err(ApiError::internal)?;
-    let cursor = s.engine.server_cursor().map_err(ApiError::internal)?;
+    let cursor = s.engine.server_cursor().unwrap_or(0);
     Ok(SessionView {
         device_id: device_id.to_string(),
         device_name: s.device_name(device_id),
@@ -302,6 +319,7 @@ fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError>
         loading_history: overview.loading_history,
         last_refresh: overview.last_refresh,
         last_error: overview.last_error,
+        code_languages: eddy_core::highlight_languages().to_vec(),
     })
 }
 
@@ -625,6 +643,274 @@ async fn set_full_text(
         s.announce();
     }
     Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+#[derive(Serialize)]
+struct FeedFullTextView {
+    source_rule: Option<String>,
+    effective: String,
+}
+
+#[derive(Deserialize)]
+struct SetFeedFullTextRequest {
+    mode: Option<String>,
+}
+
+async fn feeds_full_text(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+) -> Result<Json<BTreeMap<String, FeedFullTextView>>, ApiError> {
+    let rules = s.engine.full_text_rules().map_err(map_engine_error)?;
+    let sources = s.engine.sources().map_err(map_engine_error)?;
+    let mut out = BTreeMap::new();
+    for src in sources {
+        let source_rule = rules.iter().find_map(|r| match &r.scope {
+            FullTextScope::Source { id } if id == &src.source.id => {
+                Some(r.mode.as_str().to_string())
+            }
+            _ => None,
+        });
+        let effective = resolve_full_text(&src.source, &rules).as_str().to_string();
+        out.insert(
+            src.source.id,
+            FeedFullTextView {
+                source_rule,
+                effective,
+            },
+        );
+    }
+    Ok(Json(out))
+}
+
+async fn set_feed_full_text(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<SetFeedFullTextRequest>,
+) -> Result<Json<FeedFullTextView>, ApiError> {
+    let parsed = match req.mode.as_deref() {
+        None => None,
+        Some("auto") => Some(FullTextMode::Auto),
+        Some("always") => Some(FullTextMode::Always),
+        Some("never") => Some(FullTextMode::Never),
+        Some(_) => return Err(ApiError::bad("Invalid full-text mode.")),
+    };
+    let before = s.engine.server_cursor().unwrap_or(0);
+    s.engine
+        .set_source_full_text_rule(&id, parsed)
+        .map_err(map_engine_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    let effective = s
+        .engine
+        .effective_full_text(&id)
+        .map_err(map_engine_error)?
+        .as_str()
+        .to_string();
+    Ok(Json(FeedFullTextView {
+        source_rule: parsed.map(|m| m.as_str().to_string()),
+        effective,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CodeLanguageRequest {
+    block_id: String,
+    language: Option<String>,
+}
+
+async fn set_item_code_language(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<CodeLanguageRequest>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    s.engine
+        .set_code_language(&id, &req.block_id, req.language.as_deref())
+        .map_err(map_engine_error)?;
+    Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+#[derive(Deserialize)]
+struct ConvertSeriesRequest {
+    #[serde(default)]
+    confirm: bool,
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConvertSeriesResponse {
+    created: bool,
+    series_id: Option<String>,
+    first_item_id: Option<String>,
+    title: String,
+    chapters: u32,
+}
+
+async fn convert_item_to_series(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<ConvertSeriesRequest>,
+) -> Result<Json<ConvertSeriesResponse>, ApiError> {
+    let row = s
+        .engine
+        .item(&id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    let url = row
+        .item
+        .url
+        .clone()
+        .ok_or_else(|| ApiError::bad("This page has no URL."))?;
+    let mut proposal = s.engine.detect_series_in(&id).map_err(map_engine_error)?;
+    if proposal.is_none() {
+        proposal = s
+            .engine
+            .detect_series_at(&url)
+            .await
+            .map_err(map_engine_error)?;
+    }
+    let Some(proposal) = proposal else {
+        return Err(ApiError::bad("No table of contents found on this page."));
+    };
+    let chapters = proposal.chapters.len() as u32;
+    if !req.confirm {
+        return Ok(Json(ConvertSeriesResponse {
+            created: false,
+            series_id: None,
+            first_item_id: None,
+            title: proposal.title,
+            chapters,
+        }));
+    }
+    let final_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&proposal.title)
+        .to_string();
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let series_id = s
+        .engine
+        .create_series(&final_title, Some(&url), &proposal.chapters)
+        .map_err(map_engine_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    let first_item_id = s
+        .engine
+        .series_info(&series_id)
+        .map_err(map_engine_error)?
+        .and_then(|info| info.resume_item_id);
+    Ok(Json(ConvertSeriesResponse {
+        created: true,
+        series_id: Some(series_id),
+        first_item_id,
+        title: final_title,
+        chapters,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    #[serde(default)]
+    from_reader: bool,
+}
+
+fn rfc5987_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn export_epub(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let opts = s
+        .engine
+        .export_options(&id, q.from_reader)
+        .map_err(map_engine_error)?;
+    if !opts.exportable {
+        return Err(ApiError::bad("This item does not support EPUB export."));
+    }
+    let (scope, stem) = if q.from_reader && opts.chapter_item_id.is_some() {
+        (
+            ExportScope::CurrentChapter,
+            opts.chapter_filename.unwrap_or(opts.whole_filename),
+        )
+    } else {
+        (ExportScope::Whole, opts.whole_filename)
+    };
+    let tmp_path = std::env::temp_dir().join(format!("eddy-web-export-{}.epub", new_local_id()));
+    let export_res = s
+        .engine
+        .export_epub(
+            ExportRequest {
+                job_id: new_local_id(),
+                target_id: id,
+                destination_path: tmp_path.to_string_lossy().into_owned(),
+                scope,
+                mode: ExportContentMode::Original,
+                include_summary: false,
+            },
+            None,
+        )
+        .await;
+    let bytes = match export_res {
+        Ok(()) => {
+            let read_res = std::fs::read(&tmp_path).map_err(ApiError::internal);
+            let _ = std::fs::remove_file(&tmp_path);
+            read_res?
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(map_engine_error(e));
+        }
+    };
+    let mut filename = sanitize_filename(&stem);
+    if !filename.to_lowercase().ends_with(".epub") {
+        filename.push_str(".epub");
+    }
+    let ascii_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded_utf8 = rfc5987_encode(&filename);
+    let disposition =
+        format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_utf8}");
+    let disposition = HeaderValue::from_str(&disposition)
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"export.epub\""));
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(EPUB_MIME)),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

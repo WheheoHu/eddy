@@ -499,8 +499,29 @@
   </section>
 </div>
 
+<!-- Native-Style Action / Rename / Confirm Dialog -->
+<div id="dialog-modal" class="modal-backdrop" hidden>
+  <section class="panel modal-card dialog-card" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <form id="dialog-form" class="stack-md">
+      <div class="stack-sm">
+        <h2 id="dialog-title" class="dialog-title"></h2>
+        <p id="dialog-message" class="small muted dialog-message" hidden></p>
+      </div>
+      <input id="dialog-input" class="input" type="text" autocomplete="off" hidden>
+      <div class="row end">
+        <button id="dialog-cancel" type="button" class="btn">Cancel</button>
+        <button id="dialog-confirm" type="submit" class="btn primary">OK</button>
+      </div>
+    </form>
+  </section>
+</div>
+
 <!-- Mobile Bottom-Sheet Backdrop -->
 <div id="popover-backdrop" class="popover-backdrop" hidden></div>
+
+<!-- Global Context Menu & Desktop Flyout Submenu -->
+<div id="context-menu" class="popover-menu context-menu menu-list" role="menu" hidden></div>
+<div id="context-submenu" class="popover-menu context-menu context-submenu menu-list" role="menu" hidden></div>
 
 <!-- Popover / Mobile Sheet: Compact Reader More Actions -->
 <div id="more-popover" class="popover-menu more-popover menu-list" hidden>

@@ -658,5 +658,89 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(pdf_res.headers()["x-frame-options"], "SAMEORIGIN");
     assert!(pdf_res.bytes().await.unwrap().starts_with(b"%PDF-1.4"));
 
+    // 7. Verify session code_languages, code-language override, and streaming EPUB export.
+    let session_view: Value = web.get("session").await.json().await.unwrap();
+    let langs = session_view["code_languages"].as_array().unwrap();
+    assert!(langs.iter().any(|l| l == "rust"));
+
+    let note = web
+        .rpc(
+            "add.text",
+            Some(json!({
+                "title": "Code Sample Note",
+                "body": "<pre><code>fn main() { println!(\"hi\"); }</code></pre>",
+                "html": true,
+                "url": null
+            })),
+        )
+        .await;
+    let note_id = note["id"].as_str().unwrap().to_string();
+    let note_bundle: Value = web
+        .get(&format!("reader/{note_id}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let code_block_id = note_bundle["document"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"]["type"] == "code")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // CSRF header required for code-language POST.
+    let no_hdr_code = web
+        .http
+        .post(format!("{}/api/items/{note_id}/code-language", web.base))
+        .header(
+            reqwest::header::COOKIE,
+            web.cookie_header.as_deref().unwrap(),
+        )
+        .json(&json!({ "block_id": &code_block_id, "language": "rust" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_hdr_code.status(), StatusCode::FORBIDDEN);
+
+    let rehighlighted: Value = web
+        .post(
+            &format!("items/{note_id}/code-language"),
+            json!({ "block_id": &code_block_id, "language": "rust" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let updated_code = rehighlighted["document"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == code_block_id)
+        .unwrap();
+    assert_eq!(updated_code["kind"]["language"], "rust");
+    assert!(
+        !updated_code["kind"]["highlights"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Streaming EPUB export returns valid ZIP/EPUB bytes.
+    let epub_res = web.get(&format!("export/{saved_id}/epub")).await;
+    assert_eq!(epub_res.status(), StatusCode::OK);
+    assert_eq!(epub_res.headers()["content-type"], "application/epub+zip");
+    assert!(
+        epub_res.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains(".epub")
+    );
+    let epub_bytes = epub_res.bytes().await.unwrap();
+    assert!(epub_bytes.len() > 100);
+    assert_eq!(&epub_bytes[..2], b"PK");
+
     server.stop().await;
 }
