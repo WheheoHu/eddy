@@ -213,11 +213,22 @@ function applyPrefs() {
   $("pref-lh-val").textContent = p.lh.toFixed(2);
   $("pref-lh-range").value = String(p.lh);
 
-  for (const btn of $("pref-font").querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.dataset.font === p.font);
+  $("settings-size-val").textContent = `${p.size}px`;
+  $("settings-size-range").value = String(p.size);
+  $("settings-width-val").textContent = `${p.width}px`;
+  $("settings-width-range").value = String(p.width);
+  $("settings-lh-val").textContent = p.lh.toFixed(2);
+  $("settings-lh-range").value = String(p.lh);
+
+  for (const id of ["pref-font", "settings-font"]) {
+    for (const btn of $(id).querySelectorAll("button")) {
+      btn.classList.toggle("active", btn.dataset.font === p.font);
+    }
   }
-  for (const btn of $("pref-appearance").querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.dataset.appearance === p.appearance);
+  for (const id of ["pref-appearance", "settings-appearance"]) {
+    for (const btn of $(id).querySelectorAll("button")) {
+      btn.classList.toggle("active", btn.dataset.appearance === p.appearance);
+    }
   }
 
   localStorage.setItem("eddy.web.font", p.font);
@@ -501,6 +512,8 @@ function setSyncFooter(status) {
   } else {
     label.textContent = "Sync server offline";
   }
+  const settingsStatus = $("settings-sync-status");
+  if (settingsStatus) settingsStatus.textContent = label.textContent;
 }
 
 function startLiveSocket() {
@@ -2422,7 +2435,6 @@ const POPOVER_IDS = [
   "translate-popover",
   "sort-popover",
   "tags-popover",
-  "device-popover",
 ];
 
 function closePopovers() {
@@ -2435,7 +2447,6 @@ function closePopovers() {
   $("btn-typography").classList.remove("on");
   $("btn-tags").classList.remove("on");
   $("btn-sort-collection").classList.remove("on");
-  $("btn-device-menu").classList.remove("on");
 }
 
 function positionPopover(pop, anchor) {
@@ -2545,12 +2556,19 @@ function switchAddTab(tab) {
 /* ---------- AI & Translation Settings Modal ---------- */
 
 function switchAiTab(tab) {
-  state.aiTab = tab === "summary" ? "summary" : "translation";
+  const valid = ["translation", "summary", "reading", "device"];
+  state.aiTab = valid.includes(tab) ? tab : "translation";
   for (const b of $("ai-tabs").querySelectorAll("[data-ai-tab]")) {
     b.classList.toggle("active", b.dataset.aiTab === state.aiTab);
   }
   $("ai-pane-translation").hidden = state.aiTab !== "translation";
   $("ai-pane-summary").hidden = state.aiTab !== "summary";
+  $("ai-pane-reading").hidden = state.aiTab !== "reading";
+  $("ai-pane-device").hidden = state.aiTab !== "device";
+  const isAiTab = state.aiTab === "translation" || state.aiTab === "summary";
+  $("ai-modal-cancel").hidden = !isAiTab;
+  $("ai-modal-save").hidden = !isAiTab;
+  $("ai-modal-done").hidden = isAiTab;
   $("ai-modal-error").textContent = "";
 }
 
@@ -2633,12 +2651,12 @@ async function openAiModal(tab = "translation") {
   if (!state.ai) {
     try {
       state.ai = await getAiSettings();
-    } catch (err) {
-      handleError(err);
-      return;
+    } catch (_) {
+      state.ai = null;
     }
   }
   populateAiForm(state.ai);
+  applyPrefs();
   switchAiTab(tab);
   $("ai-modal").hidden = false;
   getAiSettings()
@@ -4696,21 +4714,12 @@ function wireEvents() {
     setTagOnActive(name, true);
   });
 
-  // Sidebar Device & Account popover
-  $("btn-device-menu").addEventListener("click", (e) => {
-    e.stopPropagation();
-    const pop = $("device-popover");
-    const wasHidden = pop.hidden;
-    closePopovers();
-    if (wasHidden) {
-      $("btn-device-menu").classList.add("on");
-      positionPopover(pop, $("btn-device-menu"));
-    }
-  });
-  $("btn-open-ai-settings").addEventListener("click", () => {
-    openAiModal("translation");
+  // Sidebar bottom Settings entry & Sign Out
+  $("btn-settings").addEventListener("click", () => {
+    openAiModal(state.aiTab || "translation");
   });
   $("btn-sign-out").addEventListener("click", async () => {
+    $("ai-modal").hidden = true;
     closePopovers();
     try {
       await logoutDevice();
@@ -4776,8 +4785,7 @@ function wireEvents() {
       !e.target.closest("#btn-typography") &&
       !e.target.closest("#btn-translate") &&
       !e.target.closest("#btn-sort-collection") &&
-      !e.target.closest("#btn-tags") &&
-      !e.target.closest("#btn-device-menu")
+      !e.target.closest("#btn-tags")
     ) {
       closePopovers();
     }
@@ -4876,11 +4884,14 @@ function wireEvents() {
     }
   });
 
-  // AI & Translation Settings Modal
+  // Settings Modal (Translation, Summaries, Reading, Device)
   $("ai-modal-close").addEventListener("click", () => {
     $("ai-modal").hidden = true;
   });
   $("ai-modal-cancel").addEventListener("click", () => {
+    $("ai-modal").hidden = true;
+  });
+  $("ai-modal-done").addEventListener("click", () => {
     $("ai-modal").hidden = true;
   });
   $("ai-modal").addEventListener("click", (e) => {
@@ -4889,6 +4900,30 @@ function wireEvents() {
   $("ai-tabs").addEventListener("click", (e) => {
     const b = e.target.closest("[data-ai-tab]");
     if (b) switchAiTab(b.dataset.aiTab);
+  });
+  $("settings-size-range").addEventListener("input", (e) => {
+    state.prefs.size = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-width-range").addEventListener("input", (e) => {
+    state.prefs.width = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-lh-range").addEventListener("input", (e) => {
+    state.prefs.lh = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-font").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-font]");
+    if (!b) return;
+    state.prefs.font = b.dataset.font;
+    applyPrefs();
+  });
+  $("settings-appearance").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-appearance]");
+    if (!b) return;
+    state.prefs.appearance = b.dataset.appearance;
+    applyPrefs();
   });
   $("ai-tr-proto").addEventListener("click", (e) => {
     const b = e.target.closest("[data-proto]");
@@ -5071,6 +5106,12 @@ function wireEvents() {
 
     if (handleContextMenuKeydown(e)) return;
 
+    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      e.preventDefault();
+      if ($("ai-modal").hidden) openAiModal(state.aiTab || "translation");
+      else $("ai-modal").hidden = true;
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (state.paletteOpen) closeSearchPalette();

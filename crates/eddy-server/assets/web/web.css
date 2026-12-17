@@ -723,6 +723,24 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   color: var(--text1);
 }
 .mode-pill-knob svg { width: 15px; height: 15px; }
+.settings-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.settings-bar-btn:hover { background: var(--hover); color: var(--text1); }
+.settings-bar-btn:active { background: var(--press); color: var(--text1); }
+.settings-bar-btn svg { width: 15.5px; height: 15.5px; flex: 0 0 auto; }
 
 /* ================================================================
    Middle List Column (ColumnTitle + ArticleRow + CollectionRow)
@@ -1694,7 +1712,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   gap: 12px;
 }
 #ai-pane-translation,
-#ai-pane-summary {
+#ai-pane-summary,
+#ai-pane-reading,
+#ai-pane-device {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -2002,6 +2022,14 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .folder-caret svg { width: 12px; height: 12px; }
   .side-folder-children .side-row { padding-left: 34px; }
   .status-footer { padding: 10px 20px; font-size: 13px; }
+  .settings-bar-btn {
+    height: 42px;
+    padding: 0 12px;
+    gap: 8px;
+    font-size: 15.5px;
+    border-radius: 10px;
+  }
+  .settings-bar-btn svg { width: 18px; height: 18px; }
 
   .toc-row { min-height: 46px; padding: 10px 12px; font-size: 15.5px; }
   .column-title-wrap { padding: 6px 18px 14px; }
@@ -2076,6 +2104,11 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .ctx-sheet-title { font-size: 14px; }
   .ctx-back-btn { font-size: 16px; padding: 6px 10px 6px 2px; }
   .segmented button { min-height: 38px; font-size: 14.5px; }
+  .ai-modal-card #ai-tabs button {
+    padding: 4px 6px;
+    font-size: 13.5px;
+    white-space: nowrap;
+  }
   .btn { min-height: 38px; padding: 0 14px; font-size: 14.5px; }
   .btn.small { min-height: 34px; padding: 0 11px; font-size: 13.5px; }
   .ai-grid-2 { grid-template-columns: 1fr; }
