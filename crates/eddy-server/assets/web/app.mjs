@@ -458,6 +458,7 @@ function showPairView(errorMsg = "") {
     state.live.stop();
     state.live = null;
   }
+  closeAiModal({ fromPopState: true });
   state.session = null;
   $("workspace").hidden = true;
   $("pair-view").hidden = false;
@@ -2031,7 +2032,7 @@ function endEdgePull(direction, committed) {
 function hasModalOpen() {
   return (
     !$("add-modal").hidden ||
-    !$("ai-modal").hidden ||
+    isSettingsOpen() ||
     !$("search-modal").hidden ||
     !$("dialog-modal").hidden ||
     !$("lightbox").hidden ||
@@ -2646,6 +2647,27 @@ function populateAiForm(ai) {
   $("ai-modal-error").textContent = "";
 }
 
+function isSettingsOpen() {
+  return Boolean($("ai-modal")?.classList.contains("is-open"));
+}
+
+function closeAiModal(opts = {}) {
+  const layer = $("ai-modal");
+  if (!layer || !layer.classList.contains("is-open")) return;
+  layer.classList.remove("is-open");
+  layer.setAttribute("aria-hidden", "true");
+  $("btn-settings")?.classList.remove("on");
+  if (
+    !opts.fromPopState &&
+    state.tier === "narrowest" &&
+    typeof history !== "undefined" &&
+    history.state?.eddySettings === true
+  ) {
+    state.suppressNextPop = true;
+    history.back();
+  }
+}
+
 async function openAiModal(tab = "translation") {
   closePopovers();
   if (!state.ai) {
@@ -2658,11 +2680,24 @@ async function openAiModal(tab = "translation") {
   populateAiForm(state.ai);
   applyPrefs();
   switchAiTab(tab);
-  $("ai-modal").hidden = false;
+  const wasOpen = isSettingsOpen();
+  const layer = $("ai-modal");
+  layer.classList.add("is-open");
+  layer.setAttribute("aria-hidden", "false");
+  $("btn-settings")?.classList.add("on");
+  if (
+    !wasOpen &&
+    state.tier === "narrowest" &&
+    typeof history !== "undefined" &&
+    typeof history.pushState === "function" &&
+    history.state?.eddySettings !== true
+  ) {
+    history.pushState({ ...(history.state || {}), eddySettings: true }, "");
+  }
   getAiSettings()
     .then((fresh) => {
       state.ai = fresh;
-      if (!$("ai-modal").hidden && !$("ai-tr-key").value && !$("ai-sum-key").value) {
+      if (isSettingsOpen() && !$("ai-tr-key").value && !$("ai-sum-key").value) {
         populateAiForm(fresh);
       }
     })
@@ -2743,7 +2778,7 @@ async function saveAiModal(e) {
     state.ai = updated;
     $("ai-tr-key").value = "";
     $("ai-sum-key").value = "";
-    $("ai-modal").hidden = true;
+    closeAiModal();
     if (state.reader) {
       renderReader({ preserveScroll: true });
     }
@@ -4132,8 +4167,8 @@ function wireEvents() {
       $("add-modal").hidden = true;
       return;
     }
-    if (!$("ai-modal").hidden) {
-      $("ai-modal").hidden = true;
+    if (isSettingsOpen()) {
+      closeAiModal({ fromPopState: true });
       return;
     }
     if (!$("context-menu").hidden || POPOVER_IDS.some((id) => !$(id).hidden)) {
@@ -4177,7 +4212,7 @@ function wireEvents() {
       ($("pair-view") && !$("pair-view").hidden) ||
       !$("dialog-modal").hidden ||
       !$("add-modal").hidden ||
-      !$("ai-modal").hidden ||
+      isSettingsOpen() ||
       !$("search-modal").hidden ||
       !$("lightbox").hidden
     ) {
@@ -4719,7 +4754,7 @@ function wireEvents() {
     openAiModal(state.aiTab || "translation");
   });
   $("btn-sign-out").addEventListener("click", async () => {
-    $("ai-modal").hidden = true;
+    closeAiModal({ fromPopState: true });
     closePopovers();
     try {
       await logoutDevice();
@@ -4884,19 +4919,11 @@ function wireEvents() {
     }
   });
 
-  // Settings Modal (Translation, Summaries, Reading, Device)
-  $("ai-modal-close").addEventListener("click", () => {
-    $("ai-modal").hidden = true;
-  });
-  $("ai-modal-cancel").addEventListener("click", () => {
-    $("ai-modal").hidden = true;
-  });
-  $("ai-modal-done").addEventListener("click", () => {
-    $("ai-modal").hidden = true;
-  });
-  $("ai-modal").addEventListener("click", (e) => {
-    if (e.target === $("ai-modal")) $("ai-modal").hidden = true;
-  });
+  // Settings Drawer (Translation, Summaries, Reading, Device)
+  $("ai-modal-close").addEventListener("click", () => closeAiModal());
+  $("ai-modal-cancel").addEventListener("click", () => closeAiModal());
+  $("ai-modal-done").addEventListener("click", () => closeAiModal());
+  $("settings-scrim").addEventListener("click", () => closeAiModal());
   $("ai-tabs").addEventListener("click", (e) => {
     const b = e.target.closest("[data-ai-tab]");
     if (b) switchAiTab(b.dataset.aiTab);
@@ -5108,8 +5135,8 @@ function wireEvents() {
 
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       e.preventDefault();
-      if ($("ai-modal").hidden) openAiModal(state.aiTab || "translation");
-      else $("ai-modal").hidden = true;
+      if (isSettingsOpen()) closeAiModal();
+      else openAiModal(state.aiTab || "translation");
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -5146,8 +5173,8 @@ function wireEvents() {
         $("add-modal").hidden = true;
         return;
       }
-      if (!$("ai-modal").hidden) {
-        $("ai-modal").hidden = true;
+      if (isSettingsOpen()) {
+        closeAiModal();
         return;
       }
       if (POPOVER_IDS.some((id) => !$(id).hidden)) {

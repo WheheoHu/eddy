@@ -409,12 +409,11 @@
             </svg>
           </span>
         </div>
-        <button id="btn-settings" type="button" class="settings-bar-btn" title="Settings (Cmd+,)">
+        <button id="btn-settings" type="button" class="icon-btn" title="Settings (Cmd+,)" aria-label="Settings">
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.9"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>Settings</span>
         </button>
       </footer>
     </div>
@@ -529,23 +528,26 @@
   </section>
 </div>
 
-<!-- Settings Modal -->
-<div id="ai-modal" class="modal-backdrop" hidden>
-  <section class="panel modal-card ai-modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
-    <div class="modal-head">
-      <h2 id="ai-modal-title">Settings</h2>
-      <button id="ai-modal-close" type="button" class="icon-btn icon-btn-sm" title="Close">
+<!-- Left Full-Height Settings Drawer -->
+<div id="ai-modal" class="settings-layer" aria-hidden="true">
+  <div id="settings-scrim" class="settings-scrim" aria-hidden="true"></div>
+  <section id="settings-drawer" class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <header class="settings-head">
+      <h2 id="ai-modal-title" class="settings-title">Settings</h2>
+      <button id="ai-modal-close" type="button" class="icon-btn" title="Close settings">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
         </svg>
       </button>
-    </div>
+    </header>
 
-    <div class="segmented full" id="ai-tabs">
-      <button type="button" class="grow active" data-ai-tab="translation">Translation</button>
-      <button type="button" class="grow" data-ai-tab="summary">Summaries</button>
-      <button type="button" class="grow" data-ai-tab="reading">Reading</button>
-      <button type="button" class="grow" data-ai-tab="device">Device</button>
+    <div class="settings-tabs-wrap">
+      <div class="segmented full" id="ai-tabs">
+        <button type="button" class="grow active" data-ai-tab="translation">Translation</button>
+        <button type="button" class="grow" data-ai-tab="summary">Summaries</button>
+        <button type="button" class="grow" data-ai-tab="reading">Reading</button>
+        <button type="button" class="grow" data-ai-tab="device">Device</button>
+      </div>
     </div>
 
     <datalist id="ai-lang-datalist">
@@ -555,7 +557,7 @@
       <option value="日本語"></option>
     </datalist>
 
-    <form id="ai-form" class="stack-md">
+    <form id="ai-form" class="settings-form">
       <div id="ai-pane-translation" class="stack-md" data-ai-pane="translation">
         <div class="stack-sm">
           <span class="field-label">Protocol</span>
@@ -732,13 +734,14 @@
         </div>
       </div>
 
-      <div id="ai-modal-error" class="error-text small" role="alert"></div>
-
-      <div class="row end">
-        <button id="ai-modal-cancel" type="button" class="btn">Cancel</button>
-        <button id="ai-modal-save" type="submit" class="btn primary">Save</button>
-        <button id="ai-modal-done" type="button" class="btn primary" hidden>Done</button>
-      </div>
+      <footer class="settings-foot">
+        <div id="ai-modal-error" class="error-text small" role="alert"></div>
+        <div class="row end">
+          <button id="ai-modal-cancel" type="button" class="btn">Cancel</button>
+          <button id="ai-modal-save" type="submit" class="btn primary">Save</button>
+          <button id="ai-modal-done" type="button" class="btn primary" hidden>Done</button>
+        </div>
+      </footer>
     </form>
   </section>
 </div>

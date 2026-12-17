@@ -723,24 +723,6 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   color: var(--text1);
 }
 .mode-pill-knob svg { width: 15px; height: 15px; }
-.settings-bar-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 10px;
-  border: none;
-  border-radius: var(--r-control);
-  background: transparent;
-  color: var(--text2);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.settings-bar-btn:hover { background: var(--hover); color: var(--text1); }
-.settings-bar-btn:active { background: var(--press); color: var(--text1); }
-.settings-bar-btn svg { width: 15.5px; height: 15.5px; flex: 0 0 auto; }
 
 /* ================================================================
    Middle List Column (ColumnTitle + ArticleRow + CollectionRow)
@@ -1696,20 +1678,77 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .dialog-card { max-width: 390px; padding: 18px; }
 .dialog-title { margin: 0; font-size: 15.5px; font-weight: 700; color: var(--text1); }
 .dialog-message { margin: 0; line-height: 1.48; }
-.ai-modal-card {
-  max-width: 500px;
-  max-height: min(88dvh, 780px);
+/* Left Full-Height Settings Drawer (slides rightward from left edge) */
+.settings-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 52;
+  pointer-events: none;
+  visibility: hidden;
+  transition: visibility 0s linear 0.28s;
+}
+.settings-layer.is-open {
+  pointer-events: auto;
+  visibility: visible;
+  transition: visibility 0s linear 0s;
+}
+.settings-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  opacity: 0;
+  transition: opacity 0.26s var(--ease-pane);
+}
+.settings-layer.is-open .settings-scrim {
+  opacity: 1;
+}
+.settings-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: min(432px, 90vw);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  background: var(--page);
+  border-right: 1px solid var(--line);
+  box-shadow: 0 0 0 rgba(0, 0, 0, 0);
+  transform: translate3d(-102%, 0, 0);
+  will-change: transform;
+  transition:
+    transform 0.28s var(--ease-pane),
+    box-shadow 0.28s ease-out;
 }
-.ai-modal-card #ai-tabs { margin-bottom: 12px; flex: 0 0 auto; }
-.ai-modal-card #ai-form {
+.settings-layer.is-open .settings-drawer {
+  transform: translate3d(0, 0, 0);
+  box-shadow: 14px 0 40px rgba(0, 0, 0, 0.24);
+}
+.settings-head {
+  height: calc(var(--strip) + env(safe-area-inset-top, 0px));
+  min-height: calc(var(--strip) + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0 calc(20px + env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.settings-title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--text1);
+}
+.settings-tabs-wrap {
+  padding: 14px calc(20px + env(safe-area-inset-right, 0px)) 6px calc(20px + env(safe-area-inset-left, 0px));
+  flex: 0 0 auto;
+}
+.settings-form {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  gap: 12px;
 }
 #ai-pane-translation,
 #ai-pane-summary,
@@ -1718,9 +1757,20 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 2px 2px 4px;
+  align-content: start;
+  padding: 12px calc(20px + env(safe-area-inset-right, 0px)) 20px calc(20px + env(safe-area-inset-left, 0px));
 }
-#ai-tr-glossary { min-height: 56px; }
+#ai-tr-glossary { min-height: 64px; }
+.settings-foot {
+  min-height: calc(var(--bottom-bar) + env(safe-area-inset-bottom, 0px));
+  padding: 10px calc(20px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--page);
+  display: grid;
+  gap: 8px;
+  align-content: center;
+  flex: 0 0 auto;
+}
 .ai-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
 .check-row {
   display: flex;
@@ -2022,14 +2072,6 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .folder-caret svg { width: 12px; height: 12px; }
   .side-folder-children .side-row { padding-left: 34px; }
   .status-footer { padding: 10px 20px; font-size: 13px; }
-  .settings-bar-btn {
-    height: 42px;
-    padding: 0 12px;
-    gap: 8px;
-    font-size: 15.5px;
-    border-radius: 10px;
-  }
-  .settings-bar-btn svg { width: 18px; height: 18px; }
 
   .toc-row { min-height: 46px; padding: 10px 12px; font-size: 15.5px; }
   .column-title-wrap { padding: 6px 18px 14px; }
@@ -2104,7 +2146,15 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .ctx-sheet-title { font-size: 14px; }
   .ctx-back-btn { font-size: 16px; padding: 6px 10px 6px 2px; }
   .segmented button { min-height: 38px; font-size: 14.5px; }
-  .ai-modal-card #ai-tabs button {
+  .settings-scrim { display: none; }
+  .settings-drawer {
+    width: 100%;
+    max-width: none;
+    border-right: none;
+  }
+  .settings-layer.is-open .settings-drawer { box-shadow: none; }
+  .settings-title { font-size: 18.5px; }
+  .settings-drawer #ai-tabs button {
     padding: 4px 6px;
     font-size: 13.5px;
     white-space: nowrap;
@@ -2140,6 +2190,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .folder-caret svg,
   .summary-panel,
   .toc-panel,
+  .settings-layer,
+  .settings-scrim,
+  .settings-drawer,
   .switch-knob,
   .reader-scroll.is-springing {
     transition: none !important;
