@@ -200,15 +200,27 @@
               <div class="summary-panel-inner">
                 <div class="summary-panel-head">
                   <span class="summary-panel-title">Summary</span>
-                  <button id="summary-close" type="button" class="icon-btn icon-btn-sm" title="Hide summary">
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-                    </svg>
-                  </button>
+                  <div class="row">
+                    <button id="summary-regenerate" type="button" class="btn small" hidden>Regenerate</button>
+                    <button id="summary-close" type="button" class="icon-btn icon-btn-sm" title="Hide summary">
+                      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                  </div>
                 </div>
                 <div id="summary-panel-body" class="summary-panel-body"></div>
               </div>
             </section>
+
+            <!-- Live Translation Status Bar -->
+            <div id="translation-bar" class="translation-bar" hidden aria-live="polite">
+              <span id="translation-bar-text" class="small muted">Translating…</span>
+              <div class="row">
+                <button id="translation-bar-retry" type="button" class="btn small" hidden>Continue</button>
+                <button id="translation-bar-cancel" type="button" class="btn small" hidden>Cancel</button>
+              </div>
+            </div>
 
             <!-- Reader stage (edge indicator + PDF iframe or scrollable reflowed article) -->
             <div id="reader-stage" class="reader-stage">
@@ -387,7 +399,7 @@
         <span id="sync-label" class="sync-label">Connecting…</span>
       </div>
 
-      <!-- Bottom Mode / Device Bar (56px, aligned with List FilterBar) -->
+      <!-- Bottom Mode / Settings Bar (56px, aligned with List FilterBar) -->
       <footer id="sidebar-mode-bar" class="bottom-bar sidebar-mode-bar">
         <div class="mode-pill" title="Three-Pane Web Reader">
           <span class="mode-pill-knob">
@@ -397,10 +409,10 @@
             </svg>
           </span>
         </div>
-        <button id="btn-device-menu" type="button" class="icon-btn" title="Paired device &amp; sign out">
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.3"/>
-            <path d="M5.7 8.15l1.6 1.6 3.1-3.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+        <button id="btn-settings" type="button" class="icon-btn" title="Settings (Cmd+,)" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.9"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
       </footer>
@@ -499,12 +511,251 @@
   </section>
 </div>
 
+<!-- Native-Style Action / Rename / Confirm Dialog -->
+<div id="dialog-modal" class="modal-backdrop" hidden>
+  <section class="panel modal-card dialog-card" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <form id="dialog-form" class="stack-md">
+      <div class="stack-sm">
+        <h2 id="dialog-title" class="dialog-title"></h2>
+        <p id="dialog-message" class="small muted dialog-message" hidden></p>
+      </div>
+      <input id="dialog-input" class="input" type="text" autocomplete="off" hidden>
+      <div class="row end">
+        <button id="dialog-cancel" type="button" class="btn">Cancel</button>
+        <button id="dialog-confirm" type="submit" class="btn primary">OK</button>
+      </div>
+    </form>
+  </section>
+</div>
+
+<!-- Left Full-Height Settings Drawer -->
+<div id="ai-modal" class="settings-layer" aria-hidden="true">
+  <div id="settings-scrim" class="settings-scrim" aria-hidden="true"></div>
+  <section id="settings-drawer" class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <header class="settings-head">
+      <h2 id="ai-modal-title" class="settings-title">Settings</h2>
+      <button id="ai-modal-close" type="button" class="icon-btn" title="Close settings">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </header>
+
+    <div class="settings-tabs-wrap">
+      <div class="segmented full" id="ai-tabs">
+        <button type="button" class="grow active" data-ai-tab="translation">Translation</button>
+        <button type="button" class="grow" data-ai-tab="summary">Summaries</button>
+        <button type="button" class="grow" data-ai-tab="reading">Reading</button>
+        <button type="button" class="grow" data-ai-tab="device">Device</button>
+      </div>
+    </div>
+
+    <datalist id="ai-lang-datalist">
+      <option value="简体中文"></option>
+      <option value="繁體中文"></option>
+      <option value="English"></option>
+      <option value="日本語"></option>
+    </datalist>
+
+    <form id="ai-form" class="settings-form">
+      <div id="ai-pane-translation" class="stack-md" data-ai-pane="translation">
+        <div class="stack-sm">
+          <span class="field-label">Protocol</span>
+          <div class="segmented full" id="ai-tr-proto">
+            <button type="button" class="grow active" data-proto="auto">Auto</button>
+            <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+            <button type="button" class="grow" data-proto="gemini">Gemini</button>
+          </div>
+        </div>
+
+        <label class="field">
+          <span class="field-label">API URL</span>
+          <input id="ai-tr-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+        </label>
+
+        <label class="field">
+          <span class="field-label">Model</span>
+          <input id="ai-tr-model" class="input" type="text" placeholder="gpt-4.1-mini" autocomplete="off">
+        </label>
+
+        <div class="field">
+          <span class="field-label">API Key (encrypted on server)</span>
+          <div class="row">
+            <input id="ai-tr-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+            <button id="ai-tr-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+          </div>
+        </div>
+
+        <label class="check-row small">
+          <input id="ai-share-provider" type="checkbox" checked>
+          <span>Use same provider &amp; API key for Summaries</span>
+        </label>
+
+        <div class="ai-grid-2">
+          <label class="field">
+            <span class="field-label">Translate Into</span>
+            <input id="ai-tr-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
+          </label>
+          <label class="field">
+            <span class="field-label">Concurrency (<span id="ai-tr-conc-val">2</span>)</span>
+            <input id="ai-tr-conc" class="range-input" type="range" min="1" max="8" step="1" value="2" aria-label="Translation concurrent requests">
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Glossary (optional, term = translation)</span>
+          <textarea id="ai-tr-glossary" class="input" rows="2" placeholder="Ray Tracing = 光线追踪"></textarea>
+        </label>
+
+        <label class="check-row small">
+          <input id="ai-tr-sync" type="checkbox" checked>
+          <span>Sync translations across devices</span>
+        </label>
+
+        <div class="row ai-test-row">
+          <button id="ai-tr-test" type="button" class="btn small">Test Translation</button>
+          <span id="ai-tr-test-note" class="small muted ai-test-note"></span>
+        </div>
+      </div>
+
+      <div id="ai-pane-summary" class="stack-md" data-ai-pane="summary" hidden>
+        <div id="ai-sum-shared-note" class="pair-tip small muted" hidden>
+          Sharing provider and API key from Translation. Uncheck in the Translation tab to configure a separate model for Summaries.
+        </div>
+
+        <div id="ai-sum-provider-fields" class="stack-md">
+          <div class="stack-sm">
+            <span class="field-label">Protocol</span>
+            <div class="segmented full" id="ai-sum-proto">
+              <button type="button" class="grow active" data-proto="auto">Auto</button>
+              <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+              <button type="button" class="grow" data-proto="gemini">Gemini</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">API URL</span>
+            <input id="ai-sum-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+          </label>
+
+          <label class="field">
+            <span class="field-label">Model</span>
+            <input id="ai-sum-model" class="input" type="text" placeholder="gpt-4.1" autocomplete="off">
+          </label>
+
+          <div class="field">
+            <span class="field-label">API Key (encrypted on server)</span>
+            <div class="row">
+              <input id="ai-sum-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+              <button id="ai-sum-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Concurrency (<span id="ai-sum-conc-val">1</span>)</span>
+            <input id="ai-sum-conc" class="range-input" type="range" min="1" max="8" step="1" value="1" aria-label="Summary concurrent requests">
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Summary Language</span>
+          <input id="ai-sum-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
+        </label>
+
+        <label class="check-row small">
+          <input id="ai-sum-sync" type="checkbox" checked>
+          <span>Sync summaries across devices</span>
+        </label>
+
+        <div class="row ai-test-row">
+          <button id="ai-sum-test" type="button" class="btn small">Test Summary</button>
+          <span id="ai-sum-test-note" class="small muted ai-test-note"></span>
+        </div>
+      </div>
+
+      <div id="ai-pane-reading" class="stack-md" data-ai-pane="reading" hidden>
+        <div class="stack-sm">
+          <div class="field-label">Appearance</div>
+          <div class="segmented full" id="settings-appearance">
+            <button type="button" class="grow active" data-appearance="app">App</button>
+            <button type="button" class="grow" data-appearance="light">Light</button>
+            <button type="button" class="grow" data-appearance="dark">Dark</button>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div class="field-label">Typeface</div>
+          <div class="segmented full" id="settings-font">
+            <button type="button" class="grow active" data-font="sans">Sans-Serif</button>
+            <button type="button" class="grow" data-font="serif">Serif</button>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div class="pref-row">
+            <span class="field-label">Text Size</span>
+            <span id="settings-size-val" class="small muted mono">17px</span>
+          </div>
+          <input id="settings-size-range" class="range-input" type="range" min="14" max="24" step="1" value="17" aria-label="Text size">
+        </div>
+
+        <div class="stack-sm">
+          <div class="pref-row">
+            <span class="field-label">Line Width</span>
+            <span id="settings-width-val" class="small muted mono">700px</span>
+          </div>
+          <input id="settings-width-range" class="range-input" type="range" min="540" max="880" step="20" value="700" aria-label="Line width">
+        </div>
+
+        <div class="stack-sm">
+          <div class="pref-row">
+            <span class="field-label">Line Spacing</span>
+            <span id="settings-lh-val" class="small muted mono">1.70</span>
+          </div>
+          <input id="settings-lh-range" class="range-input" type="range" min="1.35" max="1.95" step="0.05" value="1.70" aria-label="Line spacing">
+        </div>
+      </div>
+
+      <div id="ai-pane-device" class="stack-md" data-ai-pane="device" hidden>
+        <div class="stack-sm">
+          <div class="field-label">Connected Browser</div>
+          <div id="pref-device-info" class="small muted"></div>
+        </div>
+        <div class="stack-sm">
+          <div class="field-label">Sync Status</div>
+          <div id="settings-sync-status" class="small muted">Connecting…</div>
+        </div>
+        <div class="pair-tip small muted">
+          Pair another browser or phone with:<br>
+          <code class="mono">eddy-server pairing-code</code>
+        </div>
+        <div class="row">
+          <button id="btn-sign-out" type="button" class="btn danger">Sign Out &amp; Unpair</button>
+        </div>
+      </div>
+
+      <footer class="settings-foot">
+        <div id="ai-modal-error" class="error-text small" role="alert"></div>
+        <div class="row end">
+          <button id="ai-modal-cancel" type="button" class="btn">Cancel</button>
+          <button id="ai-modal-save" type="submit" class="btn primary">Save</button>
+          <button id="ai-modal-done" type="button" class="btn primary" hidden>Done</button>
+        </div>
+      </footer>
+    </form>
+  </section>
+</div>
+
 <!-- Mobile Bottom-Sheet Backdrop -->
 <div id="popover-backdrop" class="popover-backdrop" hidden></div>
 
+<!-- Global Context Menu & Desktop Flyout Submenu -->
+<div id="context-menu" class="popover-menu context-menu menu-list" role="menu" hidden></div>
+<div id="context-submenu" class="popover-menu context-menu context-submenu menu-list" role="menu" hidden></div>
+
 <!-- Popover / Mobile Sheet: Compact Reader More Actions -->
 <div id="more-popover" class="popover-menu more-popover menu-list" hidden>
-  <div id="more-translate-group" class="more-group" hidden>
+  <div id="more-translate-group" class="more-group">
     <div class="menu-heading">Language</div>
     <div id="more-reading-mode" class="segmented full">
       <button type="button" class="grow" data-reading-mode="original">Original</button>
@@ -530,6 +781,9 @@
   <a id="more-original" class="menu-item menu-link" target="_blank" rel="noopener noreferrer" hidden>
     <span class="menu-item-left">Open in Browser</span>
   </a>
+  <button id="more-ai-settings" type="button" class="menu-item">
+    <span class="menu-item-left">AI &amp; Translation Settings…</span>
+  </button>
   <button id="more-delete" type="button" class="menu-item danger" hidden>
     <span class="menu-item-left">Delete from Collection</span>
   </button>
@@ -579,6 +833,9 @@
   <button type="button" class="menu-item" data-reading-mode="original"><span class="menu-check"></span><span>Original</span></button>
   <button type="button" class="menu-item" data-reading-mode="bilingual"><span class="menu-check"></span><span>Bilingual</span></button>
   <button type="button" class="menu-item" data-reading-mode="translation"><span class="menu-check"></span><span>Translation</span></button>
+  <div class="ctx-sep" role="separator"></div>
+  <button id="btn-retranslate" type="button" class="menu-item" hidden><span class="menu-check"></span><span>Retranslate</span></button>
+  <button id="btn-open-ai-settings-tr" type="button" class="menu-item"><span class="menu-check"></span><span>Translation Settings…</span></button>
 </div>
 
 <!-- Popover: Collection Sort (anchored under Sort in List strip) -->
@@ -597,19 +854,6 @@
     <input id="tags-popover-input" class="input grow" type="text" placeholder="New tag">
     <button type="submit" class="btn small primary">Add</button>
   </form>
-</div>
-
-<!-- Popover: Paired Device & Account (anchored above Sidebar bottom button) -->
-<div id="device-popover" class="popover-menu stack-md" hidden>
-  <div class="stack-sm">
-    <div class="field-label">Connected Browser</div>
-    <div id="pref-device-info" class="small muted"></div>
-  </div>
-  <div class="pair-tip small muted">
-    Pair another browser or phone with:<br>
-    <code class="mono">eddy-server pairing-code</code>
-  </div>
-  <button id="btn-sign-out" type="button" class="btn danger small full">Sign Out &amp; Unpair</button>
 </div>
 
 <!-- Image Lightbox -->

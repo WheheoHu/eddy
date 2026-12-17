@@ -61,6 +61,137 @@ export function setFullText(id, on) {
   return request("POST", "items/" + encodeURIComponent(id) + "/full-text", { on });
 }
 
+export function getFeedsFullText() {
+  return request("GET", "feeds/full-text");
+}
+
+export function setFeedFullText(id, mode) {
+  return request("POST", "feeds/" + encodeURIComponent(id) + "/full-text", {
+    mode: mode ?? null,
+  });
+}
+
+export function setCodeLanguage(id, blockId, language) {
+  return request(
+    "POST",
+    "items/" + encodeURIComponent(id) + "/code-language",
+    { block_id: blockId, language: language ?? null }
+  );
+}
+
+export function convertItemToSeries(id, { confirm = false, title = null } = {}) {
+  return request(
+    "POST",
+    "items/" + encodeURIComponent(id) + "/convert-series",
+    { confirm: Boolean(confirm), title: title ?? null }
+  );
+}
+
+export function epubExportUrl(id, fromReader = false) {
+  return (
+    "/api/export/" +
+    encodeURIComponent(id) +
+    "/epub" +
+    (fromReader ? "?from_reader=true" : "")
+  );
+}
+
+export function getAiSettings() {
+  return request("GET", "ai/settings");
+}
+
+export function saveAiSettings(payload) {
+  return request("POST", "ai/settings", payload);
+}
+
+export function testAiProvider(payload) {
+  return request("POST", "ai/test", payload);
+}
+
+export function summarizeItem(id, force = false) {
+  return request("POST", "items/" + encodeURIComponent(id) + "/summarize", {
+    force: Boolean(force),
+  });
+}
+
+export function cancelItemTranslation(id) {
+  return request(
+    "POST",
+    "items/" + encodeURIComponent(id) + "/translate/cancel"
+  );
+}
+
+export async function streamItemTranslation(
+  id,
+  { force = false, focusBlockId = null, signal, onBatch } = {}
+) {
+  const res = await fetch(
+    "/api/items/" + encodeURIComponent(id) + "/translate",
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "x-eddy-web": "1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        force: Boolean(force),
+        focus_block_id: focusBlockId || null,
+      }),
+      signal,
+    }
+  );
+  if (res.status === 401) throw new UnauthorizedError();
+  if (!res.ok) {
+    let message = res.statusText || "HTTP " + res.status;
+    try {
+      const data = await res.json();
+      if (data && data.error) message = data.error;
+    } catch (_) {}
+    throw new Error(message);
+  }
+
+  let doneFrame = null;
+  const handleLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    if (msg.type === "batch") {
+      onBatch?.(msg);
+    } else if (msg.type === "done") {
+      doneFrame = msg;
+    } else if (msg.type === "error") {
+      throw new Error(msg.error || "Translation failed.");
+    }
+  };
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        handleLine(line);
+        nl = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+  } else {
+    const text = await res.text();
+    for (const line of text.split("\n")) {
+      handleLine(line);
+    }
+  }
+  return doneFrame;
+}
+
 export function saveProgress(id, payload, keepalive = false) {
   return request(
     "POST",

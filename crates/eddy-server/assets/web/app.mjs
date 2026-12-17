@@ -1,6 +1,11 @@
 import {
   LiveSocket,
   UnauthorizedError,
+  cancelItemTranslation,
+  convertItemToSeries,
+  epubExportUrl,
+  getAiSettings,
+  getFeedsFullText,
   getReader,
   getSession,
   logoutDevice,
@@ -8,10 +13,17 @@ import {
   refreshServer,
   resolveLink,
   rpc,
+  saveAiSettings,
   saveProgress,
+  setCodeLanguage,
+  setFeedFullText,
   setFullText,
+  streamItemTranslation,
+  summarizeItem,
+  testAiProvider,
 } from "./api.mjs";
 import {
+  codeLanguageDisplayName,
   domPointFromUtf16Offset,
   renderBlocksHtml,
   utf16OffsetFromDomPoint,
@@ -89,6 +101,7 @@ const state = {
   listFilter: "all", // "starred" | "unread" | "all"
   collectionSort: localStorage.getItem("eddy.web.collSort") || "added", // "added" | "read" | "title"
   feeds: [],
+  feedFullText: {},
   folders: [],
   tags: [],
   collection: [],
@@ -112,6 +125,23 @@ const state = {
   edgePullShift: 0,
   springTimer: null,
   pageTurnTimer: null,
+  dialogResolve: null,
+  ctx: null,
+  contextTargetEl: null,
+  suppressClickUntil: 0,
+
+  // AI settings & live translation / summary state
+  ai: null,
+  aiTab: "translation",
+  aiTrProto: "auto",
+  aiSumProto: "auto",
+  aiTrRemoveKey: false,
+  aiSumRemoveKey: false,
+  translatingItemId: null,
+  translationAbort: null,
+  translationStopped: false,
+  translationFlushTimer: null,
+  summarizingItemId: null,
 
   // Four-tier pane layout state
   tier: "wide",
@@ -183,11 +213,22 @@ function applyPrefs() {
   $("pref-lh-val").textContent = p.lh.toFixed(2);
   $("pref-lh-range").value = String(p.lh);
 
-  for (const btn of $("pref-font").querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.dataset.font === p.font);
+  $("settings-size-val").textContent = `${p.size}px`;
+  $("settings-size-range").value = String(p.size);
+  $("settings-width-val").textContent = `${p.width}px`;
+  $("settings-width-range").value = String(p.width);
+  $("settings-lh-val").textContent = p.lh.toFixed(2);
+  $("settings-lh-range").value = String(p.lh);
+
+  for (const id of ["pref-font", "settings-font"]) {
+    for (const btn of $(id).querySelectorAll("button")) {
+      btn.classList.toggle("active", btn.dataset.font === p.font);
+    }
   }
-  for (const btn of $("pref-appearance").querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.dataset.appearance === p.appearance);
+  for (const id of ["pref-appearance", "settings-appearance"]) {
+    for (const btn of $(id).querySelectorAll("button")) {
+      btn.classList.toggle("active", btn.dataset.appearance === p.appearance);
+    }
   }
 
   localStorage.setItem("eddy.web.font", p.font);
@@ -417,6 +458,7 @@ function showPairView(errorMsg = "") {
     state.live.stop();
     state.live = null;
   }
+  closeAiModal({ fromPopState: true });
   state.session = null;
   $("workspace").hidden = true;
   $("pair-view").hidden = false;
@@ -439,7 +481,17 @@ async function enterApp(session) {
   handleViewportResize();
   updateSessionInfo();
   startLiveSocket();
-  await Promise.all([loadNavigation(), loadList(true)]);
+  await Promise.all([
+    loadNavigation(),
+    loadList(true),
+    getAiSettings()
+      .then((ai) => {
+        state.ai = ai;
+      })
+      .catch(() => {
+        state.ai = null;
+      }),
+  ]);
 }
 
 function updateSessionInfo() {
@@ -461,6 +513,8 @@ function setSyncFooter(status) {
   } else {
     label.textContent = "Sync server offline";
   }
+  const settingsStatus = $("settings-sync-status");
+  if (settingsStatus) settingsStatus.textContent = label.textContent;
 }
 
 function startLiveSocket() {
@@ -552,14 +606,16 @@ function showsBottomFilter(sel = state.selection) {
 }
 
 async function loadNavigation() {
-  const [feedsRes, foldersRes, tagsRes, collRes, contRes] = await Promise.all([
+  const [feedsRes, foldersRes, tagsRes, collRes, contRes, feedFtRes] = await Promise.all([
     rpc("feeds.list"),
     rpc("folders"),
     rpc("tags.list"),
     rpc("collection", {}),
     rpc("items.list", { scope: "continue", unread: false, limit: 1, offset: 0 }),
+    getFeedsFullText().catch(() => ({})),
   ]);
   state.feeds = feedsRes.feeds || [];
+  state.feedFullText = feedFtRes && typeof feedFtRes === "object" ? feedFtRes : {};
   state.folders = foldersRes.folders || [];
   state.tags = tagsRes.tags || [];
   state.collection = collRes.entries || [];
@@ -667,7 +723,6 @@ function renderSidebar() {
         <span class="side-icon">${ICON_SVG.tag}</span>
         <span class="label">${escapeHtml(tag.name)}</span>
         <span class="count">${formatCount(tag.count)}</span>
-        <button type="button" class="row-action" data-delete-tag="${escapeAttr(tag.name)}" title="Delete tag">\u00D7</button>
       </div>`;
     }
   }
@@ -684,7 +739,6 @@ function renderFeedRow(feed, activeCheck) {
     </span>
     <span class="label">${escapeHtml(feed.title)}</span>
     <span class="count">${formatCount(feed.unread)}</span>
-    <button type="button" class="row-action" data-remove-feed="${escapeAttr(feed.id)}" data-remove-feed-title="${escapeAttr(feed.title)}" title="Unsubscribe">\u00D7</button>
   </div>`;
 }
 
@@ -1023,6 +1077,9 @@ function syncReaderStatusButtons() {
 
 function closeActiveItem() {
   flushProgress(true).catch(() => {});
+  cancelActiveTranslation({ quiet: true });
+  state.translationStopped = false;
+  state.summarizingItemId = null;
   cancelPageTurn();
   state.nextArrival = null;
   state.activeItemId = null;
@@ -1041,6 +1098,13 @@ async function openItem(id, opts = {}) {
   if (!id) return;
   flushProgress(true).catch(() => {});
   const prevId = state.activeItemId;
+  if (state.translatingItemId && state.translatingItemId !== id) {
+    cancelActiveTranslation({ quiet: true });
+  }
+  if (prevId !== id) {
+    state.translationStopped = false;
+    state.summarizingItemId = null;
+  }
   const readerWasVisible = state.tier !== "narrowest" || state.place === "reader";
   state.prevReaderTitle = state.reader?.item?.title || "";
   state.nextArrival =
@@ -1100,29 +1164,306 @@ function renderActiveSelection() {
 function renderSummaryPanel(b) {
   const panel = $("summary-panel");
   const body = $("summary-panel-body");
+  const regenBtn = $("summary-regenerate");
   const open = Boolean(b && state.showSummary);
   panel.classList.toggle("is-open", open);
   $("btn-summary").classList.toggle("on", open);
   if (!b) {
     body.innerHTML = "";
+    if (regenBtn) regenBtn.hidden = true;
     return;
   }
-  if (b.summary) {
+  const busy = state.summarizingItemId === b.item.id;
+  if (regenBtn) {
+    regenBtn.hidden = !(b.summary && state.ai?.summary_configured && !busy);
+    regenBtn.disabled = busy;
+  }
+  if (busy) {
+    body.innerHTML = `<p class="small muted">Generating summary\u2026</p>`;
+  } else if (b.summary) {
     body.innerHTML = `<p class="summary-tldr">${escapeHtml(b.summary.tldr)}</p>${
       b.summary.points?.length
         ? `<ul class="summary-points">${b.summary.points.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>`
         : ""
     }`;
+  } else if (state.ai?.summary_configured) {
+    body.innerHTML = `<div class="row"><span class="small muted grow">No summary for this item yet.</span><button type="button" class="btn small primary" data-generate-summary="1">Generate Summary</button></div>`;
   } else {
-    body.innerHTML = `<p class="small muted">No synced summary for this item yet. Generate summaries in the macOS Eddy app and they will sync here automatically.</p>`;
+    body.innerHTML = `<div class="row"><span class="small muted grow">Configure an AI provider to generate summaries here, or sync them from the macOS app.</span><button type="button" class="btn small" data-open-ai-summary="1">Configure AI Summary\u2026</button></div>`;
   }
 }
 
+function effectiveReaderMode(b = state.reader) {
+  if (!b) return "original";
+  const hasOrRunning = Boolean(
+    b.translation || state.translatingItemId === b.item?.id
+  );
+  return hasOrRunning ? state.readingMode : "original";
+}
+
 function updateTranslateMenu() {
+  const activeMode = effectiveReaderMode();
   for (const btn of $("translate-popover").querySelectorAll("[data-reading-mode]")) {
-    const active = btn.dataset.readingMode === state.readingMode;
+    const active = btn.dataset.readingMode === activeMode;
     btn.classList.toggle("active", active);
     btn.querySelector(".menu-check").textContent = active ? "\u2713" : "";
+  }
+  const reBtn = $("btn-retranslate");
+  if (reBtn) {
+    reBtn.hidden = !(state.reader && state.ai?.translation_configured);
+  }
+}
+
+function updateTranslationBar() {
+  const bar = $("translation-bar");
+  if (!bar) return;
+  const b = state.reader;
+  if (!b) {
+    bar.hidden = true;
+    return;
+  }
+  const running = state.translatingItemId === b.item.id;
+  const paused =
+    !running &&
+    state.translationStopped &&
+    state.readingMode !== "original" &&
+    !b.translation?.complete;
+  if (!running && !paused) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const lang =
+    b.translation?.target_language ||
+    state.ai?.settings?.target_language ||
+    "target language";
+  const count = b.translation?.segments
+    ? Object.keys(b.translation.segments).length
+    : 0;
+  if (running) {
+    $("translation-bar-text").textContent =
+      count > 0
+        ? `Translating into ${lang}\u2026 (${count} blocks)`
+        : `Translating into ${lang}\u2026`;
+    $("translation-bar-cancel").hidden = false;
+    $("translation-bar-retry").hidden = true;
+  } else {
+    $("translation-bar-text").textContent = `Translation paused (${lang})`;
+    $("translation-bar-cancel").hidden = true;
+    $("translation-bar-retry").hidden = false;
+  }
+}
+
+function cancelActiveTranslation({ quiet = false } = {}) {
+  const id = state.translatingItemId;
+  clearTimeout(state.translationFlushTimer);
+  state.translationFlushTimer = null;
+  if (state.translationAbort) {
+    try {
+      state.translationAbort.abort();
+    } catch (_) {}
+    state.translationAbort = null;
+  }
+  state.translatingItemId = null;
+  if (id) {
+    cancelItemTranslation(id).catch(() => {});
+    if (!quiet) {
+      state.translationStopped = true;
+    }
+  }
+  updateTranslationBar();
+  if (state.reader) {
+    const trBtn = $("btn-translate");
+    trBtn.classList.toggle(
+      "on",
+      Boolean(state.reader.translation && state.readingMode !== "original")
+    );
+  }
+}
+
+async function startItemTranslation({ force = false } = {}) {
+  const b = state.reader;
+  if (!b) return;
+  const itemId = b.item.id;
+  if (!state.ai?.translation_configured) {
+    toast("Configure an API key in Translation Settings first.");
+    openAiModal("translation");
+    return;
+  }
+  if (state.translatingItemId === itemId && !force) {
+    return;
+  }
+  if (state.translatingItemId) {
+    cancelActiveTranslation({ quiet: true });
+  }
+  if (b.item.format === "pdf" && b.has_raw_file && state.pdfMode === "pdf") {
+    const hasBlocks = Boolean(b.document?.blocks?.length);
+    if (hasBlocks) {
+      state.pdfMode = "text";
+      renderReader();
+    }
+  }
+
+  const targetLang = state.ai.settings?.target_language || "简体中文";
+  if (force && state.reader?.item?.id === itemId) {
+    state.reader.translation = {
+      target_language: targetLang,
+      complete: false,
+      segments: {},
+    };
+    renderReader({ preserveScroll: true });
+  }
+
+  const abort = new AbortController();
+  state.translatingItemId = itemId;
+  state.translationAbort = abort;
+  state.translationStopped = false;
+  updateTranslationBar();
+  $("btn-translate").classList.add("on");
+  $("btn-translate").title = `Translating into ${targetLang}\u2026`;
+
+  const focusBlockId = measureCurrentReadingPosition()?.block_id || null;
+  let renderedFirstBatch = false;
+  const scheduleRender = () => {
+    if (!renderedFirstBatch) {
+      renderedFirstBatch = true;
+      if (state.activeItemId === itemId && state.reader) {
+        renderReader({ preserveScroll: true });
+      }
+      return;
+    }
+    if (state.translationFlushTimer) return;
+    state.translationFlushTimer = setTimeout(() => {
+      state.translationFlushTimer = null;
+      if (state.activeItemId === itemId && state.reader) {
+        renderReader({ preserveScroll: true });
+      }
+    }, 350);
+  };
+
+  try {
+    const done = await streamItemTranslation(itemId, {
+      force,
+      focusBlockId,
+      signal: abort.signal,
+      onBatch(msg) {
+        if (state.activeItemId !== itemId || !state.reader) return;
+        const lang = msg.target_language || targetLang;
+        if (
+          !state.reader.translation ||
+          state.reader.translation.target_language !== lang
+        ) {
+          state.reader.translation = {
+            target_language: lang,
+            complete: false,
+            segments: {},
+          };
+        }
+        if (msg.segments && typeof msg.segments === "object") {
+          Object.assign(state.reader.translation.segments, msg.segments);
+        }
+        updateTranslationBar();
+        scheduleRender();
+      },
+    });
+    if (state.translationAbort !== abort) return;
+    clearTimeout(state.translationFlushTimer);
+    state.translationFlushTimer = null;
+    state.translatingItemId = null;
+    state.translationAbort = null;
+    if (done && state.activeItemId === itemId && state.reader) {
+      state.reader.translation = {
+        target_language: done.target_language || targetLang,
+        complete: Boolean(done.complete),
+        segments: done.segments || state.reader.translation?.segments || {},
+      };
+      state.translationStopped = !done.complete;
+      renderReader({ preserveScroll: true });
+    } else {
+      updateTranslationBar();
+    }
+  } catch (err) {
+    if (state.translationAbort !== abort) return;
+    clearTimeout(state.translationFlushTimer);
+    state.translationFlushTimer = null;
+    state.translatingItemId = null;
+    state.translationAbort = null;
+    if (err?.name === "AbortError") {
+      state.translationStopped = true;
+      updateTranslationBar();
+      return;
+    }
+    state.translationStopped = true;
+    updateTranslationBar();
+    handleError(err);
+  }
+}
+
+function setReadingMode(mode) {
+  if (!["original", "bilingual", "translation"].includes(mode)) return;
+  state.readingMode = mode;
+  localStorage.setItem("eddy.web.readingMode", mode);
+  const b = state.reader;
+  if (!b) return;
+  if (mode === "original") {
+    if (state.translatingItemId === b.item.id) {
+      cancelActiveTranslation({ quiet: true });
+    }
+    state.translationStopped = false;
+    renderReader({ preserveScroll: true });
+    return;
+  }
+  if (b.item.format === "pdf" && b.has_raw_file && state.pdfMode === "pdf") {
+    if (b.document?.blocks?.length) {
+      state.pdfMode = "text";
+    }
+  }
+  const desiredLang = state.ai?.settings?.target_language;
+  const needsTranslate =
+    !b.translation ||
+    !b.translation.complete ||
+    (desiredLang && b.translation.target_language !== desiredLang);
+  if (needsTranslate) {
+    if (!state.ai?.translation_configured) {
+      renderReader({ preserveScroll: true });
+      toast("Configure a translation API key to translate articles.");
+      openAiModal("translation");
+      return;
+    }
+    renderReader({ preserveScroll: true });
+    startItemTranslation({ force: false });
+    return;
+  }
+  renderReader({ preserveScroll: true });
+}
+
+async function triggerSummarize(force = false) {
+  const b = state.reader;
+  if (!b) return;
+  const itemId = b.item.id;
+  if (!state.ai?.summary_configured) {
+    toast("Configure an AI provider for Summaries first.");
+    openAiModal("summary");
+    return;
+  }
+  if (state.summarizingItemId === itemId) return;
+  state.summarizingItemId = itemId;
+  state.showSummary = true;
+  renderSummaryPanel(state.reader);
+  try {
+    const summary = await summarizeItem(itemId, force);
+    if (state.activeItemId === itemId && state.reader) {
+      state.reader.summary = summary;
+    }
+  } catch (err) {
+    handleError(err);
+  } finally {
+    if (state.summarizingItemId === itemId) {
+      state.summarizingItemId = null;
+    }
+    if (state.reader) {
+      renderSummaryPanel(state.reader);
+    }
   }
 }
 
@@ -1134,7 +1475,7 @@ function updateSortMenu() {
   }
 }
 
-function renderReader() {
+function renderReader(opts = {}) {
   const b = state.reader;
   if (!b) {
     cancelPageTurn();
@@ -1146,9 +1487,12 @@ function renderReader() {
     $("btn-toc").hidden = true;
     $("sequence-bar").hidden = true;
     renderSummaryPanel(null);
+    updateTranslationBar();
     syncTocClasses();
     return;
   }
+
+  const preserveScrollTop = opts.preserveScroll ? $("reader-scroll").scrollTop : null;
 
   const arrival = state.nextArrival;
   state.nextArrival = null;
@@ -1226,13 +1570,22 @@ function renderReader() {
   }
 
   const trBtn = $("btn-translate");
-  trBtn.classList.toggle("on", Boolean(b.translation && state.readingMode !== "original"));
-  trBtn.disabled = !b.translation;
-  trBtn.title = b.translation
-    ? `Language (${b.translation.target_language})`
-    : "No synced translation for this item";
+  const translatingNow = state.translatingItemId === item.id;
+  trBtn.classList.toggle(
+    "on",
+    Boolean(translatingNow || (b.translation && state.readingMode !== "original"))
+  );
+  trBtn.disabled = false;
+  trBtn.title = translatingNow
+    ? "Translating\u2026"
+    : b.translation
+      ? `Language (${b.translation.target_language})`
+      : state.ai?.translation_configured
+        ? `Translate into ${state.ai.settings?.target_language || "target language"}`
+        : "Translation settings";
 
   renderSummaryPanel(b);
+  updateTranslationBar();
 
   const canFullText = item.kind === "feed" && Boolean(item.url);
   $("btn-fulltext").hidden = !canFullText;
@@ -1362,7 +1715,10 @@ function renderReader() {
 
   state.lastSentBlock = null;
   state.lastSentOffset = 0;
-  if (state.landAtEndId === item.id) {
+  if (preserveScrollTop !== null) {
+    scroller.scrollTop = preserveScrollTop;
+    state.lastReaderScrollTop = scroller.scrollTop;
+  } else if (state.landAtEndId === item.id) {
     state.landAtEndId = null;
     scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     state.lastReaderScrollTop = scroller.scrollTop;
@@ -1564,9 +1920,13 @@ async function deleteActiveItem() {
   if (!b || b.item.kind === "feed") return;
   const targetId = b.series ? b.series.id : b.item.id;
   const label = b.series ? `series "${b.series.title}"` : `"${b.item.title}"`;
-  if (!confirm(`Delete ${label} from your Collection? This cannot be undone.`)) {
-    return;
-  }
+  const res = await showDialog({
+    title: "Delete from Collection",
+    message: `Delete ${label} from your Collection? This cannot be undone.`,
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!res.confirmed) return;
   try {
     await rpc("items.delete", { ids: [targetId] });
     closeActiveItem();
@@ -1588,7 +1948,7 @@ async function setTagOnActive(name, on) {
     });
     if (state.reader?.item.id === b.item.id) {
       state.reader.item.tags = res.tags || [];
-      renderReader();
+      renderReader({ preserveScroll: true });
       renderTagsPopover();
     }
     loadNavigation().catch(() => {});
@@ -1672,9 +2032,12 @@ function endEdgePull(direction, committed) {
 function hasModalOpen() {
   return (
     !$("add-modal").hidden ||
+    isSettingsOpen() ||
     !$("search-modal").hidden ||
+    !$("dialog-modal").hidden ||
     !$("lightbox").hidden ||
-    !$("popover-backdrop").hidden
+    !$("popover-backdrop").hidden ||
+    !$("context-menu").hidden
   );
 }
 
@@ -2073,19 +2436,18 @@ const POPOVER_IDS = [
   "translate-popover",
   "sort-popover",
   "tags-popover",
-  "device-popover",
 ];
 
 function closePopovers() {
   for (const id of POPOVER_IDS) {
     $(id).hidden = true;
   }
+  closeContextMenu(false);
   $("popover-backdrop").hidden = true;
   $("btn-reader-more").classList.remove("on");
   $("btn-typography").classList.remove("on");
   $("btn-tags").classList.remove("on");
   $("btn-sort-collection").classList.remove("on");
-  $("btn-device-menu").classList.remove("on");
 }
 
 function positionPopover(pop, anchor) {
@@ -2116,18 +2478,22 @@ function renderMorePopover() {
   const isPdf = item.format === "pdf" && b.has_raw_file;
 
   const trGroup = $("more-translate-group");
-  trGroup.hidden = !b.translation;
-  if (b.translation) {
-    for (const btn of $("more-reading-mode").querySelectorAll("[data-reading-mode]")) {
-      btn.classList.toggle("active", btn.dataset.readingMode === state.readingMode);
-    }
+  trGroup.hidden = false;
+  const activeMode = effectiveReaderMode(b);
+  for (const btn of $("more-reading-mode").querySelectorAll("[data-reading-mode]")) {
+    btn.classList.toggle("active", btn.dataset.readingMode === activeMode);
   }
 
-  $("more-summary-badge").textContent = state.showSummary
-    ? "On"
-    : b.summary
-      ? "Available"
-      : "None";
+  $("more-summary-badge").textContent =
+    state.summarizingItemId === item.id
+      ? "Generating\u2026"
+      : state.showSummary
+        ? "On"
+        : b.summary
+          ? "Available"
+          : state.ai?.summary_configured
+            ? "Generate"
+            : "Set up";
 
   const canFullText = item.kind === "feed" && Boolean(item.url);
   $("more-fulltext").hidden = !canFullText;
@@ -2188,13 +2554,1604 @@ function switchAddTab(tab) {
   $("add-modal-error").textContent = "";
 }
 
+/* ---------- AI & Translation Settings Modal ---------- */
+
+function switchAiTab(tab) {
+  const valid = ["translation", "summary", "reading", "device"];
+  state.aiTab = valid.includes(tab) ? tab : "translation";
+  for (const b of $("ai-tabs").querySelectorAll("[data-ai-tab]")) {
+    b.classList.toggle("active", b.dataset.aiTab === state.aiTab);
+  }
+  $("ai-pane-translation").hidden = state.aiTab !== "translation";
+  $("ai-pane-summary").hidden = state.aiTab !== "summary";
+  $("ai-pane-reading").hidden = state.aiTab !== "reading";
+  $("ai-pane-device").hidden = state.aiTab !== "device";
+  const isAiTab = state.aiTab === "translation" || state.aiTab === "summary";
+  $("ai-modal-cancel").hidden = !isAiTab;
+  $("ai-modal-save").hidden = !isAiTab;
+  $("ai-modal-done").hidden = isAiTab;
+  $("ai-modal-error").textContent = "";
+}
+
+function setAiProto(role, proto) {
+  const valid = ["auto", "open_ai", "gemini"].includes(proto) ? proto : "auto";
+  if (role === "summary") {
+    state.aiSumProto = valid;
+    for (const b of $("ai-sum-proto").querySelectorAll("[data-proto]")) {
+      b.classList.toggle("active", b.dataset.proto === valid);
+    }
+  } else {
+    state.aiTrProto = valid;
+    for (const b of $("ai-tr-proto").querySelectorAll("[data-proto]")) {
+      b.classList.toggle("active", b.dataset.proto === valid);
+    }
+  }
+}
+
+function syncAiShareState() {
+  const shared = $("ai-share-provider").checked;
+  $("ai-sum-shared-note").hidden = !shared;
+  $("ai-sum-provider-fields").hidden = shared;
+}
+
+function populateAiForm(ai) {
+  const s = ai?.settings || {};
+  const tr = s.translation_provider || null;
+  const sum = s.summary_provider || null;
+
+  state.aiTrRemoveKey = false;
+  state.aiSumRemoveKey = false;
+
+  setAiProto("translation", tr?.protocol || "auto");
+  $("ai-tr-url").value = tr?.base_url || "";
+  $("ai-tr-model").value = tr?.model || "";
+  $("ai-tr-key").value = "";
+  $("ai-tr-key").placeholder = ai?.has_translation_key
+    ? "Saved on server (enter new key to replace)"
+    : "sk-\u2026";
+  $("ai-tr-remove-key").hidden = !ai?.has_translation_key;
+  $("ai-tr-lang").value = s.target_language || "\u7B80\u4F53\u4E2D\u6587";
+  const trConc = clampNum(tr?.max_concurrency || 2, 1, 8, 2);
+  $("ai-tr-conc").value = String(trConc);
+  $("ai-tr-conc-val").textContent = String(trConc);
+  $("ai-tr-glossary").value = s.glossary || "";
+  $("ai-tr-sync").checked = s.sync_translations !== false;
+
+  setAiProto("summary", sum?.protocol || tr?.protocol || "auto");
+  $("ai-sum-url").value = sum?.base_url || "";
+  $("ai-sum-model").value = sum?.model || "";
+  $("ai-sum-key").value = "";
+  $("ai-sum-key").placeholder = ai?.has_summary_key
+    ? "Saved on server (enter new key to replace)"
+    : "sk-\u2026";
+  $("ai-sum-remove-key").hidden = !ai?.has_summary_key;
+  const sumConc = clampNum(sum?.max_concurrency || 1, 1, 8, 1);
+  $("ai-sum-conc").value = String(sumConc);
+  $("ai-sum-conc-val").textContent = String(sumConc);
+  $("ai-sum-lang").value = s.summary_language || s.target_language || "\u7B80\u4F53\u4E2D\u6587";
+  $("ai-sum-sync").checked = s.sync_summaries !== false;
+
+  const sameProvider =
+    !sum ||
+    Boolean(
+      tr &&
+        sum.protocol === tr.protocol &&
+        sum.base_url === tr.base_url &&
+        sum.model === tr.model
+    );
+  $("ai-share-provider").checked = sameProvider;
+  syncAiShareState();
+
+  $("ai-tr-test-note").textContent = "";
+  $("ai-sum-test-note").textContent = "";
+  $("ai-modal-error").textContent = "";
+}
+
+function isSettingsOpen() {
+  return Boolean($("ai-modal")?.classList.contains("is-open"));
+}
+
+function closeAiModal(opts = {}) {
+  const layer = $("ai-modal");
+  if (!layer || !layer.classList.contains("is-open")) return;
+  layer.classList.remove("is-open");
+  layer.setAttribute("aria-hidden", "true");
+  $("btn-settings")?.classList.remove("on");
+  if (
+    !opts.fromPopState &&
+    state.tier === "narrowest" &&
+    typeof history !== "undefined" &&
+    history.state?.eddySettings === true
+  ) {
+    state.suppressNextPop = true;
+    history.back();
+  }
+}
+
+async function openAiModal(tab = "translation") {
+  closePopovers();
+  if (!state.ai) {
+    try {
+      state.ai = await getAiSettings();
+    } catch (_) {
+      state.ai = null;
+    }
+  }
+  populateAiForm(state.ai);
+  applyPrefs();
+  switchAiTab(tab);
+  const wasOpen = isSettingsOpen();
+  const layer = $("ai-modal");
+  layer.classList.add("is-open");
+  layer.setAttribute("aria-hidden", "false");
+  $("btn-settings")?.classList.add("on");
+  if (
+    !wasOpen &&
+    state.tier === "narrowest" &&
+    typeof history !== "undefined" &&
+    typeof history.pushState === "function" &&
+    history.state?.eddySettings !== true
+  ) {
+    history.pushState({ ...(history.state || {}), eddySettings: true }, "");
+  }
+  getAiSettings()
+    .then((fresh) => {
+      state.ai = fresh;
+      if (isSettingsOpen() && !$("ai-tr-key").value && !$("ai-sum-key").value) {
+        populateAiForm(fresh);
+      }
+    })
+    .catch(() => {});
+}
+
+function readAiProviderFields(role) {
+  const isSum = role === "summary";
+  const url = $(isSum ? "ai-sum-url" : "ai-tr-url").value.trim();
+  const model = $(isSum ? "ai-sum-model" : "ai-tr-model").value.trim();
+  const conc = clampNum(
+    $(isSum ? "ai-sum-conc" : "ai-tr-conc").value,
+    1,
+    8,
+    isSum ? 1 : 2
+  );
+  const protocol = isSum ? state.aiSumProto : state.aiTrProto;
+  if (!url && !model) return { provider: null, partial: false };
+  if (!url || !model) return { provider: null, partial: true };
+  return {
+    provider: { protocol, base_url: url, model, max_concurrency: conc },
+    partial: false,
+  };
+}
+
+async function saveAiModal(e) {
+  e.preventDefault();
+  const errEl = $("ai-modal-error");
+  errEl.textContent = "";
+
+  const trRead = readAiProviderFields("translation");
+  if (trRead.partial) {
+    switchAiTab("translation");
+    errEl.textContent = "Enter both API URL and Model for Translation, or leave both blank.";
+    return;
+  }
+
+  const shared = $("ai-share-provider").checked;
+  let sumProvider = trRead.provider;
+  if (!shared) {
+    const sumRead = readAiProviderFields("summary");
+    if (sumRead.partial) {
+      switchAiTab("summary");
+      errEl.textContent = "Enter both API URL and Model for Summaries, or leave both blank.";
+      return;
+    }
+    sumProvider = sumRead.provider;
+  }
+
+  const trKeyRaw = $("ai-tr-key").value.trim();
+  const trKey = trKeyRaw ? trKeyRaw : state.aiTrRemoveKey ? "" : null;
+
+  let sumKey = null;
+  if (!shared) {
+    const sumKeyRaw = $("ai-sum-key").value.trim();
+    sumKey = sumKeyRaw ? sumKeyRaw : state.aiSumRemoveKey ? "" : null;
+  }
+
+  const targetLang = $("ai-tr-lang").value.trim() || "\u7B80\u4F53\u4E2D\u6587";
+  const summaryLang = $("ai-sum-lang").value.trim() || targetLang;
+
+  const btn = $("ai-modal-save");
+  btn.disabled = true;
+  btn.textContent = "Saving\u2026";
+  try {
+    const updated = await saveAiSettings({
+      translation_provider: trRead.provider,
+      target_language: targetLang,
+      glossary: $("ai-tr-glossary").value,
+      sync_translations: $("ai-tr-sync").checked,
+      summary_provider: sumProvider,
+      summary_language: summaryLang,
+      sync_summaries: $("ai-sum-sync").checked,
+      translation_key: trKey,
+      summary_key: sumKey,
+      share_translation_key: shared,
+    });
+    state.ai = updated;
+    $("ai-tr-key").value = "";
+    $("ai-sum-key").value = "";
+    closeAiModal();
+    if (state.reader) {
+      renderReader({ preserveScroll: true });
+    }
+    toast("AI settings saved.");
+  } catch (err) {
+    errEl.textContent = err?.message || "Failed to save AI settings.";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save";
+  }
+}
+
+async function runAiTest(role) {
+  const isSum = role === "summary";
+  const shared = $("ai-share-provider").checked;
+  const noteEl = $(isSum ? "ai-sum-test-note" : "ai-tr-test-note");
+  const btn = $(isSum ? "ai-sum-test" : "ai-tr-test");
+  const errEl = $("ai-modal-error");
+  errEl.textContent = "";
+
+  const srcRole = isSum && shared ? "translation" : role;
+  const read = readAiProviderFields(srcRole);
+  if (!read.provider) {
+    noteEl.textContent = "Enter both API URL and Model first.";
+    return;
+  }
+  const keyInput = $(srcRole === "summary" ? "ai-sum-key" : "ai-tr-key").value.trim();
+  const language = isSum
+    ? $("ai-sum-lang").value.trim() || $("ai-tr-lang").value.trim() || "English"
+    : $("ai-tr-lang").value.trim() || "English";
+
+  btn.disabled = true;
+  noteEl.textContent = "Testing\u2026";
+  try {
+    const res = await testAiProvider({
+      role,
+      provider: read.provider,
+      key: keyInput || null,
+      language,
+      share_translation_key: isSum && shared,
+    });
+    if (!res.error && res.passed >= res.total) {
+      noteEl.textContent = `Passed (${res.elapsed_ms} ms)`;
+    } else {
+      noteEl.textContent = `Failed: ${res.error || `${res.passed}/${res.total} passed`}`;
+    }
+  } catch (err) {
+    noteEl.textContent = `Failed: ${err?.message || "request error"}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- Native-Style Dialog, Clipboard & Download Helpers ---------- */
+
+function showDialog({
+  title,
+  message = "",
+  inputValue = null,
+  placeholder = "",
+  confirmLabel = "OK",
+  danger = false,
+}) {
+  closePopovers();
+  if (state.dialogResolve) {
+    const prev = state.dialogResolve;
+    state.dialogResolve = null;
+    prev({ confirmed: false, value: "" });
+  }
+  $("dialog-title").textContent = title || "";
+  const msgEl = $("dialog-message");
+  msgEl.textContent = message || "";
+  msgEl.hidden = !message;
+
+  const input = $("dialog-input");
+  const hasInput = inputValue !== null && inputValue !== undefined;
+  input.hidden = !hasInput;
+  input.value = hasInput ? String(inputValue) : "";
+  input.placeholder = placeholder || "";
+
+  const confirmBtn = $("dialog-confirm");
+  confirmBtn.textContent = confirmLabel;
+  confirmBtn.classList.toggle("danger", Boolean(danger));
+  confirmBtn.classList.toggle("primary", !danger);
+
+  $("dialog-modal").hidden = false;
+  requestAnimationFrame(() => {
+    if (hasInput) {
+      input.focus();
+      input.select();
+    } else {
+      confirmBtn.focus();
+    }
+  });
+
+  return new Promise((resolve) => {
+    state.dialogResolve = resolve;
+  });
+}
+
+function finishDialog(confirmed) {
+  if ($("dialog-modal").hidden) return;
+  const value = $("dialog-input").hidden ? "" : $("dialog-input").value.trim();
+  $("dialog-modal").hidden = true;
+  const resolve = state.dialogResolve;
+  state.dialogResolve = null;
+  if (resolve) resolve({ confirmed, value });
+}
+
+async function copyText(text, successMsg = "Copied.") {
+  const val = String(text ?? "");
+  if (!val) return;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(val);
+      toast(successMsg);
+      return;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(successMsg);
+  } catch (_) {
+    toast("Could not copy to clipboard.");
+  }
+}
+
+function triggerDownload(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.setAttribute("download", "");
+  a.rel = "noopener noreferrer";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function fullTextModeTitle(mode) {
+  if (mode === "always") return "Always";
+  if (mode === "never") return "Never";
+  return "Automatic";
+}
+
+async function markScopeAllRead(scope, scopeLabel) {
+  try {
+    const preview = await rpc("items.read_all", {
+      scope,
+      before: null,
+      dry_run: true,
+    });
+    if (!preview.count) {
+      toast("Nothing unread to mark.");
+      return;
+    }
+    if (preview.count > 1) {
+      const res = await showDialog({
+        title: "Mark All as Read",
+        message: `Mark ${preview.count} unread articles in ${scopeLabel} as read?`,
+        confirmLabel: "Mark as Read",
+      });
+      if (!res.confirmed) return;
+    }
+    await rpc("items.read_all", { scope, before: null, dry_run: false });
+    state.readHere.clear();
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    toast(`Marked ${preview.count} ${preview.count === 1 ? "article" : "articles"} as read.`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function unsubscribeFeed(feed) {
+  const res = await showDialog({
+    title: "Unsubscribe",
+    message: `Unsubscribe from "${feed.title}" and remove its articles?`,
+    confirmLabel: "Unsubscribe",
+    danger: true,
+  });
+  if (!res.confirmed) return;
+  try {
+    await rpc("feeds.remove", { id: feed.id });
+    if (state.selection.type === "feed" && state.selection.feed === feed.id) {
+      state.selection = { type: "smart", smart: "all" };
+    }
+    await Promise.all([loadNavigation(), loadList(true)]);
+    toast(`Unsubscribed from ${feed.title}.`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function renameTagFlow(oldName) {
+  const res = await showDialog({
+    title: "Rename Tag",
+    message: `Rename tag "#${oldName}" across your library:`,
+    inputValue: oldName,
+    placeholder: "Tag name",
+    confirmLabel: "Rename",
+  });
+  if (!res.confirmed || !res.value || res.value === oldName) return;
+  try {
+    await rpc("tags.rename", { name: oldName, to: res.value });
+    if (state.selection.type === "tag" && state.selection.tag === oldName) {
+      state.selection = { type: "tag", tag: res.value };
+    }
+    if (state.reader?.item?.tags?.includes(oldName)) {
+      state.reader.item.tags = state.reader.item.tags.map((t) =>
+        t === oldName ? res.value : t
+      );
+      renderReader({ preserveScroll: true });
+    }
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    toast(`Renamed tag to #${res.value}.`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function deleteTagFlow(name) {
+  const res = await showDialog({
+    title: "Delete Tag",
+    message: `Remove tag "#${name}" from your library?`,
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!res.confirmed) return;
+  try {
+    await rpc("tags.remove", { name });
+    if (state.selection.type === "tag" && state.selection.tag === name) {
+      state.selection = { type: "smart", smart: "all" };
+    }
+    if (state.reader?.item?.tags?.includes(name)) {
+      state.reader.item.tags = state.reader.item.tags.filter((t) => t !== name);
+      renderReader({ preserveScroll: true });
+    }
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    toast(`Deleted tag #${name}.`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function renameSeriesFlow(entry) {
+  if (!entry.series_id) return;
+  const res = await showDialog({
+    title: "Rename Series",
+    inputValue: entry.title || "",
+    placeholder: "Title",
+    confirmLabel: "Rename",
+  });
+  if (!res.confirmed || !res.value || res.value === entry.title) return;
+  try {
+    await rpc("series.rename", { id: entry.series_id, title: res.value });
+    if (state.reader?.series?.id === entry.series_id) {
+      state.reader.series.title = res.value;
+      renderReader({ preserveScroll: true });
+    }
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    toast(`Renamed to "${res.value}".`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function convertEntryToSeriesFlow(entry) {
+  toast("Detecting table of contents\u2026");
+  try {
+    const preview = await convertItemToSeries(entry.id, { confirm: false });
+    const res = await showDialog({
+      title: "Convert to Web Series",
+      message: `Detected ${preview.chapters} chapters on this page. Choose a title for the new Web Series:`,
+      inputValue: preview.title || entry.title || "",
+      placeholder: "Series title",
+      confirmLabel: "Create Series",
+    });
+    if (!res.confirmed) return;
+    const created = await convertItemToSeries(entry.id, {
+      confirm: true,
+      title: res.value || preview.title,
+    });
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    if (created.first_item_id) {
+      openItem(created.first_item_id, { entryId: created.series_id, goReader: true });
+    }
+    toast(`Created series "${created.title}".`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function deleteCollectionEntryFlow(targetId, label) {
+  const res = await showDialog({
+    title: "Delete from Collection",
+    message: `Delete "${label}" from your Collection? This cannot be undone.`,
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!res.confirmed) return;
+  try {
+    await rpc("items.delete", { ids: [targetId] });
+    if (
+      state.activeItemId === targetId ||
+      state.activeEntryId === targetId ||
+      state.reader?.series?.id === targetId
+    ) {
+      closeActiveItem();
+    }
+    await Promise.all([loadNavigation(), loadList(true)]);
+    toast("Deleted from Collection.");
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function markCollectionEntryUnread(entry) {
+  try {
+    let ids = [entry.id];
+    if (entry.series_id) {
+      const detail = await rpc("series.get", { id: entry.series_id });
+      const chIds = (detail.chapters || []).map((c) => c.id);
+      if (chIds.length > 0) ids = chIds;
+    }
+    await rpc("items.mark", { ids, mark: "unread" });
+    if (state.reader && ids.includes(state.reader.item.id)) {
+      state.reader.item.read = false;
+      state.reader.item.finished = false;
+      state.reader.item.progress = 0;
+      syncReaderStatusButtons();
+    }
+    if (state.reader?.series?.id === entry.series_id) {
+      for (const ch of state.reader.series.chapters) {
+        ch.finished = false;
+        ch.progress = 0;
+      }
+      renderReader({ preserveScroll: true });
+    }
+    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+    toast("Marked as unread.");
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function toggleItemTag(itemId, tagName, on) {
+  const clean = tagName.trim();
+  if (!clean) return;
+  try {
+    const res = await rpc("items.tag", {
+      id: itemId,
+      names: [clean],
+      on,
+    });
+    const updatedTags = res.tags || [];
+    const row = state.items.find((i) => i.id === itemId);
+    if (row) row.tags = updatedTags;
+    if (state.reader?.item.id === itemId) {
+      state.reader.item.tags = updatedTags;
+      renderReader({ preserveScroll: true });
+      renderTagsPopover();
+    }
+    loadNavigation().catch(() => {});
+    toast(on ? `Tagged #${clean}.` : `Removed tag #${clean}.`);
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+async function changeCodeBlockLanguage(itemId, blockId, language) {
+  try {
+    const updated = await setCodeLanguage(itemId, blockId, language);
+    if (state.activeItemId === itemId) {
+      state.reader = updated;
+      renderReader({ preserveScroll: true });
+    }
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+function buildCodeLanguageSubmenu(itemId, blockId, currentLang) {
+  const cur = String(currentLang || "").trim().toLowerCase();
+  const isPlain = ["plaintext", "plain", "text", "txt", "none", "nohighlight"].includes(cur);
+  const langs = Array.isArray(state.session?.code_languages)
+    ? state.session.code_languages.slice()
+    : [];
+  if (cur && !isPlain && !langs.includes(cur)) {
+    langs.unshift(cur);
+  }
+  const items = [
+    {
+      label: "Automatic",
+      check: false,
+      action: () => changeCodeBlockLanguage(itemId, blockId, null),
+    },
+    {
+      label: "Plain Text",
+      check: isPlain,
+      action: () => changeCodeBlockLanguage(itemId, blockId, "plaintext"),
+    },
+    { type: "sep" },
+  ];
+  for (const token of langs) {
+    items.push({
+      label: codeLanguageDisplayName(token),
+      check: token === cur,
+      action: () => changeCodeBlockLanguage(itemId, blockId, token),
+    });
+  }
+  return items;
+}
+
+/* ---------- Global Context Menu & Mobile Long-Press Action Sheet ---------- */
+
+function isMobileMenuViewport() {
+  return window.innerWidth <= 700;
+}
+
+function closeContextMenu(hideBackdrop = true) {
+  const menu = $("context-menu");
+  const sub = $("context-submenu");
+  if (menu) {
+    menu.hidden = true;
+    menu.replaceChildren();
+    menu.style.left = "";
+    menu.style.top = "";
+  }
+  if (sub) {
+    sub.hidden = true;
+    sub.replaceChildren();
+    sub.style.left = "";
+    sub.style.top = "";
+  }
+  if (state.contextTargetEl) {
+    state.contextTargetEl.classList.remove("is-context-target");
+    state.contextTargetEl = null;
+  }
+  state.ctx = null;
+  if (hideBackdrop && POPOVER_IDS.every((id) => $(id).hidden)) {
+    $("popover-backdrop").hidden = true;
+  }
+}
+
+function renderContextMenuList(container, items, { isSub = false, sheetTitle = "", canBack = false } = {}) {
+  const hasAnyCheck = items.some((it) => it && it.check !== undefined);
+  let html = "";
+  if (isMobileMenuViewport() && (sheetTitle || canBack)) {
+    html += `<div class="ctx-sheet-head">${
+      canBack ? `<button type="button" class="ctx-back-btn" data-ctx-back="1">\u2039 Back</button>` : ""
+    }<span class="ctx-sheet-title">${escapeHtml(sheetTitle)}</span></div>`;
+  }
+  items.forEach((item, idx) => {
+    if (!item) return;
+    if (item.type === "sep") {
+      html += `<div class="ctx-sep" role="separator"></div>`;
+      return;
+    }
+    if (item.type === "note") {
+      html += `<div class="ctx-note">${escapeHtml(item.label || "")}</div>`;
+      return;
+    }
+    const isSubTrigger = Boolean(item.submenu || item.loadSubmenu);
+    const cls = ["ctx-item"];
+    if (item.danger) cls.push("danger");
+    const checkHtml = hasAnyCheck
+      ? `<span class="ctx-check" aria-hidden="true">${item.check ? "\u2713" : ""}</span>`
+      : "";
+    const chevHtml = isSubTrigger
+      ? `<span class="ctx-right">${
+          item.detail ? `<span class="ctx-detail">${escapeHtml(item.detail)}</span>` : ""
+        }<svg class="ctx-chevron-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
+      : "";
+    html += `<button type="button" class="${cls.join(" ")}" role="menuitem" data-ctx-idx="${idx}" data-ctx-panel="${isSub ? "sub" : "main"}"${
+      item.disabled ? " disabled" : ""
+    }${isSubTrigger ? ' aria-haspopup="menu"' : ""}>${checkHtml}<span class="ctx-label">${escapeHtml(
+      item.label || ""
+    )}</span>${chevHtml}</button>`;
+  });
+  container.innerHTML = html;
+}
+
+function positionFloatingBox(box, x, y) {
+  box.hidden = false;
+  const rect = box.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = x;
+  let top = y;
+  if (left + rect.width > vw - 8) left = Math.max(8, vw - rect.width - 8);
+  if (top + rect.height > vh - 8) top = Math.max(8, y - rect.height);
+  if (top + rect.height > vh - 8) top = Math.max(8, vh - rect.height - 8);
+  if (left < 8) left = 8;
+  box.style.left = `${Math.round(left)}px`;
+  box.style.top = `${Math.round(top)}px`;
+}
+
+function closeDesktopSubmenu() {
+  const sub = $("context-submenu");
+  sub.hidden = true;
+  sub.replaceChildren();
+  for (const el of $("context-menu").querySelectorAll(".is-sub-open")) {
+    el.classList.remove("is-sub-open");
+  }
+  if (state.ctx) {
+    state.ctx.subItems = null;
+    state.ctx.subParentIdx = -1;
+    state.ctx.activePanel = "main";
+    state.ctx.subFocusIdx = -1;
+  }
+}
+
+async function openSubmenuForItem(item, idx, rowEl, focusFirst = false) {
+  if (!state.ctx) return;
+  const myToken = ++state.ctx.subToken;
+  const mobile = isMobileMenuViewport();
+
+  let subItems = item.submenu || null;
+  if (!subItems && typeof item.loadSubmenu === "function") {
+    if (!mobile) {
+      const sub = $("context-submenu");
+      renderContextMenuList(sub, [{ type: "note", label: "Loading\u2026" }], { isSub: true });
+      positionSubmenuBesideRow(sub, rowEl);
+    }
+    try {
+      subItems = await item.loadSubmenu();
+    } catch (err) {
+      handleError(err);
+      closeDesktopSubmenu();
+      return;
+    }
+    if (!state.ctx || state.ctx.subToken !== myToken) return;
+  }
+  if (!Array.isArray(subItems) || subItems.length === 0) return;
+
+  if (mobile) {
+    state.ctx.stack.push({ title: item.label, items: subItems });
+    renderMobileContextTop();
+    return;
+  }
+
+  for (const el of $("context-menu").querySelectorAll(".is-sub-open")) {
+    el.classList.remove("is-sub-open");
+  }
+  if (rowEl) rowEl.classList.add("is-sub-open");
+
+  state.ctx.subItems = subItems;
+  state.ctx.subParentIdx = idx;
+  const sub = $("context-submenu");
+  renderContextMenuList(sub, subItems, { isSub: true });
+  positionSubmenuBesideRow(sub, rowEl);
+  if (focusFirst) {
+    state.ctx.activePanel = "sub";
+    moveContextFocus("sub", 1, true);
+  }
+}
+
+function positionSubmenuBesideRow(sub, rowEl) {
+  sub.hidden = false;
+  const r = rowEl.getBoundingClientRect();
+  const s = sub.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = r.right + 4;
+  if (left + s.width > vw - 8) {
+    left = Math.max(8, r.left - s.width - 4);
+  }
+  let top = r.top - 5;
+  if (top + s.height > vh - 8) {
+    top = Math.max(8, vh - s.height - 8);
+  }
+  sub.style.left = `${Math.round(left)}px`;
+  sub.style.top = `${Math.round(top)}px`;
+}
+
+function renderMobileContextTop() {
+  if (!state.ctx) return;
+  const top = state.ctx.stack[state.ctx.stack.length - 1];
+  const menu = $("context-menu");
+  renderContextMenuList(menu, top.items, {
+    isSub: false,
+    sheetTitle: top.title || "",
+    canBack: state.ctx.stack.length > 1,
+  });
+  $("popover-backdrop").hidden = false;
+  menu.style.left = "";
+  menu.style.top = "";
+  menu.hidden = false;
+}
+
+function openContextMenu(spec, { x = 0, y = 0, anchorEl = null } = {}) {
+  if (!spec || !Array.isArray(spec.items) || spec.items.length === 0) return;
+  closePopovers();
+
+  if (spec.targetEl) {
+    state.contextTargetEl = spec.targetEl;
+    spec.targetEl.classList.add("is-context-target");
+  }
+
+  state.ctx = {
+    stack: [{ title: spec.title || "", items: spec.items }],
+    subItems: null,
+    subParentIdx: -1,
+    subToken: 0,
+    activePanel: "main",
+    mainFocusIdx: -1,
+    subFocusIdx: -1,
+  };
+
+  const menu = $("context-menu");
+  if (isMobileMenuViewport()) {
+    renderMobileContextTop();
+    return;
+  }
+
+  renderContextMenuList(menu, spec.items, { isSub: false });
+  if (anchorEl) {
+    const a = anchorEl.getBoundingClientRect();
+    positionFloatingBox(menu, a.left, a.bottom + 4);
+  } else {
+    positionFloatingBox(menu, x, y);
+  }
+}
+
+function moveContextFocus(panel, delta, reset = false) {
+  if (!state.ctx) return;
+  const container = panel === "sub" ? $("context-submenu") : $("context-menu");
+  const btns = [...container.querySelectorAll(".ctx-item:not(:disabled)")];
+  if (btns.length === 0) return;
+  for (const b of btns) b.classList.remove("is-focused");
+  const curIdx = panel === "sub" ? state.ctx.subFocusIdx : state.ctx.mainFocusIdx;
+  let next;
+  if (reset || curIdx < 0) {
+    next = delta > 0 ? 0 : btns.length - 1;
+  } else {
+    next = (curIdx + delta + btns.length) % btns.length;
+  }
+  if (panel === "sub") state.ctx.subFocusIdx = next;
+  else state.ctx.mainFocusIdx = next;
+  btns[next].classList.add("is-focused");
+  btns[next].scrollIntoView({ block: "nearest" });
+}
+
+function activateContextItem(panel, idx, rowEl) {
+  if (!state.ctx) return;
+  const list =
+    panel === "sub"
+      ? state.ctx.subItems
+      : state.ctx.stack[state.ctx.stack.length - 1]?.items;
+  const item = list?.[idx];
+  if (!item || item.disabled) return;
+  if (item.submenu || item.loadSubmenu) {
+    openSubmenuForItem(item, idx, rowEl, false);
+    return;
+  }
+  const fn = item.action;
+  closeContextMenu();
+  if (typeof fn === "function") {
+    Promise.resolve(fn()).catch(handleError);
+  }
+}
+
+function handleContextMenuKeydown(e) {
+  if (!state.ctx || $("context-menu").hidden) return false;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (state.ctx.activePanel === "sub" && !$("context-submenu").hidden) {
+      closeDesktopSubmenu();
+    } else {
+      closeContextMenu();
+    }
+    return true;
+  }
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    moveContextFocus(state.ctx.activePanel, 1);
+    return true;
+  }
+  if (e.key === "ArrowUp") {
+    e.preventDefault();
+    moveContextFocus(state.ctx.activePanel, -1);
+    return true;
+  }
+  if (e.key === "ArrowRight" && state.ctx.activePanel === "main") {
+    const btns = [...$("context-menu").querySelectorAll(".ctx-item:not(:disabled)")];
+    const btn = btns[state.ctx.mainFocusIdx];
+    if (btn) {
+      const idx = Number(btn.dataset.ctxIdx);
+      const item = state.ctx.stack[state.ctx.stack.length - 1]?.items?.[idx];
+      if (item && (item.submenu || item.loadSubmenu)) {
+        e.preventDefault();
+        openSubmenuForItem(item, idx, btn, true);
+        return true;
+      }
+    }
+    return true;
+  }
+  if (e.key === "ArrowLeft") {
+    if (state.ctx.activePanel === "sub") {
+      e.preventDefault();
+      closeDesktopSubmenu();
+      return true;
+    }
+    if (isMobileMenuViewport() && state.ctx.stack.length > 1) {
+      e.preventDefault();
+      state.ctx.stack.pop();
+      renderMobileContextTop();
+      return true;
+    }
+    return true;
+  }
+  if (e.key === "Enter" || e.key === " ") {
+    const panel = state.ctx.activePanel;
+    const container = panel === "sub" ? $("context-submenu") : $("context-menu");
+    const btns = [...container.querySelectorAll(".ctx-item:not(:disabled)")];
+    const focusIdx = panel === "sub" ? state.ctx.subFocusIdx : state.ctx.mainFocusIdx;
+    const btn = btns[focusIdx];
+    if (btn) {
+      e.preventDefault();
+      activateContextItem(panel, Number(btn.dataset.ctxIdx), btn);
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildArticleTagsSubmenuLoader(item) {
+  return async () => {
+    let currentTags =
+      state.reader?.item.id === item.id
+        ? state.reader.item.tags || []
+        : Array.isArray(item.tags)
+          ? item.tags
+          : null;
+    if (!currentTags) {
+      const res = await rpc("items.get", { ids: [item.id] });
+      currentTags = res.items?.[0]?.tags || [];
+      item.tags = currentTags;
+    }
+    const activeSet = new Set(currentTags);
+    const allNames = [...new Set([...state.tags.map((t) => t.name), ...activeSet])].sort();
+    const out = allNames.map((name) => ({
+      label: `# ${name}`,
+      check: activeSet.has(name),
+      action: () => toggleItemTag(item.id, name, !activeSet.has(name)),
+    }));
+    if (out.length > 0) out.push({ type: "sep" });
+    out.push({
+      label: "New Tag\u2026",
+      action: async () => {
+        const res = await showDialog({
+          title: "Add Tag",
+          inputValue: "",
+          placeholder: "Tag name",
+          confirmLabel: "Add",
+        });
+        if (res.confirmed && res.value) {
+          await toggleItemTag(item.id, res.value, true);
+        }
+      },
+    });
+    return out;
+  };
+}
+
+function buildFeedFullTextSubmenu(feed) {
+  const info = state.feedFullText[feed.id] || { source_rule: null, effective: "auto" };
+  const rule = info.source_rule;
+  const eff = info.effective || "auto";
+  const pick = async (mode) => {
+    const updated = await setFeedFullText(feed.id, mode);
+    state.feedFullText[feed.id] = updated;
+    toast(
+      mode
+        ? `Full Text for ${feed.title}: ${fullTextModeTitle(mode)}.`
+        : `${feed.title} now follows rules (${fullTextModeTitle(updated.effective)}).`
+    );
+  };
+  return [
+    { label: "Automatic", check: rule === "auto", action: () => pick("auto") },
+    { label: "Always", check: rule === "always", action: () => pick("always") },
+    { label: "Never", check: rule === "never", action: () => pick("never") },
+    { type: "sep" },
+    { label: "Use Rules", disabled: !rule, action: () => pick(null) },
+    { type: "note", label: `Now: ${fullTextModeTitle(eff)}` },
+  ];
+}
+
+function getSelectedTextInReader() {
+  const articleEl = $("reader-article");
+  if (!articleEl || articleEl.hidden) return "";
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return "";
+  const text = sel.toString().trim();
+  if (!text) return "";
+  const anchorIn = sel.anchorNode && articleEl.contains(sel.anchorNode);
+  const focusIn = sel.focusNode && articleEl.contains(sel.focusNode);
+  return anchorIn || focusIn ? text : "";
+}
+
+function resolveContextMenu(target) {
+  if (!target || !(target instanceof Element)) return null;
+
+  // 1. Sidebar targets
+  const sideBody = $("sidebar-body");
+  if (sideBody && sideBody.contains(target)) {
+    const feedRow = target.closest("[data-feed]");
+    if (feedRow) {
+      const feed = state.feeds.find((f) => f.id === feedRow.dataset.feed);
+      if (!feed) return null;
+      const items = [
+        {
+          label: "Mark All as Read",
+          disabled: !(feed.unread > 0),
+          action: () => markScopeAllRead({ feed: feed.id }, `"${feed.title}"`),
+        },
+        {
+          label: "Full Text",
+          detail: fullTextModeTitle(state.feedFullText[feed.id]?.effective || "auto"),
+          submenu: buildFeedFullTextSubmenu(feed),
+        },
+      ];
+      if (feed.site_url) {
+        items.push({ type: "sep" });
+        items.push({
+          label: "Open Site in Browser",
+          action: () => window.open(feed.site_url, "_blank", "noopener,noreferrer"),
+        });
+        items.push({
+          label: "Copy Site Link",
+          action: () => copyText(feed.site_url, "Site link copied."),
+        });
+      }
+      items.push({ type: "sep" });
+      items.push({
+        label: "Unsubscribe\u2026",
+        danger: true,
+        action: () => unsubscribeFeed(feed),
+      });
+      return { title: feed.title, targetEl: feedRow, items };
+    }
+
+    const folderRow = target.closest("[data-folder]");
+    if (folderRow) {
+      const folderName = folderRow.dataset.folder;
+      const collapsed = state.collapsedFolders.has(folderName);
+      const unread = state.feeds
+        .filter((f) => f.folder === folderName)
+        .reduce((acc, f) => acc + (f.unread || 0), 0);
+      return {
+        title: folderName,
+        targetEl: folderRow,
+        items: [
+          {
+            label: collapsed ? "Expand Folder" : "Collapse Folder",
+            action: () => {
+              const nowOpen = state.collapsedFolders.has(folderName);
+              if (nowOpen) state.collapsedFolders.delete(folderName);
+              else state.collapsedFolders.add(folderName);
+              localStorage.setItem(
+                "eddy.web.collapsedFolders",
+                JSON.stringify([...state.collapsedFolders].sort())
+              );
+              renderSidebar();
+            },
+          },
+          {
+            label: "Mark All as Read",
+            disabled: unread === 0,
+            action: () => markScopeAllRead({ folder: folderName }, `"${folderName}"`),
+          },
+        ],
+      };
+    }
+
+    const tagRow = target.closest("[data-tag]");
+    if (tagRow) {
+      const tagName = tagRow.dataset.tag;
+      return {
+        title: `# ${tagName}`,
+        targetEl: tagRow,
+        items: [
+          {
+            label: "Mark All as Read",
+            action: () => markScopeAllRead({ tag: tagName }, `#${tagName}`),
+          },
+          {
+            label: "Rename Tag\u2026",
+            action: () => renameTagFlow(tagName),
+          },
+          { type: "sep" },
+          {
+            label: "Delete Tag\u2026",
+            danger: true,
+            action: () => deleteTagFlow(tagName),
+          },
+        ],
+      };
+    }
+
+    const smartRow = target.closest("[data-smart]");
+    if (smartRow) {
+      const smart = smartRow.dataset.smart;
+      if (smart === "all" || smart === "unread") {
+        const totalUnread = state.feeds.reduce((acc, f) => acc + (f.unread || 0), 0);
+        return {
+          title: smart === "unread" ? "Unread" : "All Articles",
+          targetEl: smartRow,
+          items: [
+            {
+              label: "Mark All as Read",
+              disabled: totalUnread === 0,
+              action: () => markScopeAllRead("all", "All Articles"),
+            },
+          ],
+        };
+      }
+      return null;
+    }
+
+    const collKindRow = target.closest("[data-saved], [data-coll-kind]");
+    if (collKindRow) {
+      const sortSub = [
+        {
+          label: "Date Added",
+          check: state.collectionSort === "added",
+          action: () => {
+            state.collectionSort = "added";
+            localStorage.setItem("eddy.web.collSort", "added");
+            loadList(true).catch(handleError);
+          },
+        },
+        {
+          label: "Last Read",
+          check: state.collectionSort === "read",
+          action: () => {
+            state.collectionSort = "read";
+            localStorage.setItem("eddy.web.collSort", "read");
+            loadList(true).catch(handleError);
+          },
+        },
+        {
+          label: "Title",
+          check: state.collectionSort === "title",
+          action: () => {
+            state.collectionSort = "title";
+            localStorage.setItem("eddy.web.collSort", "title");
+            loadList(true).catch(handleError);
+          },
+        },
+      ];
+      const title = collKindRow.dataset.collKind
+        ? KIND_META[collKindRow.dataset.collKind]?.plural || "Collection"
+        : "Saved";
+      const sortDetail =
+        state.collectionSort === "read"
+          ? "Last Read"
+          : state.collectionSort === "title"
+            ? "Title"
+            : "Date Added";
+      return {
+        title,
+        targetEl: collKindRow,
+        items: [{ label: "Sort By", detail: sortDetail, submenu: sortSub }],
+      };
+    }
+    return null;
+  }
+
+  // 2. Middle list targets (Article rows & Collection entry rows)
+  const listEl = $("item-list");
+  if (listEl && listEl.contains(target)) {
+    const itemRow = target.closest("[data-item-id]");
+    if (itemRow) {
+      const item = state.items.find((i) => i.id === itemRow.dataset.itemId);
+      if (!item) return null;
+      const isActive = state.reader?.item.id === item.id;
+      const items = [
+        {
+          label: item.starred ? "Unstar" : "Star",
+          action: () => markItemState(item.id, item.starred ? "unstar" : "star"),
+        },
+        {
+          label: item.read ? "Mark as Unread" : "Mark as Read",
+          action: () => markItemState(item.id, item.read ? "unread" : "read"),
+        },
+      ];
+      if (item.kind === "feed" && item.url) {
+        const extractedNow = isActive && state.reader.origin === "extracted";
+        items.push({
+          label: extractedNow ? "Show Feed Content" : "Load Full Text",
+          action: async () => {
+            if (isActive) {
+              await toggleFullText();
+            } else {
+              await setFullText(item.id, true);
+              toast("Loaded full text.");
+            }
+          },
+        });
+      }
+      if (isActive && state.reader?.translation && state.readingMode !== "original") {
+        items.push({
+          label: "Show Original",
+          action: () => setReadingMode("original"),
+        });
+      } else if (state.ai?.translation_configured) {
+        items.push({
+          label: "Translate",
+          action: async () => {
+            if (!isActive) {
+              await openItem(item.id, { goReader: true });
+            }
+            setReadingMode(state.readingMode === "translation" ? "translation" : "bilingual");
+          },
+        });
+      } else {
+        items.push({
+          label: "Translate\u2026",
+          action: () => openAiModal("translation"),
+        });
+      }
+      items.push({
+        label: "Tags",
+        detail: Array.isArray(item.tags) && item.tags.length ? String(item.tags.length) : "",
+        loadSubmenu: buildArticleTagsSubmenuLoader(item),
+      });
+      items.push({ type: "sep" });
+      if (item.format === "pdf") {
+        items.push({
+          label: "Download PDF",
+          action: () => triggerDownload("/api/items/" + encodeURIComponent(item.id) + "/file"),
+        });
+      } else {
+        items.push({
+          label: "Export as EPUB",
+          action: () => triggerDownload(epubExportUrl(item.id, false)),
+        });
+      }
+      if (item.url) {
+        items.push({
+          label: "Open in Browser",
+          action: () => window.open(item.url, "_blank", "noopener,noreferrer"),
+        });
+        items.push({
+          label: "Copy Link",
+          action: () => copyText(item.url, "Link copied."),
+        });
+      }
+      if (item.kind !== "feed") {
+        items.push({ type: "sep" });
+        items.push({
+          label: "Delete from Collection\u2026",
+          danger: true,
+          action: () =>
+            deleteCollectionEntryFlow(item.series_id || item.id, item.title || "Untitled"),
+        });
+      }
+      return { title: item.title || "Article", targetEl: itemRow, items };
+    }
+
+    const collRow = target.closest("[data-coll-entry]");
+    if (collRow) {
+      const entry = state.collection.find((e) => e.id === collRow.dataset.collEntry);
+      if (!entry) return null;
+      const hasBeenRead =
+        (entry.progress || 0) > 0 || (entry.finished || 0) > 0 || entry.last_read_at != null;
+      const items = [
+        {
+          label: "Mark as Unread",
+          disabled: !hasBeenRead,
+          action: () => markCollectionEntryUnread(entry),
+        },
+      ];
+      if (entry.series_id) {
+        items.push({
+          label: "Rename\u2026",
+          action: () => renameSeriesFlow(entry),
+        });
+      }
+      if (entry.kind === "web_page" && entry.url) {
+        items.push({
+          label: "Convert to Web Series\u2026",
+          action: () => convertEntryToSeriesFlow(entry),
+        });
+      }
+      if (entry.kind === "pdf") {
+        items.push({
+          label: "Download PDF",
+          action: () => triggerDownload("/api/items/" + encodeURIComponent(entry.id) + "/file"),
+        });
+      } else if (entry.kind !== "media") {
+        items.push({
+          label: "Export as EPUB",
+          action: () => triggerDownload(epubExportUrl(entry.id, false)),
+        });
+      }
+      if (entry.url) {
+        items.push({ type: "sep" });
+        items.push({
+          label: "Open in Browser",
+          action: () => window.open(entry.url, "_blank", "noopener,noreferrer"),
+        });
+        items.push({
+          label: "Copy Link",
+          action: () => copyText(entry.url, "Link copied."),
+        });
+      }
+      items.push({ type: "sep" });
+      items.push({
+        label: "Delete\u2026",
+        danger: true,
+        action: () => deleteCollectionEntryFlow(entry.id, entry.title || "Untitled"),
+      });
+      return { title: entry.title || "Item", targetEl: collRow, items };
+    }
+    return null;
+  }
+
+  // 3. Reader TOC chapter rows
+  const tocList = $("toc-list");
+  if (tocList && tocList.contains(target)) {
+    const chRow = target.closest("[data-toc-item]");
+    if (!chRow || !state.reader?.series) return null;
+    const ch = state.reader.series.chapters.find((c) => c.id === chRow.dataset.tocItem);
+    if (!ch) return null;
+    const hasBeenRead = Boolean(ch.finished || (ch.progress || 0) > 0);
+    return {
+      title: ch.title || "Chapter",
+      targetEl: chRow,
+      items: [
+        {
+          label: "Mark as Unread",
+          disabled: !hasBeenRead,
+          action: async () => {
+            await rpc("items.mark", { ids: [ch.id], mark: "unread" });
+            ch.finished = false;
+            ch.progress = 0;
+            if (state.reader?.item.id === ch.id) {
+              state.reader.item.read = false;
+              state.reader.item.finished = false;
+              state.reader.item.progress = 0;
+            }
+            renderReader({ preserveScroll: true });
+            loadNavigation().catch(() => {});
+            toast("Marked chapter as unread.");
+          },
+        },
+        {
+          label: "Export Chapter as EPUB",
+          action: () => triggerDownload(epubExportUrl(ch.id, true)),
+        },
+      ],
+    };
+  }
+
+  // 4. Reader Body concrete elements (selection, links, images, code blocks, tag chips)
+  const articleEl = $("reader-article");
+  if (articleEl && !articleEl.hidden && articleEl.contains(target)) {
+    const items = [];
+    let targetEl = null;
+    let title = "";
+
+    const selectedText = getSelectedTextInReader();
+    if (selectedText) {
+      items.push({
+        label: "Copy",
+        action: () => copyText(selectedText, "Selection copied."),
+      });
+      items.push({
+        label: "Save Selection as Note",
+        action: async () => {
+          const added = await rpc("add.text", {
+            title: null,
+            body: selectedText,
+            html: false,
+            url: state.reader?.item?.url || null,
+          });
+          await loadNavigation();
+          toast(added.existing ? "Already saved." : "Selection saved as note.");
+        },
+      });
+    }
+
+    const epubLink = target.closest("[data-epub-link]");
+    const anchor = !epubLink ? target.closest("a[href]") : null;
+    const img = target.closest("img.reader-img");
+    const codeBlock = target.closest(".doc-code");
+    const tagChip = target.closest(".tag-chip");
+
+    if (epubLink) {
+      if (items.length > 0) items.push({ type: "sep" });
+      items.push({
+        label: "Go to Chapter",
+        action: async () => {
+          const res = await resolveLink(epubLink.dataset.epubLink);
+          if (res.item_id) openItem(res.item_id);
+          else toast("Chapter link not found.");
+        },
+      });
+    } else if (anchor) {
+      const rawHref = anchor.getAttribute("href") || "";
+      if (rawHref && !rawHref.startsWith("#")) {
+        const href = anchor.href;
+        if (items.length > 0) items.push({ type: "sep" });
+        items.push({
+          label: "Open Link in New Tab",
+          action: () => window.open(href, "_blank", "noopener,noreferrer"),
+        });
+        items.push({
+          label: "Copy Link",
+          action: () => copyText(href, "Link copied."),
+        });
+        if (href.startsWith("http://") || href.startsWith("https://")) {
+          items.push({
+            label: "Save Link to Eddy",
+            action: async () => {
+              const added = await rpc("add.url", { url: href });
+              await loadNavigation();
+              toast(added.existing ? "Already saved in Eddy." : "Saved link to Eddy.");
+            },
+          });
+        }
+      }
+    }
+
+    if (img) {
+      if (items.length > 0) items.push({ type: "sep" });
+      const copyUrl = img.dataset.origSrc || img.src;
+      items.push({
+        label: "View Image",
+        action: () => {
+          $("lightbox-img").src = img.src;
+          $("lightbox-img").alt = img.alt || "";
+          $("lightbox").hidden = false;
+        },
+      });
+      items.push({
+        label: "Open Image in New Tab",
+        action: () => window.open(img.src, "_blank", "noopener,noreferrer"),
+      });
+      items.push({
+        label: "Copy Image Link",
+        action: () => copyText(copyUrl, "Image link copied."),
+      });
+    }
+
+    if (codeBlock && state.reader?.item?.id) {
+      const blockId = codeBlock.dataset.blockId || "";
+      const codeLang = codeBlock.dataset.codeLang || "";
+      const codeEl = codeBlock.querySelector("code");
+      if (items.length > 0) items.push({ type: "sep" });
+      targetEl = codeBlock;
+      title = "Code Block";
+      items.push({
+        label: "Copy Code",
+        action: () => copyText(codeEl?.textContent || "", "Code copied."),
+      });
+      if (blockId) {
+        items.push({
+          label: "Language",
+          detail: codeLanguageDisplayName(codeLang),
+          submenu: buildCodeLanguageSubmenu(state.reader.item.id, blockId, codeLang),
+        });
+      }
+    }
+
+    if (tagChip) {
+      const untagBtn = tagChip.querySelector("[data-untag]");
+      const tagName = untagBtn?.dataset.untag || "";
+      if (tagName) {
+        if (items.length > 0) items.push({ type: "sep" });
+        targetEl = tagChip;
+        title = `# ${tagName}`;
+        items.push({
+          label: `Show Tag "#${tagName}"`,
+          action: () => chooseSelection({ type: "tag", tag: tagName }),
+        });
+        items.push({
+          label: `Remove Tag "#${tagName}"`,
+          danger: true,
+          action: () => setTagOnActive(tagName, false),
+        });
+      }
+    }
+
+    if (items.length === 0) return null;
+    return { title, targetEl, items };
+  }
+
+  return null;
+}
+
+function setupLongPressContextMenus() {
+  const containers = [$("sidebar-body"), $("item-list"), $("toc-list")];
+  let lpTimer = null;
+  let lpStart = null;
+
+  function clearLongPress() {
+    if (lpTimer) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+    lpStart = null;
+  }
+
+  for (const container of containers) {
+    container.addEventListener(
+      "touchstart",
+      (e) => {
+        clearLongPress();
+        if (hasModalOpen() || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const row = e.target.closest(".side-row, .item-row, .toc-row");
+        if (!row) return;
+        lpStart = { x: t.clientX, y: t.clientY, target: e.target };
+        lpTimer = setTimeout(() => {
+          const info = lpStart;
+          clearLongPress();
+          if (!info) return;
+          const resolved = resolveContextMenu(info.target);
+          if (!resolved || resolved.items.length === 0) return;
+          state.suppressClickUntil = performance.now() + 550;
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            try {
+              navigator.vibrate(10);
+            } catch (_) {}
+          }
+          openContextMenu(resolved, { x: info.x, y: info.y });
+        }, 480);
+      },
+      { passive: true }
+    );
+    container.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!lpStart || e.touches.length !== 1) {
+          clearLongPress();
+          return;
+        }
+        const t = e.touches[0];
+        if (Math.hypot(t.clientX - lpStart.x, t.clientY - lpStart.y) > 10) {
+          clearLongPress();
+        }
+      },
+      { passive: true }
+    );
+    container.addEventListener("touchend", clearLongPress, { passive: true });
+    container.addEventListener("touchcancel", clearLongPress, { passive: true });
+  }
+}
+
 /* ---------- Event Wiring ---------- */
 
 function wireEvents() {
-  window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("resize", () => {
+    closeContextMenu();
+    handleViewportResize();
+  });
   window.addEventListener("popstate", () => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
+      return;
+    }
+    if (!$("dialog-modal").hidden) {
+      finishDialog(false);
       return;
     }
     if (!$("lightbox").hidden) {
@@ -2210,7 +4167,11 @@ function wireEvents() {
       $("add-modal").hidden = true;
       return;
     }
-    if (POPOVER_IDS.some((id) => !$(id).hidden)) {
+    if (isSettingsOpen()) {
+      closeAiModal({ fromPopState: true });
+      return;
+    }
+    if (!$("context-menu").hidden || POPOVER_IDS.some((id) => !$(id).hidden)) {
       closePopovers();
       return;
     }
@@ -2226,6 +4187,89 @@ function wireEvents() {
       go("list", { fromPopState: true });
     }
   });
+
+  // Native-style modal dialog events
+  $("dialog-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    finishDialog(true);
+  });
+  $("dialog-cancel").addEventListener("click", () => finishDialog(false));
+  $("dialog-modal").addEventListener("click", (e) => {
+    if (e.target === $("dialog-modal")) finishDialog(false);
+  });
+
+  // Global custom context menu (Shift+Right-Click & text inputs pass through to browser)
+  document.addEventListener("contextmenu", (e) => {
+    if (e.shiftKey) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest("input, textarea, select, [contenteditable='true']")
+    ) {
+      return;
+    }
+    e.preventDefault();
+    if (
+      ($("pair-view") && !$("pair-view").hidden) ||
+      !$("dialog-modal").hidden ||
+      !$("add-modal").hidden ||
+      isSettingsOpen() ||
+      !$("search-modal").hidden ||
+      !$("lightbox").hidden
+    ) {
+      closePopovers();
+      return;
+    }
+    const resolved = resolveContextMenu(e.target);
+    if (!resolved || resolved.items.length === 0) {
+      closePopovers();
+      return;
+    }
+    openContextMenu(resolved, { x: e.clientX, y: e.clientY });
+  });
+
+  $("context-menu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const backBtn = e.target.closest("[data-ctx-back]");
+    if (backBtn && state.ctx && state.ctx.stack.length > 1) {
+      state.ctx.stack.pop();
+      renderMobileContextTop();
+      return;
+    }
+    const btn = e.target.closest(".ctx-item");
+    if (!btn) return;
+    activateContextItem("main", Number(btn.dataset.ctxIdx), btn);
+  });
+  $("context-menu").addEventListener("mouseover", (e) => {
+    if (isMobileMenuViewport() || !state.ctx) return;
+    const btn = e.target.closest(".ctx-item");
+    if (!btn || btn.disabled) return;
+    const idx = Number(btn.dataset.ctxIdx);
+    const item = state.ctx.stack[state.ctx.stack.length - 1]?.items?.[idx];
+    if (!item) return;
+    if (item.submenu || item.loadSubmenu) {
+      if (state.ctx.subParentIdx !== idx) {
+        openSubmenuForItem(item, idx, btn, false);
+      }
+    } else if (state.ctx.subParentIdx >= 0) {
+      closeDesktopSubmenu();
+    }
+  });
+  $("context-submenu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const btn = e.target.closest(".ctx-item");
+    if (!btn) return;
+    activateContextItem("sub", Number(btn.dataset.ctxIdx), btn);
+  });
+
+  for (const scrollerId of ["sidebar-scroll", "list-scroll", "reader-scroll", "toc-list"]) {
+    $(scrollerId).addEventListener(
+      "scroll",
+      () => {
+        if (!$("context-menu").hidden) closeContextMenu();
+      },
+      { passive: true }
+    );
+  }
 
   // Pairing form
   $("pair-form").addEventListener("submit", async (e) => {
@@ -2275,6 +4319,7 @@ function wireEvents() {
 
   // Sidebar interactions (including smooth in-place folder collapse)
   $("sidebar-body").addEventListener("click", async (e) => {
+    if (performance.now() < state.suppressClickUntil) return;
     const caret = e.target.closest("[data-toggle-folder]");
     if (caret) {
       e.stopPropagation();
@@ -2292,42 +4337,6 @@ function wireEvents() {
         caret.title = nowOpen ? "Fold folder" : "Unfold folder";
       } else {
         renderSidebar();
-      }
-      return;
-    }
-
-    const delFeed = e.target.closest("[data-remove-feed]");
-    if (delFeed) {
-      e.stopPropagation();
-      const id = delFeed.dataset.removeFeed;
-      const title = delFeed.dataset.removeFeedTitle || "this feed";
-      if (!confirm(`Unsubscribe from "${title}" and remove its articles?`)) return;
-      try {
-        await rpc("feeds.remove", { id });
-        if (state.selection.type === "feed" && state.selection.feed === id) {
-          state.selection = { type: "smart", smart: "all" };
-        }
-        await Promise.all([loadNavigation(), loadList(true)]);
-        toast(`Unsubscribed from ${title}.`);
-      } catch (err) {
-        handleError(err);
-      }
-      return;
-    }
-
-    const delTag = e.target.closest("[data-delete-tag]");
-    if (delTag) {
-      e.stopPropagation();
-      const name = delTag.dataset.deleteTag;
-      if (!confirm(`Remove tag "${name}" from your library?`)) return;
-      try {
-        await rpc("tags.remove", { name });
-        if (state.selection.type === "tag" && state.selection.tag === name) {
-          state.selection = { type: "smart", smart: "all" };
-        }
-        await Promise.all([loadNavigation(), loadList(true)]);
-      } catch (err) {
-        handleError(err);
       }
       return;
     }
@@ -2442,7 +4451,12 @@ function wireEvents() {
         toast("Nothing unread to mark.");
         return;
       }
-      if (!confirm(`Mark ${preview.count} unread articles as read?`)) return;
+      const res = await showDialog({
+        title: "Mark All as Read",
+        message: `Mark ${preview.count} unread ${preview.count === 1 ? "article" : "articles"} as read?`,
+        confirmLabel: "Mark as Read",
+      });
+      if (!res.confirmed) return;
       await rpc("items.read_all", { scope, before, dry_run: false });
       state.readHere.clear();
       await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
@@ -2536,6 +4550,7 @@ function wireEvents() {
 
   // List clicks & pagination
   $("item-list").addEventListener("click", (e) => {
+    if (performance.now() < state.suppressClickUntil) return;
     const itemBtn = e.target.closest("[data-item-id]");
     if (itemBtn) {
       openItem(itemBtn.dataset.itemId, { entryId: null });
@@ -2568,6 +4583,7 @@ function wireEvents() {
     syncTocClasses();
   });
   $("toc-list").addEventListener("click", (e) => {
+    if (performance.now() < state.suppressClickUntil) return;
     const row = e.target.closest("[data-toc-item]");
     if (!row) return;
     if (state.tier === "narrowest") {
@@ -2590,7 +4606,7 @@ function wireEvents() {
 
   $("btn-translate").addEventListener("click", (e) => {
     e.stopPropagation();
-    if (!state.reader?.translation) return;
+    if (!state.reader) return;
     const pop = $("translate-popover");
     const wasHidden = pop.hidden;
     closePopovers();
@@ -2602,20 +4618,51 @@ function wireEvents() {
   $("translate-popover").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-reading-mode]");
     if (!btn) return;
-    state.readingMode = btn.dataset.readingMode;
-    localStorage.setItem("eddy.web.readingMode", state.readingMode);
     closePopovers();
-    renderReader();
+    setReadingMode(btn.dataset.readingMode);
+  });
+  $("btn-retranslate").addEventListener("click", () => {
+    closePopovers();
+    if (!state.reader) return;
+    if (state.readingMode === "original") {
+      state.readingMode = "bilingual";
+      localStorage.setItem("eddy.web.readingMode", "bilingual");
+    }
+    startItemTranslation({ force: true });
+  });
+  $("btn-open-ai-settings-tr").addEventListener("click", () => {
+    openAiModal("translation");
+  });
+  $("translation-bar-cancel").addEventListener("click", () => {
+    cancelActiveTranslation();
+  });
+  $("translation-bar-retry").addEventListener("click", () => {
+    startItemTranslation({ force: false });
   });
 
   $("btn-summary").addEventListener("click", () => {
     if (!state.reader) return;
     state.showSummary = !state.showSummary;
     renderSummaryPanel(state.reader);
+    if (state.showSummary && !state.reader.summary && state.ai?.summary_configured) {
+      triggerSummarize(false);
+    }
   });
   $("summary-close").addEventListener("click", () => {
     state.showSummary = false;
     renderSummaryPanel(state.reader);
+  });
+  $("summary-regenerate").addEventListener("click", () => {
+    triggerSummarize(true);
+  });
+  $("summary-panel-body").addEventListener("click", (e) => {
+    if (e.target.closest("[data-open-ai-summary]")) {
+      openAiModal("summary");
+      return;
+    }
+    if (e.target.closest("[data-generate-summary]")) {
+      triggerSummarize(false);
+    }
   });
 
   // Typography popover (AA)
@@ -2702,18 +4749,12 @@ function wireEvents() {
     setTagOnActive(name, true);
   });
 
-  // Sidebar Device & Account popover
-  $("btn-device-menu").addEventListener("click", (e) => {
-    e.stopPropagation();
-    const pop = $("device-popover");
-    const wasHidden = pop.hidden;
-    closePopovers();
-    if (wasHidden) {
-      $("btn-device-menu").classList.add("on");
-      positionPopover(pop, $("btn-device-menu"));
-    }
+  // Sidebar bottom Settings entry & Sign Out
+  $("btn-settings").addEventListener("click", () => {
+    openAiModal(state.aiTab || "translation");
   });
   $("btn-sign-out").addEventListener("click", async () => {
+    closeAiModal({ fromPopState: true });
     closePopovers();
     try {
       await logoutDevice();
@@ -2737,16 +4778,17 @@ function wireEvents() {
   $("more-reading-mode").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-reading-mode]");
     if (!btn) return;
-    state.readingMode = btn.dataset.readingMode;
-    localStorage.setItem("eddy.web.readingMode", state.readingMode);
     closePopovers();
-    renderReader();
+    setReadingMode(btn.dataset.readingMode);
   });
   $("more-summary").addEventListener("click", () => {
     if (!state.reader) return;
     closePopovers();
     state.showSummary = !state.showSummary;
     renderSummaryPanel(state.reader);
+    if (state.showSummary && !state.reader.summary && state.ai?.summary_configured) {
+      triggerSummarize(false);
+    }
   });
   $("more-fulltext").addEventListener("click", () => {
     closePopovers();
@@ -2762,6 +4804,9 @@ function wireEvents() {
   });
   $("more-download-pdf").addEventListener("click", closePopovers);
   $("more-original").addEventListener("click", closePopovers);
+  $("more-ai-settings").addEventListener("click", () => {
+    openAiModal("translation");
+  });
   $("more-delete").addEventListener("click", () => {
     closePopovers();
     deleteActiveItem();
@@ -2770,12 +4815,12 @@ function wireEvents() {
   document.addEventListener("click", (e) => {
     if (
       !e.target.closest(".popover-menu") &&
+      !e.target.closest("[data-pick-code-lang]") &&
       !e.target.closest("#btn-reader-more") &&
       !e.target.closest("#btn-typography") &&
       !e.target.closest("#btn-translate") &&
       !e.target.closest("#btn-sort-collection") &&
-      !e.target.closest("#btn-tags") &&
-      !e.target.closest("#btn-device-menu")
+      !e.target.closest("#btn-tags")
     ) {
       closePopovers();
     }
@@ -2783,6 +4828,25 @@ function wireEvents() {
 
   // Reader article interactions
   $("reader-article").addEventListener("click", async (e) => {
+    const langBtn = e.target.closest("[data-pick-code-lang]");
+    if (langBtn && state.reader?.item?.id) {
+      e.stopPropagation();
+      const codeBlock = langBtn.closest(".doc-code");
+      const blockId = codeBlock?.dataset.blockId || "";
+      if (blockId) {
+        const items = buildCodeLanguageSubmenu(
+          state.reader.item.id,
+          blockId,
+          codeBlock.dataset.codeLang || ""
+        );
+        openContextMenu(
+          { title: "Syntax Language", targetEl: codeBlock, items },
+          { anchorEl: langBtn }
+        );
+      }
+      return;
+    }
+
     const copyBtn = e.target.closest(".code-copy-btn");
     if (copyBtn) {
       const codeEl = copyBtn.closest(".doc-code")?.querySelector("code");
@@ -2854,6 +4918,76 @@ function wireEvents() {
       flushProgress(true, true).catch(() => {});
     }
   });
+
+  // Settings Drawer (Translation, Summaries, Reading, Device)
+  $("ai-modal-close").addEventListener("click", () => closeAiModal());
+  $("ai-modal-cancel").addEventListener("click", () => closeAiModal());
+  $("ai-modal-done").addEventListener("click", () => closeAiModal());
+  $("settings-scrim").addEventListener("click", () => closeAiModal());
+  $("ai-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ai-tab]");
+    if (b) switchAiTab(b.dataset.aiTab);
+  });
+  $("settings-size-range").addEventListener("input", (e) => {
+    state.prefs.size = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-width-range").addEventListener("input", (e) => {
+    state.prefs.width = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-lh-range").addEventListener("input", (e) => {
+    state.prefs.lh = Number(e.target.value);
+    applyPrefs();
+  });
+  $("settings-font").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-font]");
+    if (!b) return;
+    state.prefs.font = b.dataset.font;
+    applyPrefs();
+  });
+  $("settings-appearance").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-appearance]");
+    if (!b) return;
+    state.prefs.appearance = b.dataset.appearance;
+    applyPrefs();
+  });
+  $("ai-tr-proto").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-proto]");
+    if (b) setAiProto("translation", b.dataset.proto);
+  });
+  $("ai-sum-proto").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-proto]");
+    if (b) setAiProto("summary", b.dataset.proto);
+  });
+  $("ai-share-provider").addEventListener("change", syncAiShareState);
+  $("ai-tr-conc").addEventListener("input", (e) => {
+    $("ai-tr-conc-val").textContent = String(e.target.value);
+  });
+  $("ai-sum-conc").addEventListener("input", (e) => {
+    $("ai-sum-conc-val").textContent = String(e.target.value);
+  });
+  $("ai-tr-key").addEventListener("input", () => {
+    state.aiTrRemoveKey = false;
+  });
+  $("ai-sum-key").addEventListener("input", () => {
+    state.aiSumRemoveKey = false;
+  });
+  $("ai-tr-remove-key").addEventListener("click", () => {
+    state.aiTrRemoveKey = true;
+    $("ai-tr-key").value = "";
+    $("ai-tr-key").placeholder = "Will be removed on Save";
+    $("ai-tr-remove-key").hidden = true;
+  });
+  $("ai-sum-remove-key").addEventListener("click", () => {
+    state.aiSumRemoveKey = true;
+    $("ai-sum-key").value = "";
+    $("ai-sum-key").placeholder = "Will be removed on Save";
+    $("ai-sum-remove-key").hidden = true;
+  });
+  $("ai-tr-test").addEventListener("click", () => runAiTest("translation"));
+  $("ai-sum-test").addEventListener("click", () => runAiTest("summary"));
+  $("ai-form").addEventListener("submit", saveAiModal);
 
   // Add Modal
   $("btn-add").addEventListener("click", () => openAddModal("url"));
@@ -2989,6 +5123,22 @@ function wireEvents() {
   document.addEventListener("keydown", (e) => {
     if ($("pair-view") && !$("pair-view").hidden) return;
 
+    if (!$("dialog-modal").hidden) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finishDialog(false);
+      }
+      return;
+    }
+
+    if (handleContextMenuKeydown(e)) return;
+
+    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      e.preventDefault();
+      if (isSettingsOpen()) closeAiModal();
+      else openAiModal(state.aiTab || "translation");
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (state.paletteOpen) closeSearchPalette();
@@ -3023,8 +5173,16 @@ function wireEvents() {
         $("add-modal").hidden = true;
         return;
       }
+      if (isSettingsOpen()) {
+        closeAiModal();
+        return;
+      }
       if (POPOVER_IDS.some((id) => !$(id).hidden)) {
         closePopovers();
+        return;
+      }
+      if (state.translatingItemId) {
+        cancelActiveTranslation();
         return;
       }
       if (state.tocOpen && state.tier === "narrowest") {
@@ -3087,6 +5245,7 @@ async function boot() {
   applyPrefs();
   wireEvents();
   setupGestures();
+  setupLongPressContextMenus();
   setupResizeHandle();
   try {
     const session = await getSession();

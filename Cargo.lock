@@ -1345,6 +1345,7 @@ dependencies = [
  "eddy-model",
  "eddy-store",
  "eddy-sync",
+ "futures",
  "getrandom 0.3.4",
  "parking_lot",
  "reqwest",

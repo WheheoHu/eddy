@@ -1,5 +1,6 @@
 import {
   STYLE,
+  codeLanguageDisplayName,
   domPointFromUtf16Offset,
   parseTranslatedRuns,
   renderBlocksHtml,
@@ -290,10 +291,11 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(narList.listLeadsOn, true, "narrow list click leads on to reader");
   assertEq(narList.dismissal, "reader", "narrow dismissal -> reader");
 
-  // Narrowest tier (phone): sidebar pushes & sinks list, reader hidden behind sunk list
+  // Narrowest tier (phone): wider drawer (~82% capped at 320px) pushes & sinks list
   const phoneSide = computePaneLayout({ tier: "narrowest", place: "sidebar", canRead: true, viewportWidth: 390 });
   assertEq(phoneSide.sidebar.x, 0, "narrowest sidebar x");
-  assertEq(phoneSide.list.x, 240, "narrowest list pushed by 240");
+  assertEq(phoneSide.sidebar.width, 320, "narrowest sidebar widens to 320 on 390px phone");
+  assertEq(phoneSide.list.x, 320, "narrowest list pushed by 320");
   assertEq(phoneSide.list.scale, 0.94, "narrowest list sinks to 0.94");
   assertEq(phoneSide.reader.opacity, 0, "narrowest reader hidden behind sunk list");
   assertEq(phoneSide.dismissal, "list", "narrowest sidebar dismissal -> list");
@@ -505,6 +507,38 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(pullEnds.length, 1, "brisk swipe commits after lift decay");
   assertEq(pullEnds[0].committed, true, "brisk swipe committed");
   assertEq(pullEnds[0].dir, "next", "brisk swipe direction next");
+}
+
+// 6. Code language display names & context-menu metadata attributes
+assertEq(codeLanguageDisplayName("cpp"), "C++", "cpp display name");
+assertEq(codeLanguageDisplayName("csharp"), "C#", "csharp display name");
+assertEq(codeLanguageDisplayName("objc"), "Objective-C", "objc display name");
+assertEq(codeLanguageDisplayName("plaintext"), "Text", "plaintext display name");
+assertEq(codeLanguageDisplayName(""), "Text", "empty language display name");
+assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
+{
+  const html = renderBlocksHtml(
+    [
+      {
+        id: "b-code",
+        kind: { type: "code", language: "cpp", text: "int x = 1;", highlights: [] },
+      },
+      {
+        id: "b-img",
+        kind: { type: "image", src: "https://example.com/pic.png", alt: "pic" },
+      },
+    ],
+    { pageUrl: "https://example.com/post" }
+  );
+  assert(html.includes('data-code-lang="cpp"'), "code block carries data-code-lang");
+  assert(
+    html.includes('data-pick-code-lang="1"') && html.includes(">C++</button>"),
+    "code header renders clickable display language"
+  );
+  assert(
+    html.includes('data-orig-src="https://example.com/pic.png"'),
+    "image carries sanitized data-orig-src"
+  );
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");

@@ -28,6 +28,91 @@ const VALID_TOKEN_CLASSES = new Set([
   "attribute",
 ]);
 
+const CODE_LANG_NAMES = {
+  plaintext: "Text",
+  plain: "Text",
+  text: "Text",
+  txt: "Text",
+  none: "Text",
+  nohighlight: "Text",
+  c: "C",
+  cpp: "C++",
+  "c++": "C++",
+  cc: "C++",
+  cxx: "C++",
+  h: "C",
+  hpp: "C++",
+  csharp: "C#",
+  cs: "C#",
+  "c#": "C#",
+  objc: "Objective-C",
+  m: "Objective-C",
+  js: "JavaScript",
+  javascript: "JavaScript",
+  jsx: "JSX",
+  mjs: "JavaScript",
+  ts: "TypeScript",
+  typescript: "TypeScript",
+  tsx: "TSX",
+  py: "Python",
+  python: "Python",
+  python3: "Python",
+  rb: "Ruby",
+  ruby: "Ruby",
+  rs: "Rust",
+  rust: "Rust",
+  go: "Go",
+  golang: "Go",
+  java: "Java",
+  kt: "Kotlin",
+  kotlin: "Kotlin",
+  swift: "Swift",
+  php: "PHP",
+  lua: "Lua",
+  scala: "Scala",
+  dart: "Dart",
+  zig: "Zig",
+  sh: "Shell",
+  shell: "Shell",
+  bash: "Bash",
+  zsh: "Zsh",
+  console: "Console",
+  fish: "Fish",
+  powershell: "PowerShell",
+  sql: "SQL",
+  html: "HTML",
+  xml: "XML",
+  svg: "SVG",
+  css: "CSS",
+  scss: "SCSS",
+  json: "JSON",
+  yaml: "YAML",
+  yml: "YAML",
+  toml: "TOML",
+  ini: "INI",
+  md: "Markdown",
+  markdown: "Markdown",
+  tex: "TeX",
+  latex: "LaTeX",
+  diff: "Diff",
+  patch: "Diff",
+  makefile: "Makefile",
+  make: "Makefile",
+  dockerfile: "Dockerfile",
+  glsl: "GLSL",
+  hlsl: "HLSL",
+  wgsl: "WGSL",
+  metal: "Metal",
+  cuda: "CUDA",
+};
+
+export function codeLanguageDisplayName(language) {
+  const token = String(language || "").trim().toLowerCase();
+  if (!token) return "Text";
+  if (CODE_LANG_NAMES[token]) return CODE_LANG_NAMES[token];
+  return token.charAt(0).toUpperCase() + token.slice(1);
+}
+
 export function sanitizeHref(href) {
   if (!href || typeof href !== "string") return null;
   const trimmed = href.trim();
@@ -210,9 +295,10 @@ export function renderBlocksHtml(blocks, options = {}) {
         break;
       }
       case "code": {
-        const lang = kind.language ? escapeHtml(kind.language) : "code";
+        const rawLang = String(kind.language || "");
+        const lang = escapeHtml(codeLanguageDisplayName(rawLang));
         const highlighted = sliceCodeHighlights(kind.text, kind.highlights);
-        out += `<div class="doc-block doc-code" data-block-id="${idAttr}"${qAttr}><div class="code-head"><span class="code-lang">${lang}</span><button type="button" class="btn small code-copy-btn">Copy</button></div><pre><code class="block-content">${highlighted}</code></pre></div>`;
+        out += `<div class="doc-block doc-code" data-block-id="${idAttr}" data-code-lang="${escapeAttr(rawLang)}"${qAttr}><div class="code-head"><button type="button" class="code-lang" data-pick-code-lang="1" title="Syntax highlighting language">${lang}</button><button type="button" class="btn small code-copy-btn">Copy</button></div><pre><code class="block-content">${highlighted}</code></pre></div>`;
         break;
       }
       case "math": {
@@ -239,7 +325,8 @@ export function renderBlocksHtml(blocks, options = {}) {
             capHtml = `<figcaption class="block-content">${capRuns}</figcaption>`;
           }
         }
-        out += `<figure class="doc-block doc-image" data-block-id="${idAttr}"${qAttr}><img src="${escapeAttr(proxy)}" alt="${alt}" loading="lazy" class="reader-img"${dimAttrs}>${capHtml}</figure>`;
+        const origSrc = sanitizeHref(src) || "";
+        out += `<figure class="doc-block doc-image" data-block-id="${idAttr}"${qAttr}><img src="${escapeAttr(proxy)}" data-orig-src="${escapeAttr(origSrc)}" alt="${alt}" loading="lazy" class="reader-img"${dimAttrs}>${capHtml}</figure>`;
         break;
       }
       case "table": {
