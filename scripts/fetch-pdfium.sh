@@ -54,6 +54,47 @@ checksum_ok() {
   [[ "${actual%% *}" == "$SHA256" ]]
 }
 
+# macOS has unzip (and bsdtar as tar); Git for Windows dropped unzip from Git
+# Bash, where tar on PATH is GNU tar (which cannot read .zip), while Windows
+# 10+ ships bsdtar as System32\tar.exe. Running from build/pdfium with plain
+# relative names keeps drive letters and MSYS path conversion out of the way.
+unpack_zip() {
+  local zip_name="${ZIP##*/}"
+  local dest_name="${DEST##*/}"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$ZIP" -d "$DEST"
+    return
+  fi
+  local win_root="${SystemRoot:-${SYSTEMROOT:-}}"
+  local win_tar=""
+  if [[ -n "$win_root" ]]; then
+    if command -v cygpath >/dev/null 2>&1; then
+      win_tar="$(cygpath -u "$win_root")/System32/tar.exe"
+    else
+      win_tar="$win_root/System32/tar.exe"
+    fi
+  elif [[ -f /c/Windows/System32/tar.exe ]]; then
+    win_tar="/c/Windows/System32/tar.exe"
+  elif [[ -f /mnt/c/Windows/System32/tar.exe ]]; then
+    win_tar="/mnt/c/Windows/System32/tar.exe"
+  fi
+  if [[ -n "$win_tar" && -f "$win_tar" ]]; then
+    (cd "$ROOT/build/pdfium" && "$win_tar" -xf "$zip_name" -C "$dest_name")
+  elif command -v bsdtar >/dev/null 2>&1; then
+    (cd "$ROOT/build/pdfium" && bsdtar -xf "$zip_name" -C "$dest_name")
+  elif [[ "$(tar --version 2>/dev/null || true)" == *bsdtar* ]]; then
+    (cd "$ROOT/build/pdfium" && tar -xf "$zip_name" -C "$dest_name")
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    (cd "$ROOT/build/pdfium" && powershell.exe -NoProfile -NonInteractive -Command \
+      "\$ErrorActionPreference = 'Stop'; \$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath '$zip_name' -DestinationPath '$dest_name' -Force")
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$ZIP" "$DEST"
+  else
+    echo "need unzip or bsdtar to unpack $ZIP" >&2
+    return 1
+  fi
+}
+
 if [[ ! -f "$ZIP" ]] || ! checksum_ok; then
   echo "downloading $URL"
   curl -fL --retry 3 -o "$ZIP.part" "$URL"
@@ -67,7 +108,11 @@ checksum_ok || {
 
 rm -rf "$DEST"
 mkdir -p "$DEST"
-unzip -q "$ZIP" -d "$DEST"
+unpack_zip
+if [[ ! -f "$LIB" ]]; then
+  echo "expected $LIB after unpacking $ZIP" >&2
+  exit 1
+fi
 echo "$RELEASE" >"$STAMP"
 rm -f "$ZIP"
 echo "pdfium $RELEASE ($PLATFORM) ready at $DEST"

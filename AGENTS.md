@@ -5,7 +5,7 @@ Eddy 是本地优先的个人阅读器：Rust 内核（`crates/`）通过 UniFFI
 ## 构建与验证
 
 - Rust：`cargo test --workspace`、`cargo clippy --workspace --all-targets`。首次构建前先跑 `scripts/fetch-pdfium.sh`：Apple 平台上 `eddy-pdf` 静态链接 pdfium，库文件下到 `build/pdfium/`，`.cargo/config.toml` 里的 `PDFIUM_STATIC_LIB_PATH_*` 指向它。
-- Windows 上只有内核和 `eddy-cli`，pdfium 用 `scripts/fetch-pdfium.sh windows` 下载。那里 pdfium 是运行时加载的 `pdfium.dll`：`eddy-pdf` 按完整路径加载 exe 旁边的那份，调试构建和测试找不到时再用 `build/pdfium/windows/` 里解出来的。以后别的非 Apple 平台也这样按完整路径加载，绕开系统的库搜索顺序（它包含当前目录）。本机验证不了 Windows：只在 Windows 上编译的代码推上去后才由 CI 的 Windows job 编译和 lint，它用 Git Bash 跑脚本，那里没有 `shasum` 这类 macOS 自带的工具。
+- Windows 上只有内核和 `eddy-cli`，pdfium 用 `scripts/fetch-pdfium.sh windows` 下载。那里 pdfium 是运行时加载的 `pdfium.dll`：`eddy-pdf` 按完整路径加载 exe 旁边的那份，调试构建和测试找不到时再用 `build/pdfium/windows/` 里解出来的。以后别的非 Apple 平台也这样按完整路径加载，绕开系统的库搜索顺序（它包含当前目录）。本机验证不了 Windows：只在 Windows 上编译的代码推上去后才由 CI 的 Windows job 编译和 lint，它用 Git Bash 跑脚本，那里没有 `shasum`、`unzip` 这类工具（新版 Git for Windows 已移除 `unzip`，`PATH` 上的 `tar` 又是不能解 zip 的 GNU tar，Windows 自带的 `bsdtar` 在 `System32\tar.exe`）。
 - Mac 应用：`scripts/build-mac-app.sh`。它先跑 `scripts/build-apple.sh` 生成 XCFramework 和 Swift 绑定，再用 XcodeGen 生成工程并构建。
 - 生成物不进仓库：`apple/Eddy.xcodeproj`、`apple/EddyKit/EddyFFI.xcframework`、`apple/EddyKit/Sources/EddyKit/Generated/`。改了 `eddy-ffi` 的导出接口就重新跑构建脚本。
 - 本机的 `xcode-select` 可能指向命令行工具；`scripts/env.sh` 会自动设置 `DEVELOPER_DIR`，手动调用 `xcodebuild` 时也先 source 它。
