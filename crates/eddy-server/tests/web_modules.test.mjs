@@ -291,10 +291,11 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(narList.listLeadsOn, true, "narrow list click leads on to reader");
   assertEq(narList.dismissal, "reader", "narrow dismissal -> reader");
 
-  // Narrowest tier (phone): sidebar pushes & sinks list, reader hidden behind sunk list
+  // Narrowest tier (phone): wider drawer (~82% capped at 320px) pushes & sinks list
   const phoneSide = computePaneLayout({ tier: "narrowest", place: "sidebar", canRead: true, viewportWidth: 390 });
   assertEq(phoneSide.sidebar.x, 0, "narrowest sidebar x");
-  assertEq(phoneSide.list.x, 240, "narrowest list pushed by 240");
+  assertEq(phoneSide.sidebar.width, 320, "narrowest sidebar widens to 320 on 390px phone");
+  assertEq(phoneSide.list.x, 320, "narrowest list pushed by 320");
   assertEq(phoneSide.list.scale, 0.94, "narrowest list sinks to 0.94");
   assertEq(phoneSide.reader.opacity, 0, "narrowest reader hidden behind sunk list");
   assertEq(phoneSide.dismissal, "list", "narrowest sidebar dismissal -> list");

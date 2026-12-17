@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
@@ -23,14 +24,15 @@ use axum::{Json, Router};
 use eddy_control::dto::ItemDto;
 use eddy_control::{ControlError, Request as ControlRequest};
 use eddy_core::{
-    EngineError, ExportContentMode, ExportRequest, ExportScope, ItemFilter, ItemQuery,
-    sanitize_filename,
+    AiRole, AiSettings, BatchCallback, EngineError, ExportContentMode, ExportRequest, ExportScope,
+    ItemFilter, ItemQuery, MAX_CONCURRENCY, Platform, ProviderSettings, sanitize_filename,
 };
 use eddy_model::ids::{new_local_id, sha256_hex};
 use eddy_model::{
     ContentOrigin, Document, EPUB_MIME, FullTextMode, FullTextScope, PDF_MIME, resolve_full_text,
 };
 use eddy_sync::AccountInfo;
+use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +204,17 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/refresh", post(refresh))
         .route("/api/rpc", post(rpc))
         .route("/api/reader/{id}", get(reader))
+        .route(
+            "/api/ai/settings",
+            get(get_ai_settings).post(save_ai_settings),
+        )
+        .route("/api/ai/test", post(test_ai))
+        .route("/api/items/{id}/translate", post(translate_item))
+        .route(
+            "/api/items/{id}/translate/cancel",
+            post(cancel_translate_item),
+        )
+        .route("/api/items/{id}/summarize", post(summarize_item))
         .route("/api/items/{id}/full-text", post(set_full_text))
         .route(
             "/api/items/{id}/code-language",
@@ -621,6 +634,322 @@ async fn reader(
     Path(id): Path<String>,
 ) -> Result<Json<ReaderBundle>, ApiError> {
     Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct AiSettingsViewDto {
+    settings: AiSettings,
+    has_translation_key: bool,
+    has_summary_key: bool,
+    translation_configured: bool,
+    summary_configured: bool,
+    max_concurrency_limit: u32,
+}
+
+fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
+    let settings = s.engine.ai_settings().map_err(map_engine_error)?;
+    let has_translation_key = s.engine.has_ai_role_key(AiRole::Translation);
+    let has_summary_key = s.engine.has_ai_role_key(AiRole::Summary);
+    let translation_configured = has_translation_key
+        && settings
+            .translation_provider
+            .as_ref()
+            .is_some_and(|p| !p.base_url.trim().is_empty() && !p.model.trim().is_empty());
+    let summary_configured = has_summary_key
+        && settings
+            .summary_provider
+            .as_ref()
+            .is_some_and(|p| !p.base_url.trim().is_empty() && !p.model.trim().is_empty());
+    Ok(AiSettingsViewDto {
+        settings,
+        has_translation_key,
+        has_summary_key,
+        translation_configured,
+        summary_configured,
+        max_concurrency_limit: MAX_CONCURRENCY,
+    })
+}
+
+async fn get_ai_settings(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    Ok(Json(build_ai_settings_view(&s)?))
+}
+
+#[derive(Deserialize)]
+struct UpdateAiSettingsRequest {
+    translation_provider: Option<ProviderSettings>,
+    target_language: String,
+    #[serde(default)]
+    glossary: String,
+    #[serde(default = "default_true")]
+    sync_translations: bool,
+    summary_provider: Option<ProviderSettings>,
+    #[serde(default)]
+    summary_language: String,
+    #[serde(default = "default_true")]
+    sync_summaries: bool,
+    translation_key: Option<String>,
+    summary_key: Option<String>,
+    #[serde(default)]
+    share_translation_key: bool,
+}
+
+fn clean_provider(p: Option<ProviderSettings>) -> Option<ProviderSettings> {
+    p.and_then(|mut cfg| {
+        cfg.base_url = cfg.base_url.trim().to_string();
+        cfg.model = cfg.model.trim().to_string();
+        if cfg.base_url.is_empty() || cfg.model.is_empty() {
+            None
+        } else {
+            cfg.max_concurrency = cfg.max_concurrency.clamp(1, MAX_CONCURRENCY);
+            Some(cfg)
+        }
+    })
+}
+
+async fn save_ai_settings(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Json(req): Json<UpdateAiSettingsRequest>,
+) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let current = s.engine.ai_settings().map_err(map_engine_error)?;
+
+    if let Some(raw_key) = req.translation_key.as_deref() {
+        let trimmed = raw_key.trim();
+        s.engine
+            .set_ai_role_key(
+                AiRole::Translation,
+                (!trimmed.is_empty()).then_some(trimmed),
+            )
+            .map_err(map_engine_error)?;
+    }
+
+    if let Some(raw_key) = req.summary_key.as_deref() {
+        let trimmed = raw_key.trim();
+        s.engine
+            .set_ai_role_key(AiRole::Summary, (!trimmed.is_empty()).then_some(trimmed))
+            .map_err(map_engine_error)?;
+    } else if req.share_translation_key {
+        let copied = s.secrets.secret_get(AiRole::Translation.secret_key());
+        s.engine
+            .set_ai_role_key(AiRole::Summary, copied.as_deref())
+            .map_err(map_engine_error)?;
+    }
+
+    let updated = AiSettings {
+        translation_provider: clean_provider(req.translation_provider),
+        target_language: req.target_language,
+        glossary: req.glossary,
+        sync_translations: req.sync_translations,
+        translation_daily_limit: current.translation_daily_limit,
+        summary_provider: clean_provider(req.summary_provider),
+        summary_language: req.summary_language,
+        sync_summaries: req.sync_summaries,
+        summary_daily_limit: current.summary_daily_limit,
+        rules: current.rules,
+    };
+    s.engine
+        .set_ai_settings(updated)
+        .map_err(map_engine_error)?;
+
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    Ok(Json(build_ai_settings_view(&s)?))
+}
+
+#[derive(Deserialize)]
+struct TestAiRequest {
+    role: String,
+    provider: ProviderSettings,
+    key: Option<String>,
+    language: String,
+    #[serde(default)]
+    share_translation_key: bool,
+}
+
+#[derive(Serialize)]
+struct TestAiResponse {
+    total: u32,
+    passed: u32,
+    elapsed_ms: u64,
+    error: Option<String>,
+}
+
+async fn test_ai(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Json(req): Json<TestAiRequest>,
+) -> Result<Json<TestAiResponse>, ApiError> {
+    let mut provider = req.provider;
+    provider.base_url = provider.base_url.trim().to_string();
+    provider.model = provider.model.trim().to_string();
+    provider.max_concurrency = provider.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    if provider.base_url.is_empty() || provider.model.is_empty() {
+        return Err(ApiError::bad(
+            "Enter both API URL and model before testing.",
+        ));
+    }
+    let key = req
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            (req.role == "summary" && req.share_translation_key)
+                .then(|| s.secrets.secret_get(AiRole::Translation.secret_key()))
+                .flatten()
+        });
+    let res = if req.role == "summary" {
+        s.engine
+            .test_summary_provider(provider, key.as_deref(), &req.language)
+            .await
+            .map_err(map_engine_error)?
+    } else {
+        s.engine
+            .test_translation_provider(provider, key.as_deref(), &req.language)
+            .await
+            .map_err(map_engine_error)?
+    };
+    Ok(Json(TestAiResponse {
+        total: res.total,
+        passed: res.passed,
+        elapsed_ms: res.elapsed_ms,
+        error: res.error,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TranslateItemRequest {
+    #[serde(default)]
+    force: bool,
+    focus_block_id: Option<String>,
+}
+
+async fn translate_item(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<TranslateItemRequest>,
+) -> Result<Response, ApiError> {
+    if let Some(bid) = req
+        .focus_block_id
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
+        s.engine.set_translation_focus(&id, bid);
+    }
+    let target_lang = s
+        .engine
+        .ai_settings()
+        .map(|a| a.target_language)
+        .unwrap_or_else(|_| "English".into());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+    let state = Arc::clone(&s);
+    let item_id = id;
+    tokio::spawn(async move {
+        let before = state.engine.server_cursor().unwrap_or(0);
+        let batch_tx = tx.clone();
+        let batch_lang = target_lang.clone();
+        let cb: BatchCallback = Arc::new(move |segments| {
+            let line = serde_json::json!({
+                "type": "batch",
+                "target_language": &batch_lang,
+                "segments": segments,
+            })
+            .to_string()
+                + "\n";
+            let _ = batch_tx.send(Ok(Bytes::from(line)));
+        });
+        match state.engine.translate(&item_id, req.force, Some(cb)).await {
+            Ok(res) => {
+                if state.engine.server_cursor().unwrap_or(0) > before {
+                    state.announce();
+                }
+                let line = serde_json::json!({
+                    "type": "done",
+                    "target_language": res.target_language,
+                    "complete": res.complete,
+                    "segments": res.segments,
+                })
+                .to_string()
+                    + "\n";
+                let _ = tx.send(Ok(Bytes::from(line)));
+            }
+            Err(e) => {
+                let line = serde_json::json!({
+                    "type": "error",
+                    "error": e.to_string(),
+                })
+                .to_string()
+                    + "\n";
+                let _ = tx.send(Ok(Bytes::from(line)));
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .fuse();
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+async fn cancel_translate_item(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    s.engine.cancel_translation(&id);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SummarizeItemRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn summarize_item(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+    Json(req): Json<SummarizeItemRequest>,
+) -> Result<Json<SummaryView>, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let res = s
+        .engine
+        .summarize(&id, req.force)
+        .await
+        .map_err(map_engine_error)?;
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    Ok(Json(SummaryView {
+        tldr: res.summary.tldr,
+        points: res.summary.points,
+    }))
 }
 
 #[derive(Deserialize)]

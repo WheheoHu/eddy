@@ -43,6 +43,7 @@ pub struct ServerConfig {
 
 pub struct AppState {
     pub engine: Engine,
+    pub secrets: Arc<secrets::EncryptedSecrets>,
     /// Separate handle for devices, pairing codes and config.
     pub store: Store,
     pub server_id: String,
@@ -68,12 +69,14 @@ pub struct AppState {
 impl AppState {
     pub fn open(cfg: &ServerConfig) -> Result<Arc<AppState>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-        let secrets =
+        let secrets = Arc::new(
             secrets::EncryptedSecrets::open(cfg.data_dir.join("secrets.json"), &cfg.master_key)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?,
+        );
+        let platform: Arc<dyn eddy_core::Platform> = Arc::clone(&secrets) as _;
         let engine = Engine::open(
             &cfg.data_dir,
-            Arc::new(secrets),
+            platform,
             EngineOptions {
                 default_cache_limit: u64::MAX,
                 server_role: true,
@@ -96,6 +99,7 @@ impl AppState {
         let (revoked, _) = broadcast::channel(16);
         Ok(Arc::new(AppState {
             engine,
+            secrets,
             store,
             server_id,
             changes,

@@ -200,15 +200,27 @@
               <div class="summary-panel-inner">
                 <div class="summary-panel-head">
                   <span class="summary-panel-title">Summary</span>
-                  <button id="summary-close" type="button" class="icon-btn icon-btn-sm" title="Hide summary">
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-                    </svg>
-                  </button>
+                  <div class="row">
+                    <button id="summary-regenerate" type="button" class="btn small" hidden>Regenerate</button>
+                    <button id="summary-close" type="button" class="icon-btn icon-btn-sm" title="Hide summary">
+                      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                  </div>
                 </div>
                 <div id="summary-panel-body" class="summary-panel-body"></div>
               </div>
             </section>
+
+            <!-- Live Translation Status Bar -->
+            <div id="translation-bar" class="translation-bar" hidden aria-live="polite">
+              <span id="translation-bar-text" class="small muted">Translating…</span>
+              <div class="row">
+                <button id="translation-bar-retry" type="button" class="btn small" hidden>Continue</button>
+                <button id="translation-bar-cancel" type="button" class="btn small" hidden>Cancel</button>
+              </div>
+            </div>
 
             <!-- Reader stage (edge indicator + PDF iframe or scrollable reflowed article) -->
             <div id="reader-stage" class="reader-stage">
@@ -516,6 +528,156 @@
   </section>
 </div>
 
+<!-- AI & Translation Settings Modal -->
+<div id="ai-modal" class="modal-backdrop" hidden>
+  <section class="panel modal-card ai-modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <div class="modal-head">
+      <h2 id="ai-modal-title">AI &amp; Translation</h2>
+      <button id="ai-modal-close" type="button" class="icon-btn icon-btn-sm" title="Close">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="segmented full" id="ai-tabs">
+      <button type="button" class="grow active" data-ai-tab="translation">Translation</button>
+      <button type="button" class="grow" data-ai-tab="summary">Summaries</button>
+    </div>
+
+    <datalist id="ai-lang-datalist">
+      <option value="简体中文"></option>
+      <option value="繁體中文"></option>
+      <option value="English"></option>
+      <option value="日本語"></option>
+    </datalist>
+
+    <form id="ai-form" class="stack-md">
+      <div id="ai-pane-translation" class="stack-md" data-ai-pane="translation">
+        <div class="stack-sm">
+          <span class="field-label">Protocol</span>
+          <div class="segmented full" id="ai-tr-proto">
+            <button type="button" class="grow active" data-proto="auto">Auto</button>
+            <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+            <button type="button" class="grow" data-proto="gemini">Gemini</button>
+          </div>
+        </div>
+
+        <label class="field">
+          <span class="field-label">API URL</span>
+          <input id="ai-tr-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+        </label>
+
+        <label class="field">
+          <span class="field-label">Model</span>
+          <input id="ai-tr-model" class="input" type="text" placeholder="gpt-4.1-mini" autocomplete="off">
+        </label>
+
+        <div class="field">
+          <span class="field-label">API Key (encrypted on server)</span>
+          <div class="row">
+            <input id="ai-tr-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+            <button id="ai-tr-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+          </div>
+        </div>
+
+        <label class="check-row small">
+          <input id="ai-share-provider" type="checkbox" checked>
+          <span>Use same provider &amp; API key for Summaries</span>
+        </label>
+
+        <div class="ai-grid-2">
+          <label class="field">
+            <span class="field-label">Translate Into</span>
+            <input id="ai-tr-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
+          </label>
+          <label class="field">
+            <span class="field-label">Concurrency (<span id="ai-tr-conc-val">2</span>)</span>
+            <input id="ai-tr-conc" class="range-input" type="range" min="1" max="8" step="1" value="2" aria-label="Translation concurrent requests">
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Glossary (optional, term = translation)</span>
+          <textarea id="ai-tr-glossary" class="input" rows="2" placeholder="Ray Tracing = 光线追踪"></textarea>
+        </label>
+
+        <label class="check-row small">
+          <input id="ai-tr-sync" type="checkbox" checked>
+          <span>Sync translations across devices</span>
+        </label>
+
+        <div class="row ai-test-row">
+          <button id="ai-tr-test" type="button" class="btn small">Test Translation</button>
+          <span id="ai-tr-test-note" class="small muted ai-test-note"></span>
+        </div>
+      </div>
+
+      <div id="ai-pane-summary" class="stack-md" data-ai-pane="summary" hidden>
+        <div id="ai-sum-shared-note" class="pair-tip small muted" hidden>
+          Sharing provider and API key from Translation. Uncheck in the Translation tab to configure a separate model for Summaries.
+        </div>
+
+        <div id="ai-sum-provider-fields" class="stack-md">
+          <div class="stack-sm">
+            <span class="field-label">Protocol</span>
+            <div class="segmented full" id="ai-sum-proto">
+              <button type="button" class="grow active" data-proto="auto">Auto</button>
+              <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+              <button type="button" class="grow" data-proto="gemini">Gemini</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">API URL</span>
+            <input id="ai-sum-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+          </label>
+
+          <label class="field">
+            <span class="field-label">Model</span>
+            <input id="ai-sum-model" class="input" type="text" placeholder="gpt-4.1" autocomplete="off">
+          </label>
+
+          <div class="field">
+            <span class="field-label">API Key (encrypted on server)</span>
+            <div class="row">
+              <input id="ai-sum-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+              <button id="ai-sum-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Concurrency (<span id="ai-sum-conc-val">1</span>)</span>
+            <input id="ai-sum-conc" class="range-input" type="range" min="1" max="8" step="1" value="1" aria-label="Summary concurrent requests">
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Summary Language</span>
+          <input id="ai-sum-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
+        </label>
+
+        <label class="check-row small">
+          <input id="ai-sum-sync" type="checkbox" checked>
+          <span>Sync summaries across devices</span>
+        </label>
+
+        <div class="row ai-test-row">
+          <button id="ai-sum-test" type="button" class="btn small">Test Summary</button>
+          <span id="ai-sum-test-note" class="small muted ai-test-note"></span>
+        </div>
+      </div>
+
+      <div id="ai-modal-error" class="error-text small" role="alert"></div>
+
+      <div class="row end">
+        <button id="ai-modal-cancel" type="button" class="btn">Cancel</button>
+        <button id="ai-modal-save" type="submit" class="btn primary">Save</button>
+      </div>
+    </form>
+  </section>
+</div>
+
 <!-- Mobile Bottom-Sheet Backdrop -->
 <div id="popover-backdrop" class="popover-backdrop" hidden></div>
 
@@ -525,7 +687,7 @@
 
 <!-- Popover / Mobile Sheet: Compact Reader More Actions -->
 <div id="more-popover" class="popover-menu more-popover menu-list" hidden>
-  <div id="more-translate-group" class="more-group" hidden>
+  <div id="more-translate-group" class="more-group">
     <div class="menu-heading">Language</div>
     <div id="more-reading-mode" class="segmented full">
       <button type="button" class="grow" data-reading-mode="original">Original</button>
@@ -551,6 +713,9 @@
   <a id="more-original" class="menu-item menu-link" target="_blank" rel="noopener noreferrer" hidden>
     <span class="menu-item-left">Open in Browser</span>
   </a>
+  <button id="more-ai-settings" type="button" class="menu-item">
+    <span class="menu-item-left">AI &amp; Translation Settings…</span>
+  </button>
   <button id="more-delete" type="button" class="menu-item danger" hidden>
     <span class="menu-item-left">Delete from Collection</span>
   </button>
@@ -600,6 +765,9 @@
   <button type="button" class="menu-item" data-reading-mode="original"><span class="menu-check"></span><span>Original</span></button>
   <button type="button" class="menu-item" data-reading-mode="bilingual"><span class="menu-check"></span><span>Bilingual</span></button>
   <button type="button" class="menu-item" data-reading-mode="translation"><span class="menu-check"></span><span>Translation</span></button>
+  <div class="ctx-sep" role="separator"></div>
+  <button id="btn-retranslate" type="button" class="menu-item" hidden><span class="menu-check"></span><span>Retranslate</span></button>
+  <button id="btn-open-ai-settings-tr" type="button" class="menu-item"><span class="menu-check"></span><span>Translation Settings…</span></button>
 </div>
 
 <!-- Popover: Collection Sort (anchored under Sort in List strip) -->
@@ -630,6 +798,7 @@
     Pair another browser or phone with:<br>
     <code class="mono">eddy-server pairing-code</code>
   </div>
+  <button id="btn-open-ai-settings" type="button" class="btn small full">AI &amp; Translation Settings…</button>
   <button id="btn-sign-out" type="button" class="btn danger small full">Sign Out &amp; Unpair</button>
 </div>
 

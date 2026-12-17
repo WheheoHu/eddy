@@ -1,8 +1,10 @@
 import {
   LiveSocket,
   UnauthorizedError,
+  cancelItemTranslation,
   convertItemToSeries,
   epubExportUrl,
+  getAiSettings,
   getFeedsFullText,
   getReader,
   getSession,
@@ -11,10 +13,14 @@ import {
   refreshServer,
   resolveLink,
   rpc,
+  saveAiSettings,
   saveProgress,
   setCodeLanguage,
   setFeedFullText,
   setFullText,
+  streamItemTranslation,
+  summarizeItem,
+  testAiProvider,
 } from "./api.mjs";
 import {
   codeLanguageDisplayName,
@@ -123,6 +129,19 @@ const state = {
   ctx: null,
   contextTargetEl: null,
   suppressClickUntil: 0,
+
+  // AI settings & live translation / summary state
+  ai: null,
+  aiTab: "translation",
+  aiTrProto: "auto",
+  aiSumProto: "auto",
+  aiTrRemoveKey: false,
+  aiSumRemoveKey: false,
+  translatingItemId: null,
+  translationAbort: null,
+  translationStopped: false,
+  translationFlushTimer: null,
+  summarizingItemId: null,
 
   // Four-tier pane layout state
   tier: "wide",
@@ -450,7 +469,17 @@ async function enterApp(session) {
   handleViewportResize();
   updateSessionInfo();
   startLiveSocket();
-  await Promise.all([loadNavigation(), loadList(true)]);
+  await Promise.all([
+    loadNavigation(),
+    loadList(true),
+    getAiSettings()
+      .then((ai) => {
+        state.ai = ai;
+      })
+      .catch(() => {
+        state.ai = null;
+      }),
+  ]);
 }
 
 function updateSessionInfo() {
@@ -1034,6 +1063,9 @@ function syncReaderStatusButtons() {
 
 function closeActiveItem() {
   flushProgress(true).catch(() => {});
+  cancelActiveTranslation({ quiet: true });
+  state.translationStopped = false;
+  state.summarizingItemId = null;
   cancelPageTurn();
   state.nextArrival = null;
   state.activeItemId = null;
@@ -1052,6 +1084,13 @@ async function openItem(id, opts = {}) {
   if (!id) return;
   flushProgress(true).catch(() => {});
   const prevId = state.activeItemId;
+  if (state.translatingItemId && state.translatingItemId !== id) {
+    cancelActiveTranslation({ quiet: true });
+  }
+  if (prevId !== id) {
+    state.translationStopped = false;
+    state.summarizingItemId = null;
+  }
   const readerWasVisible = state.tier !== "narrowest" || state.place === "reader";
   state.prevReaderTitle = state.reader?.item?.title || "";
   state.nextArrival =
@@ -1111,29 +1150,306 @@ function renderActiveSelection() {
 function renderSummaryPanel(b) {
   const panel = $("summary-panel");
   const body = $("summary-panel-body");
+  const regenBtn = $("summary-regenerate");
   const open = Boolean(b && state.showSummary);
   panel.classList.toggle("is-open", open);
   $("btn-summary").classList.toggle("on", open);
   if (!b) {
     body.innerHTML = "";
+    if (regenBtn) regenBtn.hidden = true;
     return;
   }
-  if (b.summary) {
+  const busy = state.summarizingItemId === b.item.id;
+  if (regenBtn) {
+    regenBtn.hidden = !(b.summary && state.ai?.summary_configured && !busy);
+    regenBtn.disabled = busy;
+  }
+  if (busy) {
+    body.innerHTML = `<p class="small muted">Generating summary\u2026</p>`;
+  } else if (b.summary) {
     body.innerHTML = `<p class="summary-tldr">${escapeHtml(b.summary.tldr)}</p>${
       b.summary.points?.length
         ? `<ul class="summary-points">${b.summary.points.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>`
         : ""
     }`;
+  } else if (state.ai?.summary_configured) {
+    body.innerHTML = `<div class="row"><span class="small muted grow">No summary for this item yet.</span><button type="button" class="btn small primary" data-generate-summary="1">Generate Summary</button></div>`;
   } else {
-    body.innerHTML = `<p class="small muted">No synced summary for this item yet. Generate summaries in the macOS Eddy app and they will sync here automatically.</p>`;
+    body.innerHTML = `<div class="row"><span class="small muted grow">Configure an AI provider to generate summaries here, or sync them from the macOS app.</span><button type="button" class="btn small" data-open-ai-summary="1">Configure AI Summary\u2026</button></div>`;
   }
 }
 
+function effectiveReaderMode(b = state.reader) {
+  if (!b) return "original";
+  const hasOrRunning = Boolean(
+    b.translation || state.translatingItemId === b.item?.id
+  );
+  return hasOrRunning ? state.readingMode : "original";
+}
+
 function updateTranslateMenu() {
+  const activeMode = effectiveReaderMode();
   for (const btn of $("translate-popover").querySelectorAll("[data-reading-mode]")) {
-    const active = btn.dataset.readingMode === state.readingMode;
+    const active = btn.dataset.readingMode === activeMode;
     btn.classList.toggle("active", active);
     btn.querySelector(".menu-check").textContent = active ? "\u2713" : "";
+  }
+  const reBtn = $("btn-retranslate");
+  if (reBtn) {
+    reBtn.hidden = !(state.reader && state.ai?.translation_configured);
+  }
+}
+
+function updateTranslationBar() {
+  const bar = $("translation-bar");
+  if (!bar) return;
+  const b = state.reader;
+  if (!b) {
+    bar.hidden = true;
+    return;
+  }
+  const running = state.translatingItemId === b.item.id;
+  const paused =
+    !running &&
+    state.translationStopped &&
+    state.readingMode !== "original" &&
+    !b.translation?.complete;
+  if (!running && !paused) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const lang =
+    b.translation?.target_language ||
+    state.ai?.settings?.target_language ||
+    "target language";
+  const count = b.translation?.segments
+    ? Object.keys(b.translation.segments).length
+    : 0;
+  if (running) {
+    $("translation-bar-text").textContent =
+      count > 0
+        ? `Translating into ${lang}\u2026 (${count} blocks)`
+        : `Translating into ${lang}\u2026`;
+    $("translation-bar-cancel").hidden = false;
+    $("translation-bar-retry").hidden = true;
+  } else {
+    $("translation-bar-text").textContent = `Translation paused (${lang})`;
+    $("translation-bar-cancel").hidden = true;
+    $("translation-bar-retry").hidden = false;
+  }
+}
+
+function cancelActiveTranslation({ quiet = false } = {}) {
+  const id = state.translatingItemId;
+  clearTimeout(state.translationFlushTimer);
+  state.translationFlushTimer = null;
+  if (state.translationAbort) {
+    try {
+      state.translationAbort.abort();
+    } catch (_) {}
+    state.translationAbort = null;
+  }
+  state.translatingItemId = null;
+  if (id) {
+    cancelItemTranslation(id).catch(() => {});
+    if (!quiet) {
+      state.translationStopped = true;
+    }
+  }
+  updateTranslationBar();
+  if (state.reader) {
+    const trBtn = $("btn-translate");
+    trBtn.classList.toggle(
+      "on",
+      Boolean(state.reader.translation && state.readingMode !== "original")
+    );
+  }
+}
+
+async function startItemTranslation({ force = false } = {}) {
+  const b = state.reader;
+  if (!b) return;
+  const itemId = b.item.id;
+  if (!state.ai?.translation_configured) {
+    toast("Configure an API key in Translation Settings first.");
+    openAiModal("translation");
+    return;
+  }
+  if (state.translatingItemId === itemId && !force) {
+    return;
+  }
+  if (state.translatingItemId) {
+    cancelActiveTranslation({ quiet: true });
+  }
+  if (b.item.format === "pdf" && b.has_raw_file && state.pdfMode === "pdf") {
+    const hasBlocks = Boolean(b.document?.blocks?.length);
+    if (hasBlocks) {
+      state.pdfMode = "text";
+      renderReader();
+    }
+  }
+
+  const targetLang = state.ai.settings?.target_language || "简体中文";
+  if (force && state.reader?.item?.id === itemId) {
+    state.reader.translation = {
+      target_language: targetLang,
+      complete: false,
+      segments: {},
+    };
+    renderReader({ preserveScroll: true });
+  }
+
+  const abort = new AbortController();
+  state.translatingItemId = itemId;
+  state.translationAbort = abort;
+  state.translationStopped = false;
+  updateTranslationBar();
+  $("btn-translate").classList.add("on");
+  $("btn-translate").title = `Translating into ${targetLang}\u2026`;
+
+  const focusBlockId = measureCurrentReadingPosition()?.block_id || null;
+  let renderedFirstBatch = false;
+  const scheduleRender = () => {
+    if (!renderedFirstBatch) {
+      renderedFirstBatch = true;
+      if (state.activeItemId === itemId && state.reader) {
+        renderReader({ preserveScroll: true });
+      }
+      return;
+    }
+    if (state.translationFlushTimer) return;
+    state.translationFlushTimer = setTimeout(() => {
+      state.translationFlushTimer = null;
+      if (state.activeItemId === itemId && state.reader) {
+        renderReader({ preserveScroll: true });
+      }
+    }, 350);
+  };
+
+  try {
+    const done = await streamItemTranslation(itemId, {
+      force,
+      focusBlockId,
+      signal: abort.signal,
+      onBatch(msg) {
+        if (state.activeItemId !== itemId || !state.reader) return;
+        const lang = msg.target_language || targetLang;
+        if (
+          !state.reader.translation ||
+          state.reader.translation.target_language !== lang
+        ) {
+          state.reader.translation = {
+            target_language: lang,
+            complete: false,
+            segments: {},
+          };
+        }
+        if (msg.segments && typeof msg.segments === "object") {
+          Object.assign(state.reader.translation.segments, msg.segments);
+        }
+        updateTranslationBar();
+        scheduleRender();
+      },
+    });
+    if (state.translationAbort !== abort) return;
+    clearTimeout(state.translationFlushTimer);
+    state.translationFlushTimer = null;
+    state.translatingItemId = null;
+    state.translationAbort = null;
+    if (done && state.activeItemId === itemId && state.reader) {
+      state.reader.translation = {
+        target_language: done.target_language || targetLang,
+        complete: Boolean(done.complete),
+        segments: done.segments || state.reader.translation?.segments || {},
+      };
+      state.translationStopped = !done.complete;
+      renderReader({ preserveScroll: true });
+    } else {
+      updateTranslationBar();
+    }
+  } catch (err) {
+    if (state.translationAbort !== abort) return;
+    clearTimeout(state.translationFlushTimer);
+    state.translationFlushTimer = null;
+    state.translatingItemId = null;
+    state.translationAbort = null;
+    if (err?.name === "AbortError") {
+      state.translationStopped = true;
+      updateTranslationBar();
+      return;
+    }
+    state.translationStopped = true;
+    updateTranslationBar();
+    handleError(err);
+  }
+}
+
+function setReadingMode(mode) {
+  if (!["original", "bilingual", "translation"].includes(mode)) return;
+  state.readingMode = mode;
+  localStorage.setItem("eddy.web.readingMode", mode);
+  const b = state.reader;
+  if (!b) return;
+  if (mode === "original") {
+    if (state.translatingItemId === b.item.id) {
+      cancelActiveTranslation({ quiet: true });
+    }
+    state.translationStopped = false;
+    renderReader({ preserveScroll: true });
+    return;
+  }
+  if (b.item.format === "pdf" && b.has_raw_file && state.pdfMode === "pdf") {
+    if (b.document?.blocks?.length) {
+      state.pdfMode = "text";
+    }
+  }
+  const desiredLang = state.ai?.settings?.target_language;
+  const needsTranslate =
+    !b.translation ||
+    !b.translation.complete ||
+    (desiredLang && b.translation.target_language !== desiredLang);
+  if (needsTranslate) {
+    if (!state.ai?.translation_configured) {
+      renderReader({ preserveScroll: true });
+      toast("Configure a translation API key to translate articles.");
+      openAiModal("translation");
+      return;
+    }
+    renderReader({ preserveScroll: true });
+    startItemTranslation({ force: false });
+    return;
+  }
+  renderReader({ preserveScroll: true });
+}
+
+async function triggerSummarize(force = false) {
+  const b = state.reader;
+  if (!b) return;
+  const itemId = b.item.id;
+  if (!state.ai?.summary_configured) {
+    toast("Configure an AI provider for Summaries first.");
+    openAiModal("summary");
+    return;
+  }
+  if (state.summarizingItemId === itemId) return;
+  state.summarizingItemId = itemId;
+  state.showSummary = true;
+  renderSummaryPanel(state.reader);
+  try {
+    const summary = await summarizeItem(itemId, force);
+    if (state.activeItemId === itemId && state.reader) {
+      state.reader.summary = summary;
+    }
+  } catch (err) {
+    handleError(err);
+  } finally {
+    if (state.summarizingItemId === itemId) {
+      state.summarizingItemId = null;
+    }
+    if (state.reader) {
+      renderSummaryPanel(state.reader);
+    }
   }
 }
 
@@ -1157,6 +1473,7 @@ function renderReader(opts = {}) {
     $("btn-toc").hidden = true;
     $("sequence-bar").hidden = true;
     renderSummaryPanel(null);
+    updateTranslationBar();
     syncTocClasses();
     return;
   }
@@ -1239,13 +1556,22 @@ function renderReader(opts = {}) {
   }
 
   const trBtn = $("btn-translate");
-  trBtn.classList.toggle("on", Boolean(b.translation && state.readingMode !== "original"));
-  trBtn.disabled = !b.translation;
-  trBtn.title = b.translation
-    ? `Language (${b.translation.target_language})`
-    : "No synced translation for this item";
+  const translatingNow = state.translatingItemId === item.id;
+  trBtn.classList.toggle(
+    "on",
+    Boolean(translatingNow || (b.translation && state.readingMode !== "original"))
+  );
+  trBtn.disabled = false;
+  trBtn.title = translatingNow
+    ? "Translating\u2026"
+    : b.translation
+      ? `Language (${b.translation.target_language})`
+      : state.ai?.translation_configured
+        ? `Translate into ${state.ai.settings?.target_language || "target language"}`
+        : "Translation settings";
 
   renderSummaryPanel(b);
+  updateTranslationBar();
 
   const canFullText = item.kind === "feed" && Boolean(item.url);
   $("btn-fulltext").hidden = !canFullText;
@@ -1692,6 +2018,7 @@ function endEdgePull(direction, committed) {
 function hasModalOpen() {
   return (
     !$("add-modal").hidden ||
+    !$("ai-modal").hidden ||
     !$("search-modal").hidden ||
     !$("dialog-modal").hidden ||
     !$("lightbox").hidden ||
@@ -2139,18 +2466,22 @@ function renderMorePopover() {
   const isPdf = item.format === "pdf" && b.has_raw_file;
 
   const trGroup = $("more-translate-group");
-  trGroup.hidden = !b.translation;
-  if (b.translation) {
-    for (const btn of $("more-reading-mode").querySelectorAll("[data-reading-mode]")) {
-      btn.classList.toggle("active", btn.dataset.readingMode === state.readingMode);
-    }
+  trGroup.hidden = false;
+  const activeMode = effectiveReaderMode(b);
+  for (const btn of $("more-reading-mode").querySelectorAll("[data-reading-mode]")) {
+    btn.classList.toggle("active", btn.dataset.readingMode === activeMode);
   }
 
-  $("more-summary-badge").textContent = state.showSummary
-    ? "On"
-    : b.summary
-      ? "Available"
-      : "None";
+  $("more-summary-badge").textContent =
+    state.summarizingItemId === item.id
+      ? "Generating\u2026"
+      : state.showSummary
+        ? "On"
+        : b.summary
+          ? "Available"
+          : state.ai?.summary_configured
+            ? "Generate"
+            : "Set up";
 
   const canFullText = item.kind === "feed" && Boolean(item.url);
   $("more-fulltext").hidden = !canFullText;
@@ -2209,6 +2540,243 @@ function switchAddTab(tab) {
     form.hidden = form.dataset.pane !== tab;
   }
   $("add-modal-error").textContent = "";
+}
+
+/* ---------- AI & Translation Settings Modal ---------- */
+
+function switchAiTab(tab) {
+  state.aiTab = tab === "summary" ? "summary" : "translation";
+  for (const b of $("ai-tabs").querySelectorAll("[data-ai-tab]")) {
+    b.classList.toggle("active", b.dataset.aiTab === state.aiTab);
+  }
+  $("ai-pane-translation").hidden = state.aiTab !== "translation";
+  $("ai-pane-summary").hidden = state.aiTab !== "summary";
+  $("ai-modal-error").textContent = "";
+}
+
+function setAiProto(role, proto) {
+  const valid = ["auto", "open_ai", "gemini"].includes(proto) ? proto : "auto";
+  if (role === "summary") {
+    state.aiSumProto = valid;
+    for (const b of $("ai-sum-proto").querySelectorAll("[data-proto]")) {
+      b.classList.toggle("active", b.dataset.proto === valid);
+    }
+  } else {
+    state.aiTrProto = valid;
+    for (const b of $("ai-tr-proto").querySelectorAll("[data-proto]")) {
+      b.classList.toggle("active", b.dataset.proto === valid);
+    }
+  }
+}
+
+function syncAiShareState() {
+  const shared = $("ai-share-provider").checked;
+  $("ai-sum-shared-note").hidden = !shared;
+  $("ai-sum-provider-fields").hidden = shared;
+}
+
+function populateAiForm(ai) {
+  const s = ai?.settings || {};
+  const tr = s.translation_provider || null;
+  const sum = s.summary_provider || null;
+
+  state.aiTrRemoveKey = false;
+  state.aiSumRemoveKey = false;
+
+  setAiProto("translation", tr?.protocol || "auto");
+  $("ai-tr-url").value = tr?.base_url || "";
+  $("ai-tr-model").value = tr?.model || "";
+  $("ai-tr-key").value = "";
+  $("ai-tr-key").placeholder = ai?.has_translation_key
+    ? "Saved on server (enter new key to replace)"
+    : "sk-\u2026";
+  $("ai-tr-remove-key").hidden = !ai?.has_translation_key;
+  $("ai-tr-lang").value = s.target_language || "\u7B80\u4F53\u4E2D\u6587";
+  const trConc = clampNum(tr?.max_concurrency || 2, 1, 8, 2);
+  $("ai-tr-conc").value = String(trConc);
+  $("ai-tr-conc-val").textContent = String(trConc);
+  $("ai-tr-glossary").value = s.glossary || "";
+  $("ai-tr-sync").checked = s.sync_translations !== false;
+
+  setAiProto("summary", sum?.protocol || tr?.protocol || "auto");
+  $("ai-sum-url").value = sum?.base_url || "";
+  $("ai-sum-model").value = sum?.model || "";
+  $("ai-sum-key").value = "";
+  $("ai-sum-key").placeholder = ai?.has_summary_key
+    ? "Saved on server (enter new key to replace)"
+    : "sk-\u2026";
+  $("ai-sum-remove-key").hidden = !ai?.has_summary_key;
+  const sumConc = clampNum(sum?.max_concurrency || 1, 1, 8, 1);
+  $("ai-sum-conc").value = String(sumConc);
+  $("ai-sum-conc-val").textContent = String(sumConc);
+  $("ai-sum-lang").value = s.summary_language || s.target_language || "\u7B80\u4F53\u4E2D\u6587";
+  $("ai-sum-sync").checked = s.sync_summaries !== false;
+
+  const sameProvider =
+    !sum ||
+    Boolean(
+      tr &&
+        sum.protocol === tr.protocol &&
+        sum.base_url === tr.base_url &&
+        sum.model === tr.model
+    );
+  $("ai-share-provider").checked = sameProvider;
+  syncAiShareState();
+
+  $("ai-tr-test-note").textContent = "";
+  $("ai-sum-test-note").textContent = "";
+  $("ai-modal-error").textContent = "";
+}
+
+async function openAiModal(tab = "translation") {
+  closePopovers();
+  if (!state.ai) {
+    try {
+      state.ai = await getAiSettings();
+    } catch (err) {
+      handleError(err);
+      return;
+    }
+  }
+  populateAiForm(state.ai);
+  switchAiTab(tab);
+  $("ai-modal").hidden = false;
+  getAiSettings()
+    .then((fresh) => {
+      state.ai = fresh;
+      if (!$("ai-modal").hidden && !$("ai-tr-key").value && !$("ai-sum-key").value) {
+        populateAiForm(fresh);
+      }
+    })
+    .catch(() => {});
+}
+
+function readAiProviderFields(role) {
+  const isSum = role === "summary";
+  const url = $(isSum ? "ai-sum-url" : "ai-tr-url").value.trim();
+  const model = $(isSum ? "ai-sum-model" : "ai-tr-model").value.trim();
+  const conc = clampNum(
+    $(isSum ? "ai-sum-conc" : "ai-tr-conc").value,
+    1,
+    8,
+    isSum ? 1 : 2
+  );
+  const protocol = isSum ? state.aiSumProto : state.aiTrProto;
+  if (!url && !model) return { provider: null, partial: false };
+  if (!url || !model) return { provider: null, partial: true };
+  return {
+    provider: { protocol, base_url: url, model, max_concurrency: conc },
+    partial: false,
+  };
+}
+
+async function saveAiModal(e) {
+  e.preventDefault();
+  const errEl = $("ai-modal-error");
+  errEl.textContent = "";
+
+  const trRead = readAiProviderFields("translation");
+  if (trRead.partial) {
+    switchAiTab("translation");
+    errEl.textContent = "Enter both API URL and Model for Translation, or leave both blank.";
+    return;
+  }
+
+  const shared = $("ai-share-provider").checked;
+  let sumProvider = trRead.provider;
+  if (!shared) {
+    const sumRead = readAiProviderFields("summary");
+    if (sumRead.partial) {
+      switchAiTab("summary");
+      errEl.textContent = "Enter both API URL and Model for Summaries, or leave both blank.";
+      return;
+    }
+    sumProvider = sumRead.provider;
+  }
+
+  const trKeyRaw = $("ai-tr-key").value.trim();
+  const trKey = trKeyRaw ? trKeyRaw : state.aiTrRemoveKey ? "" : null;
+
+  let sumKey = null;
+  if (!shared) {
+    const sumKeyRaw = $("ai-sum-key").value.trim();
+    sumKey = sumKeyRaw ? sumKeyRaw : state.aiSumRemoveKey ? "" : null;
+  }
+
+  const targetLang = $("ai-tr-lang").value.trim() || "\u7B80\u4F53\u4E2D\u6587";
+  const summaryLang = $("ai-sum-lang").value.trim() || targetLang;
+
+  const btn = $("ai-modal-save");
+  btn.disabled = true;
+  btn.textContent = "Saving\u2026";
+  try {
+    const updated = await saveAiSettings({
+      translation_provider: trRead.provider,
+      target_language: targetLang,
+      glossary: $("ai-tr-glossary").value,
+      sync_translations: $("ai-tr-sync").checked,
+      summary_provider: sumProvider,
+      summary_language: summaryLang,
+      sync_summaries: $("ai-sum-sync").checked,
+      translation_key: trKey,
+      summary_key: sumKey,
+      share_translation_key: shared,
+    });
+    state.ai = updated;
+    $("ai-tr-key").value = "";
+    $("ai-sum-key").value = "";
+    $("ai-modal").hidden = true;
+    if (state.reader) {
+      renderReader({ preserveScroll: true });
+    }
+    toast("AI settings saved.");
+  } catch (err) {
+    errEl.textContent = err?.message || "Failed to save AI settings.";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save";
+  }
+}
+
+async function runAiTest(role) {
+  const isSum = role === "summary";
+  const shared = $("ai-share-provider").checked;
+  const noteEl = $(isSum ? "ai-sum-test-note" : "ai-tr-test-note");
+  const btn = $(isSum ? "ai-sum-test" : "ai-tr-test");
+  const errEl = $("ai-modal-error");
+  errEl.textContent = "";
+
+  const srcRole = isSum && shared ? "translation" : role;
+  const read = readAiProviderFields(srcRole);
+  if (!read.provider) {
+    noteEl.textContent = "Enter both API URL and Model first.";
+    return;
+  }
+  const keyInput = $(srcRole === "summary" ? "ai-sum-key" : "ai-tr-key").value.trim();
+  const language = isSum
+    ? $("ai-sum-lang").value.trim() || $("ai-tr-lang").value.trim() || "English"
+    : $("ai-tr-lang").value.trim() || "English";
+
+  btn.disabled = true;
+  noteEl.textContent = "Testing\u2026";
+  try {
+    const res = await testAiProvider({
+      role,
+      provider: read.provider,
+      key: keyInput || null,
+      language,
+      share_translation_key: isSum && shared,
+    });
+    if (!res.error && res.passed >= res.total) {
+      noteEl.textContent = `Passed (${res.elapsed_ms} ms)`;
+    } else {
+      noteEl.textContent = `Failed: ${res.error || `${res.passed}/${res.total} passed`}`;
+    }
+  } catch (err) {
+    noteEl.textContent = `Failed: ${err?.message || "request error"}`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* ---------- Native-Style Dialog, Clipboard & Download Helpers ---------- */
@@ -2633,7 +3201,11 @@ function renderContextMenuList(container, items, { isSub = false, sheetTitle = "
     const checkHtml = hasAnyCheck
       ? `<span class="ctx-check" aria-hidden="true">${item.check ? "\u2713" : ""}</span>`
       : "";
-    const chevHtml = isSubTrigger ? `<span class="ctx-chevron" aria-hidden="true">\u25B8</span>` : "";
+    const chevHtml = isSubTrigger
+      ? `<span class="ctx-right">${
+          item.detail ? `<span class="ctx-detail">${escapeHtml(item.detail)}</span>` : ""
+        }<svg class="ctx-chevron-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
+      : "";
     html += `<button type="button" class="${cls.join(" ")}" role="menuitem" data-ctx-idx="${idx}" data-ctx-panel="${isSub ? "sub" : "main"}"${
       item.disabled ? " disabled" : ""
     }${isSubTrigger ? ' aria-haspopup="menu"' : ""}>${checkHtml}<span class="ctx-label">${escapeHtml(
@@ -2979,6 +3551,7 @@ function resolveContextMenu(target) {
         },
         {
           label: "Full Text",
+          detail: fullTextModeTitle(state.feedFullText[feed.id]?.effective || "auto"),
           submenu: buildFeedFullTextSubmenu(feed),
         },
       ];
@@ -3114,10 +3687,16 @@ function resolveContextMenu(target) {
       const title = collKindRow.dataset.collKind
         ? KIND_META[collKindRow.dataset.collKind]?.plural || "Collection"
         : "Saved";
+      const sortDetail =
+        state.collectionSort === "read"
+          ? "Last Read"
+          : state.collectionSort === "title"
+            ? "Title"
+            : "Date Added";
       return {
         title,
         targetEl: collKindRow,
-        items: [{ label: "Sort By", submenu: sortSub }],
+        items: [{ label: "Sort By", detail: sortDetail, submenu: sortSub }],
       };
     }
     return null;
@@ -3155,8 +3734,30 @@ function resolveContextMenu(target) {
           },
         });
       }
+      if (isActive && state.reader?.translation && state.readingMode !== "original") {
+        items.push({
+          label: "Show Original",
+          action: () => setReadingMode("original"),
+        });
+      } else if (state.ai?.translation_configured) {
+        items.push({
+          label: "Translate",
+          action: async () => {
+            if (!isActive) {
+              await openItem(item.id, { goReader: true });
+            }
+            setReadingMode(state.readingMode === "translation" ? "translation" : "bilingual");
+          },
+        });
+      } else {
+        items.push({
+          label: "Translate\u2026",
+          action: () => openAiModal("translation"),
+        });
+      }
       items.push({
         label: "Tags",
+        detail: Array.isArray(item.tags) && item.tags.length ? String(item.tags.length) : "",
         loadSubmenu: buildArticleTagsSubmenuLoader(item),
       });
       items.push({ type: "sep" });
@@ -3393,6 +3994,7 @@ function resolveContextMenu(target) {
       if (blockId) {
         items.push({
           label: "Language",
+          detail: codeLanguageDisplayName(codeLang),
           submenu: buildCodeLanguageSubmenu(state.reader.item.id, blockId, codeLang),
         });
       }
@@ -3512,6 +4114,10 @@ function wireEvents() {
       $("add-modal").hidden = true;
       return;
     }
+    if (!$("ai-modal").hidden) {
+      $("ai-modal").hidden = true;
+      return;
+    }
     if (!$("context-menu").hidden || POPOVER_IDS.some((id) => !$(id).hidden)) {
       closePopovers();
       return;
@@ -3553,6 +4159,7 @@ function wireEvents() {
       ($("pair-view") && !$("pair-view").hidden) ||
       !$("dialog-modal").hidden ||
       !$("add-modal").hidden ||
+      !$("ai-modal").hidden ||
       !$("search-modal").hidden ||
       !$("lightbox").hidden
     ) {
@@ -3946,7 +4553,7 @@ function wireEvents() {
 
   $("btn-translate").addEventListener("click", (e) => {
     e.stopPropagation();
-    if (!state.reader?.translation) return;
+    if (!state.reader) return;
     const pop = $("translate-popover");
     const wasHidden = pop.hidden;
     closePopovers();
@@ -3958,20 +4565,51 @@ function wireEvents() {
   $("translate-popover").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-reading-mode]");
     if (!btn) return;
-    state.readingMode = btn.dataset.readingMode;
-    localStorage.setItem("eddy.web.readingMode", state.readingMode);
     closePopovers();
-    renderReader();
+    setReadingMode(btn.dataset.readingMode);
+  });
+  $("btn-retranslate").addEventListener("click", () => {
+    closePopovers();
+    if (!state.reader) return;
+    if (state.readingMode === "original") {
+      state.readingMode = "bilingual";
+      localStorage.setItem("eddy.web.readingMode", "bilingual");
+    }
+    startItemTranslation({ force: true });
+  });
+  $("btn-open-ai-settings-tr").addEventListener("click", () => {
+    openAiModal("translation");
+  });
+  $("translation-bar-cancel").addEventListener("click", () => {
+    cancelActiveTranslation();
+  });
+  $("translation-bar-retry").addEventListener("click", () => {
+    startItemTranslation({ force: false });
   });
 
   $("btn-summary").addEventListener("click", () => {
     if (!state.reader) return;
     state.showSummary = !state.showSummary;
     renderSummaryPanel(state.reader);
+    if (state.showSummary && !state.reader.summary && state.ai?.summary_configured) {
+      triggerSummarize(false);
+    }
   });
   $("summary-close").addEventListener("click", () => {
     state.showSummary = false;
     renderSummaryPanel(state.reader);
+  });
+  $("summary-regenerate").addEventListener("click", () => {
+    triggerSummarize(true);
+  });
+  $("summary-panel-body").addEventListener("click", (e) => {
+    if (e.target.closest("[data-open-ai-summary]")) {
+      openAiModal("summary");
+      return;
+    }
+    if (e.target.closest("[data-generate-summary]")) {
+      triggerSummarize(false);
+    }
   });
 
   // Typography popover (AA)
@@ -4069,6 +4707,9 @@ function wireEvents() {
       positionPopover(pop, $("btn-device-menu"));
     }
   });
+  $("btn-open-ai-settings").addEventListener("click", () => {
+    openAiModal("translation");
+  });
   $("btn-sign-out").addEventListener("click", async () => {
     closePopovers();
     try {
@@ -4093,16 +4734,17 @@ function wireEvents() {
   $("more-reading-mode").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-reading-mode]");
     if (!btn) return;
-    state.readingMode = btn.dataset.readingMode;
-    localStorage.setItem("eddy.web.readingMode", state.readingMode);
     closePopovers();
-    renderReader();
+    setReadingMode(btn.dataset.readingMode);
   });
   $("more-summary").addEventListener("click", () => {
     if (!state.reader) return;
     closePopovers();
     state.showSummary = !state.showSummary;
     renderSummaryPanel(state.reader);
+    if (state.showSummary && !state.reader.summary && state.ai?.summary_configured) {
+      triggerSummarize(false);
+    }
   });
   $("more-fulltext").addEventListener("click", () => {
     closePopovers();
@@ -4118,6 +4760,9 @@ function wireEvents() {
   });
   $("more-download-pdf").addEventListener("click", closePopovers);
   $("more-original").addEventListener("click", closePopovers);
+  $("more-ai-settings").addEventListener("click", () => {
+    openAiModal("translation");
+  });
   $("more-delete").addEventListener("click", () => {
     closePopovers();
     deleteActiveItem();
@@ -4230,6 +4875,57 @@ function wireEvents() {
       flushProgress(true, true).catch(() => {});
     }
   });
+
+  // AI & Translation Settings Modal
+  $("ai-modal-close").addEventListener("click", () => {
+    $("ai-modal").hidden = true;
+  });
+  $("ai-modal-cancel").addEventListener("click", () => {
+    $("ai-modal").hidden = true;
+  });
+  $("ai-modal").addEventListener("click", (e) => {
+    if (e.target === $("ai-modal")) $("ai-modal").hidden = true;
+  });
+  $("ai-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ai-tab]");
+    if (b) switchAiTab(b.dataset.aiTab);
+  });
+  $("ai-tr-proto").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-proto]");
+    if (b) setAiProto("translation", b.dataset.proto);
+  });
+  $("ai-sum-proto").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-proto]");
+    if (b) setAiProto("summary", b.dataset.proto);
+  });
+  $("ai-share-provider").addEventListener("change", syncAiShareState);
+  $("ai-tr-conc").addEventListener("input", (e) => {
+    $("ai-tr-conc-val").textContent = String(e.target.value);
+  });
+  $("ai-sum-conc").addEventListener("input", (e) => {
+    $("ai-sum-conc-val").textContent = String(e.target.value);
+  });
+  $("ai-tr-key").addEventListener("input", () => {
+    state.aiTrRemoveKey = false;
+  });
+  $("ai-sum-key").addEventListener("input", () => {
+    state.aiSumRemoveKey = false;
+  });
+  $("ai-tr-remove-key").addEventListener("click", () => {
+    state.aiTrRemoveKey = true;
+    $("ai-tr-key").value = "";
+    $("ai-tr-key").placeholder = "Will be removed on Save";
+    $("ai-tr-remove-key").hidden = true;
+  });
+  $("ai-sum-remove-key").addEventListener("click", () => {
+    state.aiSumRemoveKey = true;
+    $("ai-sum-key").value = "";
+    $("ai-sum-key").placeholder = "Will be removed on Save";
+    $("ai-sum-remove-key").hidden = true;
+  });
+  $("ai-tr-test").addEventListener("click", () => runAiTest("translation"));
+  $("ai-sum-test").addEventListener("click", () => runAiTest("summary"));
+  $("ai-form").addEventListener("submit", saveAiModal);
 
   // Add Modal
   $("btn-add").addEventListener("click", () => openAddModal("url"));
@@ -4409,8 +5105,16 @@ function wireEvents() {
         $("add-modal").hidden = true;
         return;
       }
+      if (!$("ai-modal").hidden) {
+        $("ai-modal").hidden = true;
+        return;
+      }
       if (POPOVER_IDS.some((id) => !$(id).hidden)) {
         closePopovers();
+        return;
+      }
+      if (state.translatingItemId) {
+        cancelActiveTranslation();
         return;
       }
       if (state.tocOpen && state.tier === "narrowest") {

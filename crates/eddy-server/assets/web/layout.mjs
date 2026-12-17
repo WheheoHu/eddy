@@ -43,6 +43,18 @@ export function clampListWidth(width) {
 }
 
 /**
+ * Width of the sidebar column: desktop/tablet tiers use the standard 240px,
+ * while phone (`narrowest`) widens the slide-over drawer to ~82% of viewport
+ * width (268..320px) so subscription titles have comfortable breathing room.
+ */
+export function sidebarWidthFor(tier, vw) {
+  if (tier === "narrowest") {
+    return Math.min(320, Math.max(268, Math.round((Number(vw) || 390) * 0.82)));
+  }
+  return SIDEBAR_WIDTH;
+}
+
+/**
  * Returns the PaneTier for a viewport `width` given `currentTier`,
  * applying 16px hysteresis slack so a window resting on a boundary
  * does not flicker.
@@ -77,6 +89,7 @@ export function fitTier(prevTier, nextTier, place, canRead) {
 
 function baseState(tier, rawPlace, sidebarOpen, canRead, clampedList, vw) {
   const effPlace = rawPlace === "reader" && !canRead ? "list" : rawPlace;
+  const sideW = sidebarWidthFor(tier, vw);
   const colW =
     tier === "narrow" ? Math.min(clampedList, DEFAULT_LIST_WIDTH) : clampedList;
 
@@ -119,8 +132,7 @@ function baseState(tier, rawPlace, sidebarOpen, canRead, clampedList, vw) {
             : "sidebar"
           : effPlace;
 
-  const leadingTravel =
-    tier === "narrow" ? SIDEBAR_WIDTH + colW : SIDEBAR_WIDTH;
+  const leadingTravel = tier === "narrow" ? sideW + colW : sideW;
 
   const listSlot =
     tier === "wide"
@@ -142,20 +154,16 @@ function baseState(tier, rawPlace, sidebarOpen, canRead, clampedList, vw) {
               : 0;
 
   const sidebarX = sidebarShown ? 0 : -(leadingTravel + 1);
-  const listBase = tier === "narrow" ? SIDEBAR_WIDTH : 0;
+  const listBase = tier === "narrow" ? sideW : 0;
   const listWidthPx = tier === "narrowest" ? vw : colW;
   const listNegTravel = tier === "narrowest" ? vw : leadingTravel;
   const listOffset =
-    listSlot > 0
-      ? SIDEBAR_WIDTH
-      : listSlot < 0
-        ? -(listNegTravel + 1)
-        : 0;
+    listSlot > 0 ? sideW : listSlot < 0 ? -(listNegTravel + 1) : 0;
   const listX = listBase + listOffset;
 
   const readerLeft =
     tier === "wide"
-      ? (sidebarOpen ? SIDEBAR_WIDTH : 0) + colW
+      ? (sidebarOpen ? sideW : 0) + colW
       : tier === "medium"
         ? colW
         : 0;
@@ -163,13 +171,14 @@ function baseState(tier, rawPlace, sidebarOpen, canRead, clampedList, vw) {
 
   const coverTravel =
     tier === "narrow"
-      ? SIDEBAR_WIDTH + colW
+      ? sideW + colW
       : tier === "narrowest"
         ? vw
-        : SIDEBAR_WIDTH;
+        : sideW;
 
   return {
     effPlace,
+    sideW,
     colW,
     sidebarShown,
     listShown,
@@ -255,7 +264,7 @@ export function computePaneLayout(params, drag = null) {
     }
 
     if (dest.listSunk !== rest.listSunk) {
-      const moved = Math.min(dist / SIDEBAR_WIDTH, 1);
+      const moved = Math.min(dist / rest.sideW, 1);
       listSink = rest.listSunk ? 1 - moved : moved;
     }
   }
@@ -281,7 +290,7 @@ export function computePaneLayout(params, drag = null) {
     dismissal,
     sidebar: {
       x: sidebarX,
-      width: SIDEBAR_WIDTH,
+      width: rest.sideW,
       shadowAlpha: Number((0.14 * listSink).toFixed(4)),
       interactive: rest.sidebarShown,
     },
@@ -395,6 +404,7 @@ export function resolveSwipeTarget(params, fingers, pointerX = 0) {
   }
 
   // narrowest
+  const phoneSideW = sidebarWidthFor("narrowest", vw);
   if (fingers === "right") {
     if (effPlace === "reader") {
       return {
@@ -408,7 +418,7 @@ export function resolveSwipeTarget(params, fingers, pointerX = 0) {
       return {
         kind: "place",
         place: "sidebar",
-        travel: SIDEBAR_WIDTH,
+        travel: phoneSideW,
         commit: SWIPE_COMMIT,
       };
     }
@@ -420,7 +430,7 @@ export function resolveSwipeTarget(params, fingers, pointerX = 0) {
       return {
         kind: "place",
         place: "list",
-        travel: SIDEBAR_WIDTH,
+        travel: phoneSideW,
         commit: SWIPE_COMMIT,
       };
     }

@@ -742,5 +742,130 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert!(epub_bytes.len() > 100);
     assert_eq!(&epub_bytes[..2], b"PK");
 
+    // 8. AI settings (encrypted key storage, no key echo), live NDJSON translation & on-demand summary.
+    let initial_ai: Value = web.get("ai/settings").await.json().await.unwrap();
+    assert_eq!(initial_ai["has_translation_key"], false);
+    assert_eq!(initial_ai["translation_configured"], false);
+
+    // Mount a mock OpenAI-compatible /v1/chat/completions responder on `site`.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+            let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+            let content = if sys.contains("summarize articles") {
+                json!({
+                    "tldr": "Mock one-sentence summary.",
+                    "points": ["First point", "Second point"]
+                })
+                .to_string()
+            } else {
+                // Echo every <<<ID>>> marker with a translated line.
+                let mut out = String::new();
+                for line in usr.lines() {
+                    if line.starts_with("<<<") && line.ends_with(">>>") {
+                        out.push_str(line);
+                        out.push_str("\n这是模拟翻译结果。\n");
+                    }
+                }
+                out
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": content } }]
+            }))
+        })
+        .mount(&site)
+        .await;
+
+    let saved_ai_raw = web
+        .post(
+            "ai/settings",
+            json!({
+                "translation_provider": {
+                    "protocol": "open_ai",
+                    "base_url": format!("{}/v1", site.uri()),
+                    "model": "mock-gpt",
+                    "max_concurrency": 2
+                },
+                "target_language": "简体中文",
+                "glossary": "",
+                "sync_translations": true,
+                "summary_provider": {
+                    "protocol": "open_ai",
+                    "base_url": format!("{}/v1", site.uri()),
+                    "model": "mock-gpt",
+                    "max_concurrency": 1
+                },
+                "summary_language": "简体中文",
+                "sync_summaries": true,
+                "translation_key": "sk-test-secret-never-echoed",
+                "share_translation_key": true
+            }),
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(!saved_ai_raw.contains("sk-test-secret-never-echoed"));
+    let saved_ai: Value = serde_json::from_str(&saved_ai_raw).unwrap();
+    assert_eq!(saved_ai["has_translation_key"], true);
+    assert_eq!(saved_ai["has_summary_key"], true);
+    assert_eq!(saved_ai["translation_configured"], true);
+    assert_eq!(saved_ai["summary_configured"], true);
+
+    let tr_stream = web
+        .post(
+            &format!("items/{saved_id}/translate"),
+            json!({ "force": false, "focus_block_id": &target_block }),
+        )
+        .await;
+    assert_eq!(tr_stream.status(), StatusCode::OK);
+    let ndjson = tr_stream.text().await.unwrap();
+    let frames: Vec<Value> = ndjson
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let done = frames
+        .iter()
+        .find(|f| f["type"] == "done")
+        .expect("done NDJSON frame");
+    assert_eq!(done["complete"], true);
+    assert_eq!(done["segments"][&target_block], "这是模拟翻译结果。");
+
+    let sum_res: Value = web
+        .post(
+            &format!("items/{saved_id}/summarize"),
+            json!({ "force": false }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sum_res["tldr"], "Mock one-sentence summary.");
+    assert_eq!(sum_res["points"].as_array().unwrap().len(), 2);
+
+    // Removing key clears configured state.
+    let cleared: Value = web
+        .post(
+            "ai/settings",
+            json!({
+                "translation_provider": null,
+                "target_language": "简体中文",
+                "summary_provider": null,
+                "summary_language": "简体中文",
+                "translation_key": "",
+                "summary_key": ""
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["has_translation_key"], false);
+    assert_eq!(cleared["has_summary_key"], false);
+    assert_eq!(cleared["translation_configured"], false);
+
     server.stop().await;
 }
