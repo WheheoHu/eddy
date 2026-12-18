@@ -245,7 +245,7 @@ export function renderRunsHtml(runs) {
   return out;
 }
 
-function imageProxyUrl(src, pageUrl) {
+export function imageProxyUrl(src, pageUrl) {
   let url = "/api/image?u=" + encodeURIComponent(src);
   if (pageUrl) url += "&r=" + encodeURIComponent(pageUrl);
   return url;

@@ -1979,6 +1979,56 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   line-height: 1.5;
 }
 
+.settings-card {
+  padding: 10px 12px;
+  border-radius: var(--r-row);
+  background: var(--list);
+  border: 1px solid var(--line);
+}
+
+.install-banner {
+  margin: 6px 10px 4px;
+  padding: 8px 8px 8px 10px;
+  border-radius: var(--r-row);
+  background: var(--page);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.install-banner[hidden] { display: none; }
+.install-banner-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.install-banner-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text1);
+  line-height: 1.25;
+}
+.install-banner-sub {
+  font-size: 11px;
+  color: var(--text2);
+  line-height: 1.25;
+}
+
+.workspace.is-offline .item-row.is-uncached {
+  opacity: 0.56;
+}
+.offline-pin-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ok);
+  flex: 0 0 auto;
+}
+.offline-pin-mark svg {
+  width: 11px;
+  height: 11px;
+}
+
 .lightbox {
   position: fixed;
   inset: 0;

@@ -9,8 +9,8 @@
 //! `/api/ws` socket.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -39,15 +39,23 @@ use serde::{Deserialize, Serialize};
 use crate::{ApiError, AppState, secrets};
 
 const PAGE: &str = include_str!("../assets/web/index.html");
+const MANIFEST: &str = include_str!("../assets/web/manifest.webmanifest");
+const SERVICE_WORKER_TEMPLATE: &str = include_str!("../assets/web/sw.js");
 const ASSET_CSS: &str = include_str!("../assets/web/web.css");
 const ASSET_FORMAT: &str = include_str!("../assets/web/format.mjs");
 const ASSET_MATH: &str = include_str!("../assets/web/math.mjs");
 const ASSET_DOC_RENDER: &str = include_str!("../assets/web/doc-render.mjs");
 const ASSET_LAYOUT: &str = include_str!("../assets/web/layout.mjs");
 const ASSET_API: &str = include_str!("../assets/web/api.mjs");
+const ASSET_OFFLINE: &str = include_str!("../assets/web/offline.mjs");
+const ASSET_PWA: &str = include_str!("../assets/web/pwa.mjs");
 const ASSET_APP: &str = include_str!("../assets/web/app.mjs");
 const ASSET_ICON_32: &[u8] = include_bytes!("../assets/admin/icon-32.png");
 const ASSET_ICON_128: &[u8] = include_bytes!("../assets/admin/icon-128.png");
+const ASSET_ICON_180: &[u8] = include_bytes!("../assets/web/icon-180.png");
+const ASSET_ICON_192: &[u8] = include_bytes!("../assets/web/icon-192.png");
+const ASSET_ICON_512: &[u8] = include_bytes!("../assets/web/icon-512.png");
+const ASSET_ICON_MASKABLE_512: &[u8] = include_bytes!("../assets/web/icon-maskable-512.png");
 
 const COOKIE: &str = "eddy_web";
 /// Header every state-changing web API request must carry.
@@ -56,8 +64,35 @@ const COOKIE_MAX_AGE: u64 = 180 * 24 * 3600;
 const FREE_ATTEMPTS: u32 = 5;
 const MAX_LOCKOUT: Duration = Duration::from_secs(300);
 
-const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const MEDIA_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+fn service_worker_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let mut combined = Vec::new();
+        for part in [
+            PAGE.as_bytes(),
+            MANIFEST.as_bytes(),
+            SERVICE_WORKER_TEMPLATE.as_bytes(),
+            ASSET_CSS.as_bytes(),
+            ASSET_FORMAT.as_bytes(),
+            ASSET_MATH.as_bytes(),
+            ASSET_DOC_RENDER.as_bytes(),
+            ASSET_LAYOUT.as_bytes(),
+            ASSET_API.as_bytes(),
+            ASSET_OFFLINE.as_bytes(),
+            ASSET_PWA.as_bytes(),
+            ASSET_APP.as_bytes(),
+        ] {
+            combined.extend_from_slice(part);
+            combined.push(0);
+        }
+        let digest = sha256_hex(&combined);
+        let version = &digest[..12];
+        SERVICE_WORKER_TEMPLATE.replace("__EDDY_SW_VERSION__", version)
+    })
+}
 
 /// Tracks consecutive failed web pairing attempts to slow brute-force tries.
 #[derive(Default)]
@@ -196,6 +231,8 @@ impl FromRequestParts<Arc<AppState>> for WebDevice {
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(page))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
         .route("/favicon.ico", get(favicon))
         .route("/assets/{file}", get(asset))
         .route("/api/pair", post(pair))
@@ -238,13 +275,46 @@ pub fn routes() -> Router<Arc<AppState>> {
 async fn page() -> Response {
     (
         [
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
         ],
         Html(PAGE),
+    )
+        .into_response()
+}
+
+async fn manifest() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        MANIFEST,
+    )
+        .into_response()
+}
+
+async fn service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::HeaderName::from_static("service-worker-allowed"),
+                "/",
+            ),
+        ],
+        service_worker_script(),
     )
         .into_response()
 }
@@ -272,9 +342,15 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
         ),
         "layout.mjs" => ("text/javascript; charset=utf-8", ASSET_LAYOUT.as_bytes()),
         "api.mjs" => ("text/javascript; charset=utf-8", ASSET_API.as_bytes()),
+        "offline.mjs" => ("text/javascript; charset=utf-8", ASSET_OFFLINE.as_bytes()),
+        "pwa.mjs" => ("text/javascript; charset=utf-8", ASSET_PWA.as_bytes()),
         "app.mjs" => ("text/javascript; charset=utf-8", ASSET_APP.as_bytes()),
         "icon-32.png" => ("image/png", ASSET_ICON_32),
         "icon-128.png" => ("image/png", ASSET_ICON_128),
+        "icon-180.png" => ("image/png", ASSET_ICON_180),
+        "icon-192.png" => ("image/png", ASSET_ICON_192),
+        "icon-512.png" => ("image/png", ASSET_ICON_512),
+        "icon-maskable-512.png" => ("image/png", ASSET_ICON_MASKABLE_512),
         _ => return Err(not_found()),
     };
     Ok((

@@ -7,11 +7,15 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Eddy">
+<meta name="theme-color" content="#ececef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19191b" media="(prefers-color-scheme: dark)">
 <meta name="robots" content="noindex">
 <title>Eddy</title>
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
 <link rel="icon" type="image/png" sizes="128x128" href="/assets/icon-128.png">
-<link rel="apple-touch-icon" sizes="128x128" href="/assets/icon-128.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/assets/icon-180.png">
 <link rel="stylesheet" href="/assets/web.css">
 </head>
 <body>
@@ -391,6 +395,20 @@
         <nav id="sidebar-body" class="sidebar-body" aria-label="Library sections"></nav>
       </div>
 
+      <!-- Dismissible PWA Install Prompt -->
+      <div id="install-banner" class="install-banner" hidden>
+        <div class="install-banner-copy">
+          <span class="install-banner-title">Install Eddy</span>
+          <span class="install-banner-sub">Read offline as an app</span>
+        </div>
+        <button id="btn-install-banner" type="button" class="btn primary small">Install</button>
+        <button id="btn-install-dismiss" type="button" class="icon-btn icon-btn-sm" title="Dismiss" aria-label="Dismiss install prompt">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
       <!-- StatusFooter (matching macOS "Syncing with server") -->
       <div id="status-footer" class="status-footer">
         <svg id="sync-icon" class="sync-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -725,6 +743,25 @@
           <div class="field-label">Sync Status</div>
           <div id="settings-sync-status" class="small muted">Connecting…</div>
         </div>
+        <div id="settings-install-section" class="stack-sm settings-card" hidden>
+          <div class="field-label">Install App</div>
+          <div class="row">
+            <span id="settings-install-note" class="small muted grow">Install Eddy for full-screen reading and offline access.</span>
+            <button id="btn-settings-install" type="button" class="btn primary small">Install App</button>
+          </div>
+        </div>
+        <div class="stack-sm settings-card">
+          <div class="field-label">Offline Reading</div>
+          <div id="settings-offline-stats" class="small muted">Checking offline cache…</div>
+          <label class="check-row small">
+            <input id="settings-auto-prefetch" type="checkbox" checked>
+            <span>Auto-cache recent articles &amp; upcoming chapters</span>
+          </label>
+          <div class="row">
+            <button id="btn-offline-sync-now" type="button" class="btn small">Cache Now</button>
+            <button id="btn-offline-clear" type="button" class="btn small">Clear Cache</button>
+          </div>
+        </div>
         <div class="pair-tip small muted">
           Pair another browser or phone with:<br>
           <code class="mono">eddy-server pairing-code</code>
@@ -774,6 +811,10 @@
   <button id="more-tags" type="button" class="menu-item">
     <span class="menu-item-left">Tags…</span>
     <span id="more-tags-badge" class="menu-badge"></span>
+  </button>
+  <button id="more-offline" type="button" class="menu-item">
+    <span id="more-offline-label" class="menu-item-left">Save Offline</span>
+    <span id="more-offline-badge" class="menu-badge"></span>
   </button>
   <a id="more-download-pdf" class="menu-item menu-link" download hidden>
     <span class="menu-item-left">Download PDF</span>

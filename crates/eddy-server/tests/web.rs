@@ -236,15 +236,102 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     let csp = page.headers()["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self'"));
+    assert!(csp.contains("manifest-src 'self'"));
+    assert!(csp.contains("worker-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Pair This Browser"));
+    assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
+    assert!(html.contains(r#"name="theme-color""#));
     assert!(
         !html.contains("style="),
         "index.html must not contain inline style attributes"
     );
 
-    for asset_name in ["app.mjs", "layout.mjs"] {
+    // PWA manifest & icons are public and installable.
+    let manifest_res = browser
+        .http
+        .get(format!("{}/manifest.webmanifest", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest_res.status(), StatusCode::OK);
+    assert!(
+        manifest_res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("application/manifest+json")
+    );
+    let manifest: Value = manifest_res.json().await.unwrap();
+    assert_eq!(manifest["name"], "Eddy");
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["scope"], "/");
+    assert_eq!(manifest["display"], "standalone");
+    let icons = manifest["icons"].as_array().unwrap();
+    assert!(
+        icons
+            .iter()
+            .any(|i| i["sizes"] == "192x192" && i["purpose"] == "any")
+    );
+    assert!(
+        icons
+            .iter()
+            .any(|i| i["sizes"] == "512x512" && i["purpose"] == "any")
+    );
+    assert!(
+        icons
+            .iter()
+            .any(|i| i["sizes"] == "512x512" && i["purpose"] == "maskable")
+    );
+    for icon in icons {
+        let src = icon["src"].as_str().unwrap();
+        let icon_res = browser
+            .http
+            .get(format!("{}{src}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(icon_res.status(), StatusCode::OK, "icon {src} missing");
+        assert_eq!(icon_res.headers()["content-type"], "image/png");
+        let bytes = icon_res.bytes().await.unwrap();
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "icon {src} not PNG"
+        );
+    }
+
+    // Apple touch icon is also served.
+    let touch_icon = browser
+        .http
+        .get(format!("{}/assets/icon-180.png", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(touch_icon.status(), StatusCode::OK);
+    assert_eq!(touch_icon.headers()["content-type"], "image/png");
+
+    // Service worker is served at root scope with injected version hash.
+    let sw_res = browser
+        .http
+        .get(format!("{}/sw.js", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_res.status(), StatusCode::OK);
+    assert!(
+        sw_res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    assert_eq!(sw_res.headers()["service-worker-allowed"], "/");
+    assert_eq!(sw_res.headers()["cache-control"], "no-cache");
+    let sw_body = sw_res.text().await.unwrap();
+    assert!(!sw_body.contains("__EDDY_SW_VERSION__"));
+    assert!(sw_body.contains("eddy-shell-"));
+    assert!(sw_body.contains("eddy-media-v1"));
+
+    for asset_name in ["app.mjs", "layout.mjs", "offline.mjs", "pwa.mjs"] {
         let asset = browser
             .http
             .get(format!("{}/assets/{asset_name}", server.url))
