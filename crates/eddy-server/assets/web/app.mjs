@@ -2086,7 +2086,7 @@ function vibrateBriefly(milliseconds) {
   }
 }
 
-function showEdgePull(direction, progress, armed, holding = false, fillProgress = progress) {
+function showEdgePull(direction, progress, { armed, holding = false, cancelled = false, fillProgress = progress }) {
   if (state.pageTurn || state.springTimer) {
     cancelPageTurn();
   }
@@ -2102,11 +2102,11 @@ function showEdgePull(direction, progress, armed, holding = false, fillProgress 
 
   // Only the two transforms need to change on every drag frame.
   fill.style.transform = `scaleX(${Math.min(1, fillProgress)})`;
+  const phase = cancelled ? "cancelled" : armed ? "armed" : holding ? "holding" : "pulling";
   if (
     !ind.hidden &&
     ind.classList.contains("is-top") === (direction === "previous") &&
-    (fill.hidden || (ind.classList.contains("is-armed") === armed &&
-      ind.classList.contains("is-holding") === holding))
+    (fill.hidden || ind.dataset.phase === phase)
   ) return;
 
   const neighbors = getReaderNeighbors();
@@ -2119,12 +2119,14 @@ function showEdgePull(direction, progress, armed, holding = false, fillProgress 
   ind.classList.toggle("is-top", direction === "previous");
   ind.classList.toggle("is-bottom", direction === "next");
   ind.classList.toggle("is-armed", Boolean(target && armed));
-  ind.classList.toggle("is-holding", Boolean(target && holding));
+  ind.dataset.phase = phase;
   $("edge-icon-up").toggleAttribute("hidden", direction !== "previous");
   $("edge-icon-down").toggleAttribute("hidden", direction !== "next");
 
   fill.hidden = !target;
-  if (target) {
+  if (target && cancelled) {
+    label.textContent = "Cancelled";
+  } else if (target) {
     const cue = armed ? "Release to open" : holding ? "Hold to open" : direction === "previous" ? "Previous" : "Next";
     label.textContent = `${cue} · ${target.source} · ${target.title}`;
   } else {
@@ -2229,7 +2231,7 @@ function setupGestures() {
       }
     },
     onPullMove({ direction, progress, armed }) {
-      showEdgePull(direction, progress, armed);
+      showEdgePull(direction, progress, { armed });
     },
     onPullEnd(direction, committed) {
       endEdgePull(direction, committed);
@@ -2295,8 +2297,7 @@ function setupGestures() {
     pullFrame = null;
     const progress = touch.distance / TOUCH_PULL_THRESHOLD;
     const status = touchPullStatus(touch.pull, touch.distance, performance.now());
-    const fill = Math.min(1, progress) * 0.7 + status.fraction * 0.3;
-    showEdgePull(touch.direction, progress, status.armed, status.holding, fill);
+    showEdgePull(touch.direction, progress, status);
     if (status.holding) pullFrame = requestAnimationFrame(paintPull);
     if (status.armed && !touch.confirmed && $("edge-indicator").classList.contains("is-armed")) {
       touch.confirmed = true;

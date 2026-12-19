@@ -372,9 +372,8 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
 {
   const flick = {};
   assert(touchPullStatus(flick, 230, 0).holding, "a flick alone cannot confirm");
-  assert(!touchPullStatus(flick, 250, 175).armed, "moving finger is still pulling");
-  assert(!touchPullStatus(flick, 252, 354).armed, "wait for the full hold");
-  assert(touchPullStatus(flick, 253, 355).armed, "arm even if the finger stops moving");
+  assert(!touchPullStatus(flick, 250, 175).armed, "wait for the full hold");
+  assert(touchPullStatus(flick, 265, 180).armed, "continued outward travel does not restart the hold");
   assert(!touchPullStatus(flick, 236, 360).armed, "retracting on release cancels");
   assert(!touchPullStatus(flick, 270, 800).armed, "a canceled drag cannot re-arm");
   const pull = {};
@@ -383,6 +382,21 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assert(touchPullStatus(pull, 132, 501).holding, "hold starts at threshold");
   assert(touchPullStatus(pull, 132, 681).armed, "hold complete");
   assert(!touchPullStatus(pull, 125, 700).armed, "release below threshold");
+
+  const continuous = {};
+  let previous = 0;
+  for (let ms = 0; ms <= 360; ms += 20) {
+    const status = touchPullStatus(continuous, 130 + ms * 0.3, ms);
+    assert(status.fillProgress >= previous, "progress never jumps back while pulling farther");
+    assertEq(status.armed, ms >= 180, "confirm once after 180 ms of continuous pulling");
+    previous = status.fillProgress;
+  }
+  assertEq(previous, 1, "confirmed progress stays full");
+  const jitter = {};
+  touchPullStatus(jitter, 130, 0);
+  assert(touchPullStatus(jitter, 128, 90).fillProgress > 0.7, "slight drift does not reset progress");
+  assert(touchPullStatus(jitter, 131, 180).armed, "small finger motion keeps the original clock");
+  assert(touchPullStatus(jitter, 119, 190).cancelled, "reversing the pull cancels it");
 }
 
 // Follow the visible order, including book boundaries and read-date resorting.

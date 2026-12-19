@@ -2166,6 +2166,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
     overscroll-behavior-y: none;
   }
   .reader-scroll:has(.article-links:not([hidden])) { padding-bottom: 12px; }
+  /* Keep the progress track steady when the hold and release cues change. */
+  .edge-indicator:has(.edge-indicator-fill:not([hidden])) { width: 100%; }
+  .edge-indicator-content { justify-content: center; }
   .article-links { display: flex; }
   .next-hint { display: block; margin-top: 4px; color: var(--text2); font-weight: 400; }
   .article-title { font-size: 1.42em; line-height: 1.28; }
