@@ -240,6 +240,7 @@ struct PanePicker<Value: Hashable>: UIViewRepresentable {
     }
 
     func updateUIView(_ control: UISegmentedControl, context: Context) {
+        control.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
         context.coordinator.select = select
         // A pane or scroll update must not reset the lens under the finger.
         if let index = options.firstIndex(where: { $0.value == selection }),
@@ -258,20 +259,55 @@ struct PanePicker<Value: Hashable>: UIViewRepresentable {
     }
 }
 
-struct PaneSymbol: View {
-    let title: String
-    let icon: String
+enum MobileAppearance: String, CaseIterable {
+    case system, light, dark
 
-    init(_ title: String, _ icon: String) {
-        self.title = title
-        self.icon = icon
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+/// A full-screen reader's status-bar preference also affects its window
+/// scene's traits. Read the underlying display for the System setting.
+struct SceneAppearance: UIViewRepresentable {
+    @Binding var scheme: ColorScheme?
+
+    func makeUIView(context: Context) -> Observer {
+        let view = Observer()
+        view.update = { scheme = $0 }
+        return view
     }
 
-    var body: some View {
-        Image(systemName: icon)
-            .font(.system(size: 21, weight: .medium))
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-            .accessibilityLabel(Text(title))
+    func updateUIView(_ uiView: Observer, context: Context) {}
+
+    final class Observer: UIView {
+        var update: ((ColorScheme) -> Void)?
+        private weak var observedScene: UIWindowScene?
+        private var registration: (any UITraitChangeRegistration)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let registration { observedScene?.unregisterForTraitChanges(registration) }
+            NotificationCenter.default.removeObserver(self, name: UIScene.didActivateNotification, object: observedScene)
+            observedScene = window?.windowScene
+            guard let scene = observedScene else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(sceneActivated(_:)),
+                                                   name: UIScene.didActivateNotification, object: scene)
+            registration = scene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) {
+                [weak self] (_: UIWindowScene, _: UITraitCollection) in self?.publish()
+            }
+            DispatchQueue.main.async { [weak self] in self?.publish() }
+        }
+
+        @objc private func sceneActivated(_ notification: Notification) { publish() }
+
+        private func publish() {
+            guard let observedScene else { return }
+            update?(observedScene.screen.traitCollection.userInterfaceStyle == .dark ? .dark : .light)
+        }
     }
 }

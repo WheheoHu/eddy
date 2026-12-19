@@ -103,6 +103,7 @@ final class MobileSheetRequest {
 struct MobileActionPage<Fields: View, Controls: View>: View {
     let title: String
     let request: MobileSheetRequest
+    var pushed = false
     @ViewBuilder let fields: () -> Fields
     @ViewBuilder let controls: () -> Controls
     @Environment(\.dismiss) private var dismiss
@@ -110,7 +111,7 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if !pushed { Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader) }
                 fields()
             }
             .frame(maxWidth: 520, alignment: .leading)
@@ -127,7 +128,7 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
                     Text(notice).font(.callout).foregroundStyle(Theme.text2)
                 }
                 HStack {
-                    Button("Close") { dismiss() }.paneAction()
+                    if !pushed { Button("Close") { dismiss() }.paneAction() }
                     Spacer()
                     controls()
                 }
@@ -141,6 +142,7 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
         .background(Theme.page)
         .disabled(request.working != nil)
         .interactiveDismissDisabled(request.working != nil)
+        .navigationBarBackButtonHidden(pushed && request.working != nil)
         .presentationDragIndicator(.visible)
     }
 }

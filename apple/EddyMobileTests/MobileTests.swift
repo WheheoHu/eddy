@@ -594,3 +594,42 @@ extension MobileTests {
         XCTAssertEqual(reader.summary?.tldr, "Saved summary")
     }
 }
+
+extension MobileTests {
+    @MainActor
+    func testReaderAndListControlsHandOffWithoutOverlap() {
+        let progress = stride(from: CGFloat(0), through: 1, by: 0.01).map { $0 }
+        for distance in progress + progress.reversed() {
+            let reader = PaneControlTransition.reveal(.reader, at: distance)
+            let list = PaneControlTransition.reveal(.list, at: distance)
+            XCTAssertTrue(reader == 0 || list == 0)
+            XCTAssertTrue((0...1).contains(reader) && (0...1).contains(list))
+        }
+        XCTAssertEqual(PaneControlTransition.reveal(.reader, at: 0), 1)
+        XCTAssertEqual(PaneControlTransition.reveal(.list, at: 1), 1)
+        XCTAssertGreaterThan(PaneControlTransition.reveal(.reader, at: 0.18), 0)
+        XCTAssertLessThan(PaneControlTransition.reveal(.list, at: 0.72), 1)
+    }
+
+    func testReaderDockKeepsTouchTargetsAndFoldsUnavailableActions() {
+        for width: CGFloat in [240, 280, 320, 375, 402, 430, 744, 1024] {
+            for feed in [true, false] {
+                let layout = ReaderDockLayout(width: width, hasContents: true, hasText: true,
+                                              fullText: feed, hasSummary: false)
+                XCTAssertLessThanOrEqual(layout.expandedWidth, width - ReaderDockLayout.margin * 2)
+                XCTAssertGreaterThanOrEqual(layout.step, 44)
+                XCTAssertEqual(layout.expandedWidth - 2 * ReaderDockLayout.padding,
+                               3 * layout.step + layout.toolsWidth, accuracy: 0.001)
+                XCTAssertEqual(layout.fullText || layout.overflowFullText, feed)
+                if width >= 320 {
+                    XCTAssertTrue(layout.translate && layout.summary)
+                    XCTAssertEqual(layout.fullText, feed)
+                    XCTAssertEqual(layout.toolsWidth, layout.step * (feed ? 3 : 2), accuracy: 0.001)
+                }
+            }
+        }
+        let pdf = ReaderDockLayout(width: 402, hasContents: true, hasText: false,
+                                   fullText: false, hasSummary: false)
+        XCTAssertEqual(pdf.toolsWidth, 0)
+    }
+}

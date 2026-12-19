@@ -1,6 +1,44 @@
 import SwiftUI
 import UIKit
 
+/// Zero when the reader fills the available space, one when the list is
+/// open. Interpolate the distance first so a tap and a drag use the same
+/// two phases, including when a short drag reverses.
+struct PaneControlTransition: ViewModifier, Animatable {
+    enum Surface { case reader, list }
+    var cover: CGFloat
+    let surface: Surface
+    var top = false
+    var drawer = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var animatableData: CGFloat {
+        get { cover }
+        set { cover = newValue }
+    }
+
+    static func reveal(_ surface: Surface, at cover: CGFloat) -> CGFloat {
+        let phase = surface == .reader ? 1 - cover / 0.36 : (cover - 0.42) / 0.58
+        let t = min(1, max(0, phase))
+        return t * t * (3 - 2 * t)
+    }
+
+    func body(content: Content) -> some View {
+        let amount = Self.reveal(surface, at: cover)
+        let retreat = reduceMotion ? 0 : 1 - amount
+        // Glass buttons carried offscreen by an iPad drawer can keep
+        // stale hit regions on return. Reinsert them as the drawer opens.
+        // The fixed phone dock stays mounted throughout the gesture.
+        if !drawer || amount > 0 {
+            content
+                .opacity(amount)
+                .scaleEffect(1 - 0.12 * retreat, anchor: top ? .top : .bottom)
+                .offset(y: (top ? -12 : 18) * retreat)
+                .transition(.identity)
+        }
+    }
+}
+
 struct DockIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

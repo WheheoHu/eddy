@@ -30,7 +30,10 @@ struct MobilePanes: View {
     private enum LayerPlace { case sidebar, list, reader }
 
     @Environment(MobileModel.self) private var store
-    @AppStorage("reader.appearance") private var readerAppearance = ReaderAppearance.system
+    @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
+    @AppStorage("reader.appearance") private var readerAppearance = MobileAppearance.system
+    @Environment(\.colorScheme) private var inheritedScheme
+    @State private var systemScheme: ColorScheme?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("threePane.collapsedFolders") private var folderFolds = MobileFolderFolds()
 
@@ -60,6 +63,8 @@ struct MobilePanes: View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
             let tier = paneTier(for: width)
+            let fullScreen = place == .reader && canRead &&
+                (tier == .compact || (tier == .medium && surfaceMode == .feeds))
 
             ZStack(alignment: .leading) {
                 (place == .reader && dragX == 0 ? Theme.page : (place == .list && dragX == 0 ? Theme.list : Theme.well))
@@ -83,10 +88,11 @@ struct MobilePanes: View {
             // Move the whole pane, including the areas behind the status and home bars.
             .ignoresSafeArea(.container, edges: .vertical)
             .environment(\.paneInsets, geo.safeAreaInsets)
-            // Only the full-screen reader owns the status bar. Keep the
-            // other columns under the system appearance in split layouts.
-            .preferredColorScheme(place == .reader && canRead &&
-                (tier == .compact || (tier == .medium && surfaceMode == .feeds)) ? readerAppearance.scheme : nil)
+            // The full-screen reader can change the status bar contrast.
+            // Keep the mounted columns in the app's scheme throughout a drag.
+            .environment(\.colorScheme, appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+            .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
+            .preferredColorScheme(fullScreen ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
             .onChange(of: tier, initial: true) { _, tier in
                 dragX = 0
                 if tier != .compact, place == .sidebar {
@@ -119,6 +125,7 @@ struct MobilePanes: View {
             })
             .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
             .presentationDragIndicator(.visible)
+            .preferredColorScheme(appAppearance.scheme ?? systemScheme)
         }
         .fileImporter(isPresented: $showImport, allowedContentTypes: [.epub, .pdf]) { result in
             switch result {
@@ -157,7 +164,7 @@ struct MobilePanes: View {
             }
 
             if surfaceMode == .feeds {
-                dockedCollection
+                dockedCollection()
                     .frame(width: 330)
                 Hairline(vertical: true)
                 readerPane()
@@ -165,14 +172,15 @@ struct MobilePanes: View {
                 GeometryReader { column in
                     let width = max(1, column.size.width)
                     let offset = canRead ? min(0, max(-width, (place == .reader ? -width : 0) + dragX)) : 0
+                    let cover = 1 + offset / width
                     ZStack(alignment: .leading) {
                         if canRead {
-                            readerPane(visible: place == .reader) {
+                            readerPane(visible: place == .reader, cover: cover) {
                                 withAnimation(.snappy(duration: 0.26)) { place = .list }
                             }
                             .accessibilityHidden(place != .reader)
                         }
-                        dockedCollection
+                        dockedCollection(cover: cover)
                             .frame(width: width)
                             .offset(x: offset)
                             .accessibilityHidden(place == .reader)
@@ -185,12 +193,13 @@ struct MobilePanes: View {
         .background(Theme.page)
     }
 
-    private var dockedCollection: some View {
+    private func dockedCollection(cover: CGFloat = 1) -> some View {
         collectionColumn()
             .overlay(alignment: .bottom) {
                 listDock {
                     withAnimation(.snappy(duration: 0.24)) { sidebarOpenWide.toggle() }
                 }
+                .modifier(PaneControlTransition(cover: cover, surface: .list, drawer: true))
             }
     }
 
@@ -203,7 +212,7 @@ struct MobilePanes: View {
         let coverAmount = 1 + offset / drawerWidth
 
         return ZStack(alignment: .leading) {
-            readerPane(visible: !overlayOpen) {
+            readerPane(visible: !overlayOpen, cover: coverAmount) {
                 withAnimation(.snappy(duration: 0.26)) { place = .list }
             }
             .scaleEffect(1 - 0.03 * coverAmount)
@@ -221,11 +230,15 @@ struct MobilePanes: View {
             // Sliding List + Sidebar drawer
             HStack(spacing: 0) {
                 sidebarColumn(visible: overlayOpen)
-                    .overlay(alignment: .bottom) { if overlayOpen { sidebarDock } }
+                    .overlay(alignment: .bottom) {
+                        sidebarDock.modifier(PaneControlTransition(cover: coverAmount, surface: .list, drawer: true))
+                    }
                     .frame(width: 224)
                 Hairline(vertical: true)
                 collectionColumn(visible: overlayOpen)
-                    .overlay(alignment: .bottom) { if overlayOpen { listDock() } }
+                    .overlay(alignment: .bottom) {
+                        listDock().modifier(PaneControlTransition(cover: coverAmount, surface: .list, drawer: true))
+                    }
             }
             .frame(width: drawerWidth)
             .accessibilityHidden(!overlayOpen)
@@ -256,7 +269,7 @@ struct MobilePanes: View {
 
         return ZStack(alignment: .leading) {
             // Layer 0 (deepest): Reader
-            readerPane(visible: place == .reader) {
+            readerPane(visible: place == .reader, cover: readerSink) {
                 withAnimation(.snappy(duration: 0.26)) { place = .list }
             }
             .accessibilityHidden(place != .reader)
@@ -301,9 +314,8 @@ struct MobilePanes: View {
             // Keep the dock mounted so a tap as the list comes to rest
             // reaches the same button the user saw during the swipe.
             compactDock(side: listSink)
-                .opacity(min(1, readerSink * 1.5))
+                .modifier(PaneControlTransition(cover: readerSink, surface: .list))
                 .allowsHitTesting(place != .reader)
-                .animation(nil, value: place == .reader)
                 .accessibilityHidden(place == .reader)
         }
     }
@@ -334,10 +346,10 @@ struct MobilePanes: View {
     // Keep the reader mounted once opened. Preloading it behind the initial list
     // would mark an article read before the user ever selected it.
     @ViewBuilder
-    private func readerPane(visible: Bool = true, onBack: (() -> Void)? = nil) -> some View {
+    private func readerPane(visible: Bool = true, cover: CGFloat = 0, onBack: (() -> Void)? = nil) -> some View {
         if canRead, let reading {
             MobileReader(engine: store.engine, reading: reading,
-                         visible: visible, back: onBack, navigate: navigate, changed: store.changed)
+                         visible: visible, cover: cover, back: onBack, navigate: navigate, changed: store.changed)
         } else {
             Theme.page.overlay {
                 if visible { ContentUnavailableView("Select an Article", systemImage: "doc.plaintext") }
@@ -681,17 +693,17 @@ struct MobilePanes: View {
                 let modeWidth = min(210, fullWidth)
                 let pickerWidth = hasListPicker ? fullWidth + (modeWidth - fullWidth) * progress : modeWidth * progress
                 ZStack {
-                    // Stop before the system substitutes its default font for a sub-point symbol.
-                    if progress < 0.94 {
+                    dockContents(at: progress) {
                         Button("Sidebar", systemImage: "sidebar.left") {
                             guard place == .list else { return }
                             withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
                         }
-                        .paneButton(scale: 1 - progress)
-                        .frame(width: size, height: size)
-                        .accessibilityHidden(place != .list)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } sidebar: {
+                        settingsButton
                     }
+                    .buttonStyle(DockIconButtonStyle())
+                    .paneGlass(interactive: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Keep one continuous glass surface as the segment count changes.
                     if pickerWidth > 0 {
@@ -704,14 +716,15 @@ struct MobilePanes: View {
                         .paneGlass()
                     }
 
-                    dockContents(at: progress) {
+                    if progress < 0.99 {
                         trailingAction
-                    } sidebar: {
-                        settingsButton
+                            .paneButton()
+                            .scaleEffect(1 - progress)
+                            .opacity(1 - progress)
+                            .accessibilityHidden(place != .list)
+                            .allowsHitTesting(place == .list)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .buttonStyle(DockIconButtonStyle())
-                    .paneGlass(interactive: true)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .frame(height: size)
             }
@@ -739,8 +752,8 @@ struct MobilePanes: View {
     private var sidebarDock: some View {
         PaneDock { _ in
             HStack(spacing: 12) {
-                modePicker.frame(maxWidth: 210).paneGlass()
                 settingsButton.paneButton()
+                modePicker.frame(maxWidth: 210).paneGlass()
             }
         }
     }

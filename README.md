@@ -91,11 +91,13 @@ Choose the EddyMobile scheme and a simulator, then press Run. For a connected de
 
 The app targets iOS and iPadOS 18 or later. Glass controls use system APIs on version 26 and later. The preview has its own empty library. Use + to import an EPUB or PDF, or open the sidebar settings to pair a server or connect FreshRSS. Video conversion requires a configured Eddy server.
 
-In Feeds, tap the arrow beside a subscription folder to collapse it. Long-press a source, article or Library periodical and choose **Full Text** to set the policy for that subscription. **Use Rules** removes the source override. To switch only the open article, use the reader’s **More** menu.
+In Feeds, tap the arrow beside a subscription folder to collapse it. Long-press a source, article or Library periodical and choose **Full Text** to set the policy for that subscription. **Use Rules** removes the source override. To switch just the open article between feed text and full text, tap the page icon in the bottom bar. Scroll down to keep only Contents and the progress ring visible. Scroll back up or tap the article to bring the controls back.
 
-In **Settings**, choose a reader appearance and configure **Translation** and **Summaries** separately. Each provider needs an API URL, model ID and a key stored in the device keychain. The reader’s **Translate** and **Summary** buttons can also open setup. Generating a new result sends text to the configured provider. Saved translations and summaries can be read offline.
+Open **Settings** at the lower left of the sidebar. **App Appearance** can follow the system or stay light or dark. **Reader Appearance** follows the app on Auto and can be set independently. **Typography** previews mixed Chinese and English text as you adjust it.
 
-The first build downloads and verifies the three original weights of [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530). The app bundles the fonts for offline reading and includes their [SIL Open Font License](apple/EddyMobile/Fonts/OFL.txt). Open Typography → Font License in the reader to see the copyright notices and license.
+Configure **Translation** and **Summaries** separately in Settings. Each provider needs an API URL, model ID and a key stored in the device keychain. The reader’s **Translate** and **Summary** buttons can also open setup. Generating a new result sends text to the configured provider. Saved translations and summaries can be read offline.
+
+The first build downloads and verifies the three original weights of [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530). The app bundles the fonts for offline reading and includes their [SIL Open Font License](apple/EddyMobile/Fonts/OFL.txt). Open More → Typography → Font License in the reader to see the copyright notices and license.
 
 The build script generates both arm64 slices and builds for the simulator by default. Use `scripts/build-ios-app.sh debug device` to compile an unsigned device build. Run the script again after changing the Rust interface, adding source files or building for Mac in the same checkout. Each platform’s script regenerates the shared EddyKit binary for its own destinations.
 

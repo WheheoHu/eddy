@@ -77,6 +77,7 @@ struct MobileAIDraft {
 struct MobileAISettings: View {
     let engine: EddyEngine
     let role: AiRoleView
+    var pushed = false
     let changed: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -92,7 +93,7 @@ struct MobileAISettings: View {
     private var usingStoredKey: Bool { savedKey && !removeKey && newKey == nil }
 
     var body: some View {
-        MobileActionPage(title: translation ? "Translation" : "Summaries", request: request) {
+        MobileActionPage(title: translation ? "Translation" : "Summaries", request: request, pushed: pushed) {
             if let draft = Binding($draft) {
                 providerFields(draft)
                 Divider()

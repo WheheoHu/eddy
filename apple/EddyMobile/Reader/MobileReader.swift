@@ -2,34 +2,23 @@ import EddyKit
 import SwiftUI
 import UIKit
 
-enum ReaderAppearance: String, CaseIterable {
-    case system, light, dark
-
-    var scheme: ColorScheme? {
-        switch self {
-        case .system: nil
-        case .light: .light
-        case .dark: .dark
-        }
-    }
-}
-
 struct MobileReader: View {
     let engine: EddyEngine
     let reading: MobileReading
     var item: ItemView { reading.item }
     var contents: [ItemView] { reading.contents }
     let visible: Bool
+    let cover: CGFloat
     let back: (() -> Void)?
     let navigate: (String) -> Void
     let changed: () -> Void
     @State private var motion = ReaderMotion()
-    @AppStorage("reader.appearance") private var appearance = ReaderAppearance.system
-    @Environment(\.colorScheme) private var systemScheme
+    @AppStorage("reader.appearance") private var appearance = MobileAppearance.system
+    @Environment(\.colorScheme) private var appScheme
 
     var body: some View {
         OpenReader(input: self, motion: motion)
-            .environment(\.colorScheme, appearance.scheme ?? systemScheme)
+            .environment(\.colorScheme, appearance.scheme ?? appScheme)
             .id(item.id)
             .id(ObjectIdentifier(engine))
     }
@@ -74,20 +63,7 @@ private struct OpenReader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(MobileModel.self) private var store
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("reader.fontSize") private var fontSize = 17.0
-    @AppStorage("reader.lineHeight") private var lineHeight = 1.38
-    @AppStorage("reader.serif") private var serif = true
-    @AppStorage("reader.wenKai") private var wenKai = true
-    @AppStorage("reader.weight") private var weight = ReaderWeight.regular
-    @AppStorage("reader.tracking") private var tracking = 0.0
-    @AppStorage("reader.paragraphSpacing") private var paragraphSpacing = 0.8
-    @AppStorage("reader.cjkLatinSpacing") private var mixedSpacing = true
-
-    private var typography: ReaderTypography {
-        ReaderTypography(size: fontSize, lineHeight: lineHeight, serif: serif, wenKai: wenKai,
-                         weight: weight, tracking: tracking, paragraphSpacing: paragraphSpacing,
-                         mixedSpacing: mixedSpacing)
-    }
+    private var typographyPreferences = ReaderTypographyPreferences()
 
     @State private var session: ReadingSession
     @State private var arrived = false
@@ -177,14 +153,14 @@ private struct OpenReader: View {
             ZStack {
                 Theme.page
                 pages(size: geo.size)
-                if input.visible {
-                    if session.hasText && !session.showsPDF {
-                        ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
-                            .opacity(turn == nil || arrived ? 1 : 0)
-                            .allowsHitTesting(false)
-                    }
-                    controls(width: geo.size.width)
+                if input.visible && session.hasText && !session.showsPDF {
+                    ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
+                        .opacity(turn == nil || arrived ? 1 : 0)
+                        .allowsHitTesting(false)
                 }
+                controls(width: geo.size.width)
+                    .allowsHitTesting(input.visible)
+                    .accessibilityHidden(!input.visible)
             }
         }
         .task(id: turn?.id) {
@@ -234,7 +210,7 @@ private struct OpenReader: View {
 
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
         let top = insets.top + Theme.paneControlSize + 10
-        let bottom = insets.bottom + 72
+        let bottom = insets.bottom + ReaderDockLayout.clearance
         if session.loading {
             ProgressView("Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
@@ -244,7 +220,7 @@ private struct OpenReader: View {
         } else if let doc = session.document, !doc.blocks.isEmpty {
             let edge = max(20, (width - 680) / 2)
             let clearance: CGFloat = next == nil ? 48 : 0
-            let style = MobileTextStyle(typography: typography,
+            let style = MobileTextStyle(typography: typographyPreferences.style,
                                         language: session.language, translationRevision: session.translationRevision)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
                             target: session.textTarget, visible: input.visible,
@@ -275,12 +251,9 @@ private struct OpenReader: View {
     }
 
     private func controls(width: CGFloat) -> some View {
-        let space = width - 34
-        let showLanguage = space >= 4 * 44 && session.hasText
-        let showSummary = space >= 5 * 44 && (session.hasText || session.summary != nil)
-        let showTextControl = space >= 6 * 44 && session.hasText
-        let count = 1 + [hasContents, showLanguage, showSummary, showTextControl].filter { $0 }.count
-        let step = min(64, max(44, (space - 44) / CGFloat(count)))
+        let layout = ReaderDockLayout(width: width, hasContents: hasContents, hasText: session.hasText,
+                                      fullText: input.item.kind == .feed && session.sourceURL != nil && session.document != nil,
+                                      hasSummary: session.summary != nil)
         return ZStack(alignment: .topTrailing) {
             if expanded {
                 HStack {
@@ -292,34 +265,32 @@ private struct OpenReader: View {
                     Spacer()
                     if session.translating || session.switching || session.summarizing { ProgressView().padding(.trailing, 8) }
                     Menu {
-                        if !showLanguage && session.hasText && !session.switching {
+                        if !layout.translate && session.hasText && !session.switching {
                             if session.canTranslate {
                                 Menu("Translate", systemImage: "translate") { languageMenu }
                             } else {
                                 Button("Translate", systemImage: "translate") { setup = MobileAIPage(id: .translation) }
                             }
                         }
-                        if !showSummary && !session.switching && (session.hasText || session.summary != nil) {
+                        if !layout.summary && !session.switching && (session.hasText || session.summary != nil) {
                             Button("Summary", systemImage: "sparkles", action: showSummaryPanel)
                         }
-                        if !showTextControl && !session.showsPDF && session.hasText { styleButton }
+                        if !session.showsPDF && session.hasText { styleButton }
                         if session.pdf != nil && session.hasText {
                             Button(session.showsPDF ? "Reflow Text" : "Show PDF", systemImage: "doc.richtext") {
                                 session.toggleReflow()
                             }
                         }
                         if let url = session.sourceURL {
-                            if input.item.kind == .feed && session.document != nil {
-                                Button(session.document?.origin == .extracted ? "Show Feed Text" : "Show Full Text", systemImage: "text.page") {
-                                    Task { await session.switchVersion() }
-                                }
-                                .disabled(session.switching)
+                            if layout.overflowFullText {
+                                Button(versionTitle, systemImage: "text.page", action: switchVersion)
+                                    .disabled(session.switching)
                             }
                             Link(destination: url) { Label("Open in Browser", systemImage: "safari") }
                             ShareLink(item: url)
                         }
                         Button(session.read ? "Mark as Unread" : "Mark as Read",
-                               systemImage: session.read ? "envelope" : "envelope.open") {
+                               systemImage: "circle.inset.filled") {
                             Task { await session.setRead(!session.read) }
                         }
                         .disabled(session.savingRead)
@@ -337,60 +308,84 @@ private struct OpenReader: View {
                 }
                 .padding(.top, insets.top + 2)
                 .transition(.opacity)
+                .modifier(PaneControlTransition(cover: input.cover, surface: .reader, top: true))
             }
+            readerDock(layout)
+                .modifier(PaneControlTransition(cover: input.cover, surface: .reader))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, insets.bottom + 6)
+        }
+        .padding(.horizontal, ReaderDockLayout.margin)
+    }
+
+    private var versionTitle: String {
+        session.document?.origin == .extracted ? "Show Feed Text" : "Show Full Text"
+    }
+
+    private func switchVersion() {
+        Task { await session.switchVersion() }
+    }
+
+    private func readerDock(_ layout: ReaderDockLayout) -> some View {
+        let step = layout.step
+        let end = expanded ? step : ReaderDockLayout.height
+        return HStack(spacing: 0) {
+            if hasContents {
+                Button { sheet = .contents } label: {
+                    ReaderSymbol(contentsTitle, "list.bullet", width: end)
+                }
+            }
+            Button { Task { await session.toggleStar() } } label: {
+                ReaderSymbol(session.starred ? "Unstar" : "Star", session.starred ? "star.fill" : "star", width: step)
+                    .foregroundStyle(session.starred ? Theme.star : Theme.text1)
+            }
+            .disabled(session.savingStar)
+            .modifier(ReaderExtras(expanded: expanded, width: step, alignment: .leading))
+
+            Spacer(minLength: 0)
 
             HStack(spacing: 0) {
-                HStack(spacing: step - 44) {
-                    if hasContents {
-                        Button { sheet = .contents } label: { PaneSymbol(contentsTitle, "list.bullet") }
+                if layout.fullText {
+                    Button(action: switchVersion) {
+                        ReaderSymbol(versionTitle, "text.page", width: step)
+                            .foregroundStyle(session.document?.origin == .extracted ? Theme.accent : Theme.text1)
                     }
-                    Button { Task { await session.toggleStar() } } label: {
-                        PaneSymbol(session.starred ? "Unstar" : "Star", session.starred ? "star.fill" : "star")
-                            .foregroundStyle(session.starred ? Theme.star : Theme.text1)
-                    }
-                    .disabled(session.savingStar)
-                    if showLanguage {
-                        if session.canTranslate {
-                            Menu { languageMenu } label: {
-                                PaneSymbol("Translate", "translate")
-                                    .foregroundStyle(session.language == .original || session.showsPDF ? Theme.text1 : Theme.accent)
-                            }
-                            .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
-                            .disabled(session.switching)
-                        } else {
-                            Button { setup = MobileAIPage(id: .translation) } label: { PaneSymbol("Translate", "translate") }
+                    .accessibilityIdentifier("Reader.fullText")
+                    .disabled(session.switching)
+                }
+                if layout.translate {
+                    if session.canTranslate {
+                        Menu { languageMenu } label: {
+                            ReaderSymbol("Translate", "translate", width: step)
+                                .foregroundStyle(session.language == .original || session.showsPDF ? Theme.text1 : Theme.accent)
                         }
-                    }
-                    if showSummary {
-                        Button(action: showSummaryPanel) {
-                            PaneSymbol("Summary", "sparkles")
-                                .foregroundStyle(session.summary == nil ? Theme.text1 : Theme.accent)
-                        }
+                        .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
                         .disabled(session.switching)
-                    }
-                    if showTextControl && !session.showsPDF {
-                        Button { sheet = .typography } label: { PaneSymbol("Typography", "textformat.size") }
-                    } else if showTextControl {
-                        Button { session.toggleReflow() } label: { PaneSymbol("Reflow text", "text.alignleft") }
+                    } else {
+                        Button { setup = MobileAIPage(id: .translation) } label: {
+                            ReaderSymbol("Translate", "translate", width: step)
+                        }
                     }
                 }
-                .fixedSize()
-                .padding(.horizontal, (step - 44) / 2)
-                .frame(width: expanded ? CGFloat(count) * step : 0, alignment: .trailing)
-                .clipped()
-                .opacity(expanded ? 1 : 0)
-                .allowsHitTesting(expanded)
-                .accessibilityHidden(!expanded)
-                ReadingProgress(session: session, expanded: expanded, toggle: toggleControls)
+                if layout.summary {
+                    Button(action: showSummaryPanel) {
+                        ReaderSymbol("Summary", "sparkles", width: step)
+                            .foregroundStyle(session.summary == nil ? Theme.text1 : Theme.accent)
+                    }
+                    .disabled(session.switching)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .contain)
-            .padding(3)
-            .paneGlass()
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .padding(.bottom, insets.bottom + 6)
+            .modifier(ReaderExtras(expanded: expanded, width: layout.toolsWidth, alignment: .trailing))
+            ReadingProgress(session: session, expanded: expanded, width: end, toggle: toggleControls)
         }
-        .padding(.horizontal, 14)
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .contain)
+        .padding(.horizontal, expanded ? ReaderDockLayout.padding : 0)
+        .frame(width: expanded ? layout.expandedWidth : layout.available, height: ReaderDockLayout.height)
+        .background {
+            ReaderGlass(layout: layout, expanded: expanded, hasContents: hasContents)
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder private var languageMenu: some View {
@@ -470,16 +465,7 @@ private struct OpenReader: View {
                     MobileAIPage(id: .summary).preferredColorScheme(scheme)
                 }
             case .typography:
-                TypographyPanel(style: typography) { style in
-                    fontSize = style.size
-                    lineHeight = style.lineHeight
-                    serif = style.serif
-                    wenKai = style.wenKai
-                    weight = style.weight
-                    tracking = style.tracking
-                    paragraphSpacing = style.paragraphSpacing
-                    mixedSpacing = style.mixedSpacing
-                }
+                TypographySettings()
             }
         }
         .foregroundStyle(Theme.text1)
@@ -564,7 +550,7 @@ private struct ReadingFeedback: View {
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(Theme.text2)
                     .accessibilityIdentifier("Reader.boundary")
-                    .padding(.bottom, insets.bottom + 82)
+                    .padding(.bottom, insets.bottom + ReaderDockLayout.clearance + 10)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .transition(.opacity)
             }
@@ -578,7 +564,7 @@ private struct ReadingFeedback: View {
         let boundary = reading.boundary(next: pull.next)
         let arrow = pull.next ? "arrow.up" : "arrow.down"
         let stop = pull.next ? "arrow.down.to.line" : "arrow.up.to.line"
-        let inset = pull.next ? insets.bottom + 72 : insets.top + 62
+        let inset = pull.next ? insets.bottom + ReaderDockLayout.clearance : insets.top + 62
         let direction: CGFloat = pull.next ? 1 : -1
         // Move quickly out of the safe area, then slow down as the circle
         // grows. Only the change from circle to capsule gets a spring.
@@ -628,9 +614,119 @@ private struct ReadingFeedback: View {
     }
 }
 
+private struct ReaderSymbol: View {
+    let title: String
+    let icon: String
+    let width: CGFloat
+
+    init(_ title: String, _ icon: String, width: CGFloat) {
+        self.title = title
+        self.icon = icon
+        self.width = width
+    }
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: 21, weight: .medium))
+            .frame(width: width, height: ReaderDockLayout.height)
+            .contentShape(Rectangle())
+            .accessibilityLabel(Text(title))
+    }
+}
+
+struct ReaderDockLayout {
+    static let margin: CGFloat = 14
+    static let height: CGFloat = 58
+    static let clearance = height + 22
+    static let padding: CGFloat = 6
+
+    let fullText: Bool
+    let overflowFullText: Bool
+    let translate: Bool
+    let summary: Bool
+    let available: CGFloat
+    let step: CGFloat
+    let expandedWidth: CGFloat
+    let toolsWidth: CGFloat
+
+    init(width: CGFloat, hasContents: Bool, hasText: Bool, fullText: Bool, hasSummary: Bool) {
+        available = max(0, width - Self.margin * 2)
+        let space = max(0, available - Self.padding * 2)
+        let fixed = hasContents ? 3 : 2 // Contents, star and progress
+        let capacity = max(0, Int(space / 44) - fixed)
+        self.fullText = fullText && capacity > 0
+        overflowFullText = fullText && !self.fullText
+        translate = hasText && capacity > (self.fullText ? 1 : 0)
+        let other = (self.fullText ? 1 : 0) + (translate ? 1 : 0)
+        summary = (hasText || hasSummary) && capacity > other
+        let tools = other + (summary ? 1 : 0)
+        let count = CGFloat(fixed + tools)
+        // The center spacer only opens as the two ends pull apart.
+        step = min(70, space / count)
+        toolsWidth = step * CGFloat(tools)
+        expandedWidth = min(available, step * count + Self.padding * 2)
+    }
+}
+
+/// Keep the two end buttons mounted. The inner tools fold toward their
+/// respective button without shrinking glyphs or leaving invisible targets.
+private struct ReaderExtras: ViewModifier {
+    let expanded: Bool
+    let width: CGFloat
+    let alignment: Alignment
+
+    func body(content: Content) -> some View {
+        // Reinsert the tools with their hit regions. Keeping a hidden group
+        // at zero width can leave its buttons untappable after expansion.
+        ZStack {
+            if expanded {
+                content.fixedSize().transition(.opacity)
+            }
+        }
+        .frame(width: expanded ? width : 0, alignment: alignment)
+        .clipped()
+    }
+}
+
+private struct ReaderGlass: View {
+    let layout: ReaderDockLayout
+    let expanded: Bool
+    let hasContents: Bool
+
+    var body: some View {
+        let diameter = ReaderDockLayout.height
+        if #available(iOS 26, *) {
+            // Overlap the two inner caps in the expanded position. The system
+            // joins their glass and separates it as the controls move apart.
+            let left = layout.step * 2 + ReaderDockLayout.padding
+            GlassEffectContainer(spacing: 26) {
+                ZStack {
+                    if hasContents {
+                        Color.clear.frame(width: expanded ? left + diameter / 2 : diameter)
+                            .paneGlass()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Color.clear.frame(width: expanded ? layout.expandedWidth - (hasContents ? left - diameter / 2 : 0) : diameter)
+                        .paneGlass()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        } else if expanded {
+            Color.clear.paneGlass()
+        } else {
+            HStack {
+                if hasContents { Color.clear.frame(width: diameter).paneGlass() }
+                Spacer()
+                Color.clear.frame(width: diameter).paneGlass()
+            }
+        }
+    }
+}
+
 private struct ReadingProgress: View {
     let session: ReadingSession
     let expanded: Bool
+    let width: CGFloat
     let toggle: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -663,9 +759,9 @@ private struct ReadingProgress: View {
             // Animate just the crossing, in either direction. Ordinary
             // changes in the fraction keep tracking the scroll view 1:1.
             .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.36, bounce: 0.14), value: done)
-            .frame(width: expanded ? 27 : 36, height: expanded ? 27 : 36)
-            .frame(width: 44, height: 44)
-            .contentShape(Circle())
+            .frame(width: expanded ? 29 : 36, height: expanded ? 29 : 36)
+            .frame(width: width, height: ReaderDockLayout.height)
+            .contentShape(Rectangle())
             .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
             .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
         }

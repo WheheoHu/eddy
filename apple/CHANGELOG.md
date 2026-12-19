@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - In the iPhone and iPad reader, pull past an article or chapter to slide the next one up or the previous one down. With Reduce Motion on, the text fades between items.
 - The mobile reader defaults to a serif typeface and [LXGW WenKai Lite](https://github.com/lxgw/LxgwWenKai-Lite) for Chinese. Typography now previews separate Latin and Chinese font choices, three weights, letter and paragraph spacing, and spacing between Chinese and Latin text.
 - On iPhone and iPad, collapse subscription folders in Feeds and Eddy remembers them. Long-press a subscription, article or periodical to change its source’s Full Text rule.
-- In mobile Settings, choose System, Light or Dark for the reader. Its progress ring turns into a green check at the end and turns back as you scroll up.
+- On iPhone and iPad, the progress ring turns into a green check at the end and turns back as you scroll up.
+- The mobile app can follow the system appearance or stay light or dark. The reader can follow the app on Auto or use its own light or dark setting. Preview Chinese and English together in Settings → Typography or the reader’s More menu.
 - Configure translation and summary providers separately in mobile Settings or from the reader. Read bilingual or translated text, continue interrupted translations, and open or regenerate a summary from the bottom controls. Saved results remain available offline.
 - AI Summary: adds a Regenerate button in the summary header (and "Regenerate Summary" in the Command Palette) that keeps the existing summary visible while regenerating and preserves it if the retry fails. Both the Summary panel and exported PDF summary cards now render inline and display LaTeX formulas natively.
 - Translation: adds Retranslate in the Language menu, compact More menu, and Command Palette, plus a Retry button alongside Continue on the "Translation stopped" banner, covering both reflowed articles and in-place web / linked page translations.
@@ -57,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Mobile Settings now opens from the lower left of the sidebar and groups appearance, reading, AI and accounts on separate pages.
+- The taller mobile reader bar spaces its buttons evenly and includes Full Text on RSS articles. Scroll down to leave Contents and progress at opposite corners, then scroll up or tap the text to reunite the controls. On the way back to the list, reader controls fade before the list controls come in.
 - A new look throughout: flat surfaces in two tones, square corners, large titles. The window has no title bar or toolbar; each column carries its own controls along its top, and the window's buttons sit in the first column.
 - The mode switch (Three-Pane, Library, Gallery) is at the bottom of the sidebar, with video conversions beside it.
 - Three-Pane: the list's name and unread count head the list in large type. Under the list a switch shows starred articles, unread ones, or all; it replaces the Unread Only button. Mark All as Read and search are over the list; Refresh and Add are over the sidebar.
@@ -113,6 +116,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The iOS Home Screen icon fills its frame without the black border. Swiping back from a reader with a different appearance keeps the list in the app’s colors.
 - On iPhone and iPad, subscription icons now appear in the sidebar, article rows and Library lists. Eddy falls back to a feed symbol when a site has no icon.
 - Images in articles and EPUB chapters on iPhone and iPad now appear in place of empty gaps, even when their dimensions are missing.
 - Opening an item without a web URL (such as an imported EPUB chapter) whose text could not be loaded no longer spins indefinitely: the reader now shows an unavailable state with a Retry button, or prompts to update Eddy when the item requires a newer document schema. Settings → About now displays the document schema version, and Settings → Accounts and the sidebar status footer notify you when the paired `eddy-server` and this Mac use different document schemas.

@@ -47,24 +47,52 @@ final class MobileNavigationTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 15))
         if app.frame.width < 700 { app.swipeRight() }
-        app.buttons["Settings"].firstMatch.tap()
-        let choices = app.segmentedControls.buttons
-        XCTAssertTrue(choices["System"].waitForExistence(timeout: 5))
-        XCTAssertTrue(choices["Light"].exists)
-        XCTAssertTrue(choices["Dark"].exists)
-        for (role, field) in [("Translation", "Translate into"), ("Summaries", "Summarize in")] {
-            let entry = app.buttons[role].firstMatch
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
+        XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
+        settings.tap()
+        func open(_ name: String) {
+            let entry = app.buttons[name].firstMatch
+            if !entry.waitForExistence(timeout: 2) || !entry.isHittable { app.swipeUp() }
             XCTAssertTrue(entry.waitForExistence(timeout: 5))
             entry.tap()
+            XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
+        }
+
+        func back() {
+            app.navigationBars.buttons.firstMatch.tap()
+            XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        }
+
+        for (page, automatic) in [("App Appearance", "System"), ("Reader Appearance", "Auto")] {
+            open(page)
+            XCTAssertTrue(app.buttons[automatic].exists)
+            XCTAssertTrue(app.buttons["Light"].exists)
+            XCTAssertTrue(app.buttons["Dark"].exists)
+            back()
+        }
+        open("Typography")
+        XCTAssertTrue(app.sliders["Text size"].waitForExistence(timeout: 5))
+        back()
+
+        for (role, field) in [("Translation", "Translate into"), ("Summaries", "Summarize in")] {
+            open(role)
             XCTAssertTrue(app.textFields["API URL"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.textFields["Model ID"].exists)
             XCTAssertTrue(app.secureTextFields["API key"].exists)
             XCTAssertTrue(app.staticTexts[field].exists)
             XCTAssertFalse(app.buttons["Test"].isEnabled)
-            // Both the presenting sheet and the provider editor have a
-            // Close button. Save the empty setup in this isolated library.
+            // Saving in Settings pops the provider editor and keeps Settings open.
             app.buttons["Save"].tap()
-            XCTAssertTrue(app.textFields["API URL"].waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         }
+        open("Eddy Server")
+        XCTAssertTrue(app.secureTextFields["Pairing code"].waitForExistence(timeout: 5))
+        back()
+        open("FreshRSS")
+        XCTAssertTrue(app.secureTextFields["API password"].waitForExistence(timeout: 5))
+        back()
+        app.buttons["Close"].tap()
     }
 }
