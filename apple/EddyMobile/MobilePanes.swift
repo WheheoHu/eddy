@@ -1,0 +1,857 @@
+import EddyKit
+import UniformTypeIdentifiers
+import SwiftUI
+import UIKit
+
+/// Layered panes
+/// Brings macOS Eddy's spatial model ("columns slide over what lies to their right,
+/// covered layers subtly scale down and dim") to iPhone and iPad with zero bottom tab bar.
+///
+/// - Phone / Narrow Split (< 700pt): 1 active layer at a time (Sidebar -> List -> Reader),
+///   horizontal drags reveal the adjacent pane without unloading its scroll view.
+/// - iPad Portrait (700...1019pt): Full-width Reader with List/Sidebar sliding in over it.
+/// - iPad Landscape (>= 1020pt): Side-by-side 2-column (List + Reader) or 3-column
+///   (Sidebar + List + Reader) with smooth rotation & resize preservation.
+struct MobilePanes: View {
+    private enum ListFilter: String, CaseIterable {
+        case starred = "Starred"
+        case unread = "Unread"
+        case all = "All"
+
+        var symbol: String {
+            switch self {
+            case .starred: "star"
+            case .unread: "circle.inset.filled"
+            case .all: "line.3.horizontal"
+            }
+        }
+    }
+
+    private enum LayerPlace { case sidebar, list, reader }
+
+    @Environment(MobileModel.self) private var store
+    @AppStorage("reader.appearance") private var readerAppearance = ReaderAppearance.system
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("threePane.collapsedFolders") private var folderFolds = MobileFolderFolds()
+
+    @State private var browsing = PaneBrowsing()
+    @State private var galleryHeight: CGFloat = 154
+    private var surfaceMode: PaneMode { browsing.mode }
+    private var scope: PaneScope { browsing.scope }
+    private var canRead: Bool { surfaceMode != .gallery && selectedItemID != nil }
+    @State private var filter: ListFilter = .all
+    @State private var readHere = Set<String>()
+    @State private var scrolled = false
+    @State private var reading: MobileReading?
+    @State private var lastItemID: String?
+    private var selectedItemID: String? { reading?.item.id }
+
+    // Layer state for compact / portrait
+    @State private var place: LayerPlace = .list
+    @State private var sidebarOpenWide: Bool = true
+    @State private var dragX: CGFloat = 0
+
+    @State private var action: MobileAction?
+    @State private var showImport = false
+    @State private var importing = false
+    @State private var opening: Task<Void, Never>?
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let tier = paneTier(for: width)
+
+            ZStack(alignment: .leading) {
+                (place == .reader && dragX == 0 ? Theme.page : (place == .list && dragX == 0 ? Theme.list : Theme.well))
+                    .ignoresSafeArea()
+
+                switch tier {
+                case .wide:
+                    wideLayout(width: width)
+                case .medium:
+                    if surfaceMode == .feeds {
+                        mediumLayout(width: width)
+                    } else {
+                        wideLayout(width: width)
+                    }
+                case .compact:
+                    compactLayeredLayout(width: width)
+                }
+            }
+            .frame(width: width)
+            .clipped()
+            // Move the whole pane, including the areas behind the status and home bars.
+            .ignoresSafeArea(.container, edges: .vertical)
+            .environment(\.paneInsets, geo.safeAreaInsets)
+            // Only the full-screen reader owns the status bar. Keep the
+            // other columns under the system appearance in split layouts.
+            .preferredColorScheme(place == .reader && canRead &&
+                (tier == .compact || (tier == .medium && surfaceMode == .feeds)) ? readerAppearance.scheme : nil)
+            .onChange(of: tier, initial: true) { _, tier in
+                dragX = 0
+                if tier != .compact, place == .sidebar {
+                    sidebarOpenWide = true
+                    place = .list
+                }
+            }
+        }
+        .onChange(of: filter) { readHere.removeAll() }
+        .onChange(of: browsing.feeds) { readHere.removeAll() }
+        .onChange(of: store.revision) {
+            browsing.validateGallery(feeds: store.feeds, folders: store.galleryFolders)
+            if let id = selectedItemID, let current = try? store.engine.item(id: id), current != reading?.item {
+                reading?.item = current
+            }
+        }
+        .sheet(item: $action) { selected in
+            MobileActionSheet(action: selected, engine: store.engine, status: store.status,
+                              changed: store.changed, saved: openSaved, subscribed: { id in
+                Task {
+                    await store.reload()
+                    if surfaceMode == .library {
+                        let folder = store.feeds.first { $0.id == id }?.category
+                        choose(folder.map(PaneScope.folder) ?? .subscriptions)
+                    } else {
+                        choose(.feed(id))
+                    }
+                    place = .list
+                }
+            })
+            .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .fileImporter(isPresented: $showImport, allowedContentTypes: [.epub, .pdf]) { result in
+            switch result {
+            case let .success(url): importDocument(url)
+            case .failure: store.message = "Couldn’t open the selected document."
+            }
+        }
+        .overlay {
+            if importing {
+                ZStack {
+                    Theme.scrim.ignoresSafeArea()
+                    ProgressView("Importing…").padding(24).background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                }
+            }
+        }
+    }
+
+    private enum WidthTier { case compact, medium, wide }
+
+    private func paneTier(for width: CGFloat) -> WidthTier {
+        if width >= 1020 { return .wide }
+        if width >= 700 { return .medium }
+        return .compact
+    }
+
+    // MARK: - Wide iPad Landscape (3-pane or 2-pane + sliding sidebar)
+
+    private func wideLayout(width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            if sidebarOpenWide {
+                sidebarColumn()
+                    .overlay(alignment: .bottom) { sidebarDock }
+                    .frame(width: 248)
+                    .transition(.move(edge: .leading))
+                Hairline(vertical: true)
+            }
+
+            if surfaceMode == .feeds {
+                dockedCollection
+                    .frame(width: 330)
+                Hairline(vertical: true)
+                readerPane()
+            } else {
+                GeometryReader { column in
+                    let width = max(1, column.size.width)
+                    let offset = canRead ? min(0, max(-width, (place == .reader ? -width : 0) + dragX)) : 0
+                    ZStack(alignment: .leading) {
+                        if canRead {
+                            readerPane(visible: place == .reader) {
+                                withAnimation(.snappy(duration: 0.26)) { place = .list }
+                            }
+                            .accessibilityHidden(place != .reader)
+                        }
+                        dockedCollection
+                            .frame(width: width)
+                            .offset(x: offset)
+                            .accessibilityHidden(place == .reader)
+                    }
+                    .clipped()
+                    .gesture(paneSwipe(drawer: true))
+                }
+            }
+        }
+        .background(Theme.page)
+    }
+
+    private var dockedCollection: some View {
+        collectionColumn()
+            .overlay(alignment: .bottom) {
+                listDock {
+                    withAnimation(.snappy(duration: 0.24)) { sidebarOpenWide.toggle() }
+                }
+            }
+    }
+
+    // MARK: - Medium iPad Portrait (Reader full-width; List + Sidebar slide over it)
+
+    private func mediumLayout(width: CGFloat) -> some View {
+        let overlayOpen = place != .reader
+        let drawerWidth = min(width - 96, 560)
+        let offset = min(0, max(-drawerWidth, (overlayOpen ? 0 : -drawerWidth) + dragX))
+        let coverAmount = 1 + offset / drawerWidth
+
+        return ZStack(alignment: .leading) {
+            readerPane(visible: !overlayOpen) {
+                withAnimation(.snappy(duration: 0.26)) { place = .list }
+            }
+            .scaleEffect(1 - 0.03 * coverAmount)
+            .clipShape(RoundedRectangle(cornerRadius: 12 * coverAmount, style: .continuous))
+            .overlay(Theme.scrim.opacity(coverAmount).allowsHitTesting(false))
+            .accessibilityHidden(overlayOpen)
+            .overlay {
+                if overlayOpen && selectedItemID != nil {
+                    Color.clear.contentShape(Rectangle()).onTapGesture {
+                        withAnimation(.snappy(duration: 0.24)) { place = .reader }
+                    }
+                }
+            }
+
+            // Sliding List + Sidebar drawer
+            HStack(spacing: 0) {
+                sidebarColumn(visible: overlayOpen)
+                    .overlay(alignment: .bottom) { if overlayOpen { sidebarDock } }
+                    .frame(width: 224)
+                Hairline(vertical: true)
+                collectionColumn(visible: overlayOpen)
+                    .overlay(alignment: .bottom) { if overlayOpen { listDock() } }
+            }
+            .frame(width: drawerWidth)
+            .accessibilityHidden(!overlayOpen)
+            .background(Theme.list)
+            .overlay(alignment: .trailing) { Hairline(vertical: true) }
+            .shadow(color: .black.opacity(0.18 * coverAmount), radius: 16, x: 4)
+            .offset(x: offset)
+        }
+        .contentShape(Rectangle())
+        .gesture(paneSwipe(drawer: true))
+    }
+
+    // MARK: - Compact iPhone (3-Layer Horizontal Slide + Sinking Backdrop)
+
+    private func compactLayeredLayout(width: CGFloat) -> some View {
+        // One continuous horizontal track shared by all three mounted panes.
+        let sidebarWidth = min(width * 0.82, 300)
+        let origin: CGFloat = switch place {
+        case .sidebar: sidebarWidth
+        case .list: 0
+        case .reader: -width
+        }
+        let lower: CGFloat = place == .sidebar || !canRead ? 0 : -width
+        let upper: CGFloat = place == .reader ? 0 : sidebarWidth
+        let listOffset = min(upper, max(lower, origin + dragX))
+        let readerSink = 1 + min(0, listOffset) / width
+        let listSink = max(0, listOffset) / sidebarWidth
+
+        return ZStack(alignment: .leading) {
+            // Layer 0 (deepest): Reader
+            readerPane(visible: place == .reader) {
+                withAnimation(.snappy(duration: 0.26)) { place = .list }
+            }
+            .accessibilityHidden(place != .reader)
+            .scaleEffect(1 - 0.04 * readerSink)
+            .clipShape(RoundedRectangle(cornerRadius: 14 * readerSink, style: .continuous))
+            .overlay(Theme.scrim.opacity(readerSink).allowsHitTesting(false))
+
+            // Layer 1 (middle): List or Library Shelf
+            collectionColumn(visible: place == .list)
+            .frame(width: width)
+            .scaleEffect(1 - 0.03 * listSink)
+            .clipShape(RoundedRectangle(cornerRadius: 12 * listSink, style: .continuous))
+            .overlay(Theme.scrim.opacity(listSink * 0.65).allowsHitTesting(false))
+            .shadow(color: .black.opacity(0.14 * readerSink), radius: 14, x: 4)
+            // The gap beside a shrunken list must not reveal lines of the article behind it.
+            .background(Theme.well)
+            .overlay {
+                if place == .sidebar {
+                    Color.clear.contentShape(Rectangle()).onTapGesture {
+                        withAnimation(.snappy(duration: 0.24)) { place = .list }
+                    }
+                }
+            }
+            .offset(x: listOffset)
+            .accessibilityHidden(place != .list)
+            .allowsHitTesting(place != .reader)
+
+            // Layer 2 (top-left): Sidebar slides in beside the sinking list
+            sidebarColumn(visible: place == .sidebar) {
+                withAnimation(.snappy(duration: 0.24)) { place = .list }
+            }
+            .frame(width: sidebarWidth)
+            .accessibilityHidden(place != .sidebar)
+            .overlay(alignment: .trailing) { Hairline(vertical: true) }
+            .offset(x: (listSink - 1) * sidebarWidth)
+        }
+        .contentShape(Rectangle())
+        .gesture(paneSwipe(drawer: false))
+        // Only the content slides. The dock stays in screen coordinates, outside
+        // the pane gesture, and follows the same progress in either direction.
+        .overlay(alignment: .bottom) {
+            // Keep the dock mounted so a tap as the list comes to rest
+            // reaches the same button the user saw during the swipe.
+            compactDock(side: listSink)
+                .opacity(min(1, readerSink * 1.5))
+                .allowsHitTesting(place != .reader)
+                .animation(nil, value: place == .reader)
+                .accessibilityHidden(place == .reader)
+        }
+    }
+
+    private func paneSwipe(drawer: Bool) -> PaneSwipe {
+        PaneSwipe { distance in
+            dragX = distance
+        } finish: { distance, commit in
+            var destination = place
+            if commit {
+                if distance > 0 {
+                    if place == .reader { destination = .list }
+                    else if !drawer { destination = .sidebar }
+                } else if place == .sidebar && !drawer {
+                    destination = .list
+                } else if canRead {
+                    destination = .reader
+                }
+            }
+            if destination != place { Haptics.light() }
+            withAnimation(.snappy(duration: 0.26)) {
+                dragX = 0
+                place = destination
+            }
+        }
+    }
+
+    // Keep the reader mounted once opened. Preloading it behind the initial list
+    // would mark an article read before the user ever selected it.
+    @ViewBuilder
+    private func readerPane(visible: Bool = true, onBack: (() -> Void)? = nil) -> some View {
+        if canRead, let reading {
+            MobileReader(engine: store.engine, reading: reading,
+                         visible: visible, back: onBack, navigate: navigate, changed: store.changed)
+        } else {
+            Theme.page.overlay {
+                if visible { ContentUnavailableView("Select an Article", systemImage: "doc.plaintext") }
+            }
+        }
+    }
+
+    // MARK: - Columns
+
+    private func sidebarColumn(visible: Bool = true, onPick: @escaping () -> Void = {}) -> some View {
+        let volumes = store.volumes
+        let feeds = store.feeds
+        let gallery = surfaceMode == .gallery
+        let collections: [PaneScope] = [.books, .pdfs, .web, .media]
+        let folders = store.folders.filter { !gallery || store.galleryFolders.contains($0) }
+        let collapsed = folderFolds.collapsed
+
+        func row(_ target: PaneScope, indent: CGFloat = 0) -> some View {
+            let sourceID: String? = if case let .feed(id) = target { id } else { nil }
+            let count: Int? = switch target {
+            case _ where gallery: nil
+            case .all where surfaceMode == .library: volumes.count
+            default: store.counts[target]
+            }
+            return sidebarRow(title: target.title(in: surfaceMode, sources: store.sourcesByID),
+                              symbol: target.symbol(in: surfaceMode), sourceID: sourceID,
+                              count: count, chosen: scope == target, indent: indent) {
+                choose(target)
+                onPick()
+            }
+        }
+
+        func feedRow(_ feed: SourceView, indent: CGFloat = 0) -> some View {
+            row(.feed(feed.id), indent: indent)
+                .contextMenu {
+                    MobileFullTextMenu(feed: feed)
+                    galleryActions(.feed(feed.id))
+                }
+        }
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(spacing: 2) {
+                    row(.all)
+                    if gallery {
+                        row(.media)
+                    } else {
+                        if surfaceMode == .feeds {
+                            row(.unread)
+                            row(.starred)
+                        }
+                        row(.reading)
+                        row(.saved)
+                    }
+                }
+                if !gallery && store.counts[.saved, default: 0] > 0 {
+                    VStack(alignment: .leading, spacing: 2) {
+                        sideHeading("Collection")
+                        ForEach(collections, id: \.self) { kind in
+                            if store.counts[kind] != nil { row(kind) }
+                        }
+                    }
+                }
+                if !folders.isEmpty || surfaceMode == .library || (!gallery && !feeds.isEmpty) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        sideHeading(gallery ? "Folders" : "Subscriptions")
+                        if surfaceMode == .library { row(.subscriptions) }
+                        if surfaceMode == .feeds {
+                            ForEach(store.groupedFeeds[nil] ?? [], id: \.id) { feed in
+                                feedRow(feed)
+                            }
+                        }
+                        ForEach(folders, id: \.self) { folder in
+                            let expanded = !collapsed.contains(folder)
+                            HStack(spacing: 0) {
+                                row(.folder(folder))
+                                    .contextMenu { galleryActions(.folder(folder)) }
+                                if surfaceMode == .feeds {
+                                    Button {
+                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                                            folderFolds.toggle(folder)
+                                        }
+                                    } label: {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundStyle(Theme.text2)
+                                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(expanded ? Text("Collapse \(folder)") : Text("Expand \(folder)"))
+                                }
+                            }
+                            if surfaceMode == .feeds && expanded {
+                                ForEach(store.groupedFeeds[folder] ?? [], id: \.id) { feed in
+                                    feedRow(feed, indent: 14)
+                                }
+                            }
+                        }
+                    }
+                }
+                if gallery {
+                    VStack(alignment: .leading, spacing: 2) {
+                        sideHeading("Subscriptions")
+                        ForEach(feeds.filter(store.included), id: \.id) { feed in
+                            feedRow(feed)
+                        }
+                        Menu {
+                            ForEach(store.groupedFeeds[nil] ?? [], id: \.id) { feed in
+                                galleryActions(.feed(feed.id), named: feed.title)
+                            }
+                            ForEach(store.folders, id: \.self) { folder in
+                                Section(folder) {
+                                    galleryActions(.folder(folder), named: folder)
+                                    ForEach(store.groupedFeeds[folder] ?? [], id: \.id) { feed in
+                                        galleryActions(.feed(feed.id), named: feed.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Manage Sources", systemImage: "slider.horizontal.3")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                        .padding(.horizontal, 10)
+                    }
+                } else {
+                    sidebarRow(title: "Video2Book Jobs", symbol: "film.stack", count: nil, chosen: false) {
+                        action = .jobs
+                    }
+                }
+                Button {
+                    action = .settings
+                } label: {
+                    Label(connectionTitle, systemImage: store.refreshing ? "arrow.triangle.2.circlepath" : "person.crop.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 16)
+            }
+            .padding(10)
+        }
+        .id(surfaceMode)
+        .modifier(PaneColumnBars(title: surfaceMode.rawValue, visible: visible))
+        .background(Theme.side)
+    }
+
+    private var connectionTitle: String {
+        if store.refreshing { return "Refreshing…" }
+        guard let status = store.status else { return "Settings" }
+        switch status.mode {
+        case .unconfigured: return "Connect an Account"
+        case .standalone: return "FreshRSS"
+        case .server: return status.serverOnline ? "Eddy Server" : "Server Offline"
+        }
+    }
+
+    private func sideHeading(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 12, weight: .heavy))
+            .foregroundStyle(Theme.text3)
+            .padding(.horizontal, 10)
+    }
+
+    @ViewBuilder private func galleryActions(_ target: PaneScope, named name: String? = nil) -> some View {
+        if case let .feed(id) = target,
+           let feed = store.feeds.first(where: { $0.id == id }),
+           let folder = feed.category, store.galleryFolders.contains(folder) {
+            Label(name ?? "Shown with \(folder)", systemImage: "folder.fill").disabled(true)
+            if name == nil {
+                Button("Remove Folder from Gallery", systemImage: "folder.badge.minus") {
+                    store.toggleGallery(.folder(folder))
+                }
+            }
+        } else {
+            let included = switch target {
+            case let .feed(id): store.feeds.contains { $0.id == id && $0.gallery }
+            case let .folder(folder): store.galleryFolders.contains(folder)
+            default: false
+            }
+            let title = name ?? (included ? "Remove from Gallery" : "Show in Gallery")
+            Button(title, systemImage: included ? "checkmark.circle.fill" : "plus.circle") {
+                store.toggleGallery(target)
+            }
+        }
+    }
+
+    private func sidebarRow(title: String, symbol: String, sourceID: String? = nil, count: Int?,
+                            chosen: Bool, indent: CGFloat = 0, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                MobileFeedIcon(sourceID: sourceID, size: 18, fallback: symbol)
+                    .font(.system(size: 15, weight: chosen ? .bold : .medium))
+                    .foregroundStyle(chosen ? Theme.accent : Theme.text2)
+                Text(title)
+                    .font(.system(size: 15, weight: chosen ? .bold : .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Theme.text3)
+                }
+            }
+            .padding(.leading, 10 + indent)
+            .padding(.trailing, 10)
+            .frame(minHeight: 44)
+            .background(chosen ? Theme.track : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(count.map { String($0) } ?? ""))
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    private func collectionColumn(visible: Bool = true) -> some View {
+        Group {
+            if surfaceMode == .gallery {
+                MobileGallery(engine: store.engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
+                              rowHeight: galleryHeight, revision: store.revision, changed: store.changed)
+            } else if surfaceMode == .library || scope.isCollection || scope == .reading {
+                MobileShelf(engine: store.engine, volumes: store.shelf(browsing),
+                            covers: surfaceMode == .library && browsing.layout == .covers,
+                            selectedID: reading?.volumeID ?? reading?.item.sourceId, open: openVolume)
+            } else {
+                MobileArticles(scope: scope, starred: scope == .starred || (scope != .unread && filter == .starred),
+                               unread: scope == .unread || (scope != .starred && filter == .unread),
+                               keep: readHere, selectedID: selectedItemID, open: read,
+                               settings: { action = .settings }, importFile: { showImport = true })
+                    .id(filter)
+            }
+        }
+        .refreshable { await store.refresh() }
+        .id(scope)
+        .id(surfaceMode)
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top > 32
+        } action: { _, moved in
+            withAnimation(.snappy(duration: 0.22)) { scrolled = moved }
+        }
+        .modifier(PaneColumnBars(title: columnTitle, visible: visible, compact: scrolled))
+        .background(Theme.list)
+    }
+
+    // MARK: - Floating controls
+
+    private var modePicker: some View {
+        PanePicker(
+            selection: surfaceMode,
+            options: PaneMode.allCases.map { .init(value: $0, title: $0.rawValue, symbol: $0.symbol) }
+        ) { mode in
+            guard mode != surfaceMode else { return }
+            // The mode switch lives in the sidebar. Keep it open while its rows change.
+            opening?.cancel()
+            reading = nil
+            browsing.switchMode(mode)
+            if place == .reader { place = .list }
+            sidebarOpenWide = true
+            scrolled = false
+        }
+    }
+
+    private var hasListPicker: Bool {
+        surfaceMode != .feeds || (scope != .unread && scope != .starred)
+    }
+
+    @ViewBuilder private var listPicker: some View {
+        if surfaceMode == .gallery {
+            PanePicker(selection: browsing.galleryUnread, options: [
+                .init(value: true, title: "Unread", symbol: "circle.inset.filled"),
+                .init(value: false, title: "All Media", symbol: "square.grid.2x2")
+            ]) { browsing.galleryUnread = $0 }
+        } else if scope == .reading {
+            PanePicker(selection: browsing.readingScope, options: [
+                .init(value: .all, title: "All", symbol: "line.3.horizontal"),
+                .init(value: .subscriptions, title: "Subscriptions", symbol: "dot.radiowaves.up.forward"),
+                .init(value: .collection, title: "Collection", symbol: "books.vertical")
+            ]) { browsing.readingScope = $0 }
+        } else if surfaceMode == .library {
+            PanePicker(selection: browsing.layout, options: [
+                .init(value: .covers, title: "Covers", symbol: "square.grid.2x2"),
+                .init(value: .list, title: "List", symbol: "list.bullet")
+            ]) { browsing.layout = $0 }
+        } else if scope.isCollection {
+            PanePicker(selection: browsing.sort, options: [
+                .init(value: .recent, title: "Recently Added", symbol: "clock"),
+                .init(value: .title, title: "Title", symbol: "textformat.abc"),
+                .init(value: .progress, title: "Progress", symbol: "chart.bar")
+            ]) { browsing.sort = $0 }
+        } else if hasListPicker {
+            PanePicker(
+                selection: filter,
+                options: ListFilter.allCases.map { .init(value: $0, title: $0.rawValue, symbol: $0.symbol) }
+            ) { filter = $0 }
+        }
+    }
+
+    @ViewBuilder private var trailingAction: some View {
+        if surfaceMode == .gallery {
+            Menu {
+                Picker("Thumbnail Size", selection: $galleryHeight) {
+                    Text("Small").tag(CGFloat(100))
+                    Text("Medium").tag(CGFloat(154))
+                    Text("Large").tag(CGFloat(238))
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label("Thumbnail Size", systemImage: "square.grid.3x3")
+            }
+        } else {
+            addMenu
+        }
+    }
+
+    private var settingsButton: some View {
+        Button("Settings", systemImage: "gearshape") { action = .settings }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("Web URL", systemImage: "link") { action = .web }
+            Button("Import EPUB or PDF", systemImage: "doc.badge.plus") { showImport = true }
+            Button("RSS Feed", systemImage: "dot.radiowaves.up.forward") { action = .feed }
+            Button("Video", systemImage: "play.rectangle") { action = .video }
+            Button("Video2Book Jobs", systemImage: "film.stack") { action = .jobs }
+        } label: {
+            Label("Add", systemImage: "plus")
+        }
+    }
+
+    private func compactDock(side: CGFloat) -> some View {
+        let size = Theme.paneControlSize
+        return PaneDock(side: side) { progress in
+            GeometryReader { bounds in
+                let fullWidth = max(0, bounds.size.width - 2 * (size + 10))
+                let modeWidth = min(210, fullWidth)
+                let pickerWidth = hasListPicker ? fullWidth + (modeWidth - fullWidth) * progress : modeWidth * progress
+                ZStack {
+                    // Stop before the system substitutes its default font for a sub-point symbol.
+                    if progress < 0.94 {
+                        Button("Sidebar", systemImage: "sidebar.left") {
+                            guard place == .list else { return }
+                            withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
+                        }
+                        .paneButton(scale: 1 - progress)
+                        .frame(width: size, height: size)
+                        .accessibilityHidden(place != .list)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    // Keep one continuous glass surface as the segment count changes.
+                    if pickerWidth > 0 {
+                        dockContents(at: progress) {
+                            listPicker
+                        } sidebar: {
+                            modePicker
+                        }
+                        .frame(width: pickerWidth, height: hasListPicker ? size : size * progress)
+                        .paneGlass()
+                    }
+
+                    dockContents(at: progress) {
+                        trailingAction
+                    } sidebar: {
+                        settingsButton
+                    }
+                    .buttonStyle(DockIconButtonStyle())
+                    .paneGlass(interactive: true)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .frame(height: size)
+            }
+        }
+    }
+
+    // Only mount both sets of controls during the brief overlap. An invisible
+    // segmented control or menu can otherwise still intercept accessibility hits.
+    private func dockContents<List: View, Sidebar: View>(
+        at progress: CGFloat, @ViewBuilder list: () -> List, @ViewBuilder sidebar: () -> Sidebar
+    ) -> some View {
+        let listOpacity = 1 - progress * 1.8
+        let sidebarOpacity = 1 - (1 - progress) * 1.8
+        return ZStack {
+            if listOpacity > 0 {
+                list().opacity(listOpacity).accessibilityHidden(place != .list)
+            }
+            if sidebarOpacity > 0 {
+                sidebar().opacity(sidebarOpacity).accessibilityHidden(place != .sidebar)
+            }
+        }
+    }
+
+    // On iPad both sets of controls can be visible at once.
+    private var sidebarDock: some View {
+        PaneDock { _ in
+            HStack(spacing: 12) {
+                modePicker.frame(maxWidth: 210).paneGlass()
+                settingsButton.paneButton()
+            }
+        }
+    }
+
+    private func listDock(onSidebar: (() -> Void)? = nil) -> some View {
+        PaneDock { _ in
+            HStack(spacing: 10) {
+                if let onSidebar {
+                    Button("Sidebar", systemImage: "sidebar.left", action: onSidebar).paneButton()
+                } else {
+                    Color.clear.frame(width: Theme.paneControlSize)
+                }
+                if hasListPicker {
+                    listPicker.paneGlass()
+                } else {
+                    Spacer(minLength: 0)
+                }
+                trailingAction.paneButton()
+            }
+        }
+    }
+
+    private var columnTitle: String {
+        if scope == .all {
+            switch surfaceMode {
+            case .library: return "Library"
+            case .gallery: return browsing.galleryUnread ? "Unread Media" : "Gallery"
+            case .feeds: return filter == .all ? "All Articles" : filter.rawValue
+            }
+        }
+        return scope.title(in: surfaceMode, sources: store.sourcesByID)
+    }
+
+    private func choose(_ next: PaneScope) {
+        guard next != scope else { return }
+        browsing.choose(next, sources: store.feeds)
+        opening?.cancel()
+        reading = nil
+        if place == .reader { place = .list }
+        scrolled = false
+    }
+
+    private func openVolume(_ volume: MobileVolume) {
+        opening?.cancel()
+        opening = Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) { [engine = store.engine, lastItemID] in
+                    try MobileReading.open(volume, current: lastItemID, engine: engine)
+                }.value
+                guard !Task.isCancelled else { return }
+                guard let result else {
+                    store.message = "There’s nothing to read here yet. Pull down to refresh."
+                    return
+                }
+                if surfaceMode == .library, let source = volume.source {
+                    browsing.openedPeriodical(source.id)
+                }
+                read(result)
+            } catch {
+                if !Task.isCancelled { store.message = "Couldn’t open this title." }
+            }
+        }
+    }
+
+    private func navigate(_ id: String) {
+        guard var next = reading, let item = next.contents.first(where: { $0.id == id }) else { return }
+        // The directory is a snapshot. A previous visit may have changed this item.
+        next.item = (try? store.engine.item(id: id)) ?? item
+        read(next)
+    }
+
+    private func read(_ next: MobileReading) {
+        if surfaceMode == .feeds && (filter == .unread || scope == .unread) {
+            readHere.insert(next.item.id)
+        }
+        lastItemID = next.item.id
+        reading = next
+        withAnimation(.snappy(duration: 0.26)) { place = .reader }
+    }
+
+    private func importDocument(_ url: URL) {
+        importing = true
+        Task {
+            let access = url.startAccessingSecurityScopedResource()
+            defer {
+                if access { url.stopAccessingSecurityScopedResource() }
+                importing = false
+            }
+            do {
+                let result = try await store.engine.importFile(path: url.path)
+                openSaved(result.itemId)
+            } catch { store.message = "Couldn’t import this file. Check that it is a readable EPUB or PDF." }
+        }
+    }
+
+    private func openSaved(_ id: String) {
+        Task {
+            await store.reload()
+            guard let item = try? store.engine.item(id: id) else {
+                store.message = "This item is not available yet. Refresh your library and try again."
+                return
+            }
+            let volume = store.volumes.first { $0.id == (item.seriesId ?? item.id) }
+            choose(volume?.entry?.kind.scope ?? .saved)
+            place = .list
+            if let volume {
+                lastItemID = id
+                openVolume(volume)
+            } else {
+                read(MobileReading(item: item, contents: [item]))
+            }
+        }
+    }
+}

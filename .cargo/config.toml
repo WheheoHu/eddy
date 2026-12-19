@@ -6,3 +6,5 @@
 [env]
 PDFIUM_STATIC_LIB_PATH_aarch64_apple_darwin = { value = "build/pdfium/macos/release/lib", relative = true }
 PDFIUM_STATIC_LIB_PATH_x86_64_apple_darwin = { value = "build/pdfium/macos/release/lib", relative = true }
+PDFIUM_STATIC_LIB_PATH_aarch64_apple_ios = { value = "build/pdfium/ios/arm64-device", relative = true }
+PDFIUM_STATIC_LIB_PATH_aarch64_apple_ios_sim = { value = "build/pdfium/ios/arm64-simulator", relative = true }

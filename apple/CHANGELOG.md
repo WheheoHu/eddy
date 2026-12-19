@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- iPhone and iPad development preview with Feeds, Library and Gallery, shared reading positions and stars, EPUB and PDF import, web saving, FreshRSS, optional Eddy server pairing and server video jobs.
+- On iPhone and iPad, a glass control grows as you pull past an article or chapter and expands to show when to release or when you've reached the start or end.
+- In Gallery on iPhone and iPad, swipe right from the left edge to shrink the current post back into its thumbnail. A short swipe springs back to the same full-screen photo.
+- In the iPhone and iPad reader, pull past an article or chapter to slide the next one up or the previous one down. With Reduce Motion on, the text fades between items.
+- The mobile reader defaults to a serif typeface and [LXGW WenKai Lite](https://github.com/lxgw/LxgwWenKai-Lite) for Chinese. Typography now previews separate Latin and Chinese font choices, three weights, letter and paragraph spacing, and spacing between Chinese and Latin text.
+- On iPhone and iPad, collapse subscription folders in Feeds and Eddy remembers them. Long-press a subscription, article or periodical to change its source’s Full Text rule.
+- In mobile Settings, choose System, Light or Dark for the reader. Its progress ring turns into a green check at the end and turns back as you scroll up.
+- Configure translation and summary providers separately in mobile Settings or from the reader. Read bilingual or translated text, continue interrupted translations, and open or regenerate a summary from the bottom controls. Saved results remain available offline.
 - AI Summary: adds a Regenerate button in the summary header (and "Regenerate Summary" in the Command Palette) that keeps the existing summary visible while regenerating and preserves it if the retry fails. Both the Summary panel and exported PDF summary cards now render inline and display LaTeX formulas natively.
 - Translation: adds Retranslate in the Language menu, compact More menu, and Command Palette, plus a Retry button alongside Continue on the "Translation stopped" banner, covering both reflowed articles and in-place web / linked page translations.
 - Library: adds the Full Text submenu to subscription context menus, matching Three-Pane's sidebar.
@@ -105,6 +113,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On iPhone and iPad, subscription icons now appear in the sidebar, article rows and Library lists. Eddy falls back to a feed symbol when a site has no icon.
+- Images in articles and EPUB chapters on iPhone and iPad now appear in place of empty gaps, even when their dimensions are missing.
 - Opening an item without a web URL (such as an imported EPUB chapter) whose text could not be loaded no longer spins indefinitely: the reader now shows an unavailable state with a Retry button, or prompts to update Eddy when the item requires a newer document schema. Settings → About now displays the document schema version, and Settings → Accounts and the sidebar status footer notify you when the paired `eddy-server` and this Mac use different document schemas.
 - Subscriptions set to Full Text → Always from the context menu now reliably save their rule and trigger full-text fetching when opening articles (as well as immediately for an article already open from that feed).
 - Math formulas containing Unicode Greek letters or math symbols (such as `$α_g$`, `$α_b = 0$`) now render properly via SwiftMath instead of dropping non-ASCII symbols.

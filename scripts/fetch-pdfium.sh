@@ -10,7 +10,7 @@
 # runtime: copy build/pdfium/windows/release/lib/x64/pdfium.dll there (the
 # import library in the archive is not needed).
 #
-# Usage: scripts/fetch-pdfium.sh [macos|windows]
+# Usage: scripts/fetch-pdfium.sh [macos|ios|windows]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,6 +18,7 @@ PLATFORM="${1:-macos}"
 RELEASE="8046d"
 
 case "$PLATFORM" in
+  ios) SHA256="311714974d8c3f2338eebfdf527565ef7c40043c7386207106f3efd1c15708eb" ;;
   macos) SHA256="1f718f8aeee279c8021de5d61ea9a604613fbfa2d83d79172d9086d711778554" ;;
   windows) SHA256="14d4a3e2bb90b6346877a26aeaac412401f16c5210d890f4f5819ec82903cc56" ;;
   *) echo "unknown platform: $PLATFORM" >&2; exit 1 ;;
@@ -25,12 +26,17 @@ esac
 
 DEST="$ROOT/build/pdfium/$PLATFORM"
 case "$PLATFORM" in
+  ios) LIB="$DEST/arm64-device/libpdfium.a" ;;
   macos) LIB="$DEST/release/lib/libpdfium.a" ;;
   windows) LIB="$DEST/release/lib/x64/pdfium.dll" ;;
 esac
 STAMP="$DEST/.release"
 
-if [[ -f "$LIB" && -f "$STAMP" && "$(cat "$STAMP")" == "$RELEASE" ]]; then
+has_library() {
+  [[ -f "$LIB" ]] && { [[ "$PLATFORM" != ios ]] || [[ -f "$DEST/arm64-simulator/libpdfium.a" ]]; }
+}
+
+if has_library && [[ -f "$STAMP" && "$(cat "$STAMP")" == "$RELEASE" ]]; then
   echo "pdfium $RELEASE ($PLATFORM) already at $DEST"
   exit 0
 fi
@@ -109,7 +115,15 @@ checksum_ok || {
 rm -rf "$DEST"
 mkdir -p "$DEST"
 unpack_zip
-if [[ ! -f "$LIB" ]]; then
+# rustc needs ar archives, not the universal Mach-O containers in device/
+# and simulator/. The same release includes both individual arm64 slices.
+if [[ "$PLATFORM" == ios ]]; then
+  for slice in arm64-device arm64-simulator; do
+    mkdir -p "$DEST/$slice"
+    cp "$DEST/release/lib/libpdfium_$slice.a" "$DEST/$slice/libpdfium.a"
+  done
+fi
+if ! has_library; then
   echo "expected $LIB after unpacking $ZIP" >&2
   exit 1
 fi

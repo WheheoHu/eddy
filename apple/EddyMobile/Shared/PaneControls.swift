@@ -1,0 +1,136 @@
+import SwiftUI
+import UIKit
+
+struct DockIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 19, weight: .medium))
+            .frame(width: Theme.paneControlSize, height: Theme.paneControlSize)
+            .contentShape(Circle())
+    }
+}
+
+struct PaneDock<Content: View>: View, Animatable {
+    @Environment(\.paneInsets) private var insets
+    var side: CGFloat = 0
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    // Interpolate progress itself so taps and snap-back use the same handoff as a drag.
+    var animatableData: CGFloat {
+        get { side }
+        set { side = newValue }
+    }
+
+    var body: some View {
+        PaneControls { content(min(1, max(0, side))) }
+            .labelStyle(.iconOnly)
+            .frame(maxWidth: 432)
+            .frame(height: Theme.paneControlSize)
+            .padding(.horizontal, 12)
+            .padding(.bottom, insets.bottom + 6)
+    }
+}
+
+struct PaneColumnBars: ViewModifier {
+    @Environment(\.paneInsets) private var insets
+    let title: String
+    let visible: Bool
+    var compact = false
+
+    func body(content: Content) -> some View {
+        content
+            .paneBar(edge: .top) {
+                Text(title)
+                    .font(.system(size: compact ? 19 : 28, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .accessibilityHidden(!visible)
+                    .padding(.top, insets.top + 6)
+                    .padding(.bottom, 4)
+            }
+            // Reserve the same scroll clearance with a shared or per-column dock.
+            .paneBar(edge: .bottom) {
+                Color.clear.frame(height: insets.bottom + Theme.paneControlSize + 12)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+/// Lock to the initial horizontal direction. Vertical scroll, text selection and
+/// zoomed PDF panning stay with their own recognizers.
+struct PaneSwipe: UIGestureRecognizerRepresentable {
+    var leftEdgeOnly = false
+    let update: (CGFloat) -> Void
+    let finish: (_ distance: CGFloat, _ commit: Bool) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(leftEdgeOnly: leftEdgeOnly)
+    }
+
+    static func commits(distance: CGFloat, velocity: CGFloat) -> Bool {
+        let flick = abs(distance) > 44 && abs(velocity) > 550 && distance * velocity > 0
+        let reversing = abs(velocity) > 110 && distance * velocity < 0
+        return !reversing && (abs(distance) > 80 || flick)
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let dx = pan.translation(in: nil).x
+        let distance = context.coordinator.right ? max(dx, 0) : min(dx, 0)
+        switch pan.state {
+        case .began, .changed: update(distance)
+        case .ended: finish(distance, Self.commits(distance: distance, velocity: pan.velocity(in: nil).x))
+        case .cancelled, .failed: finish(0, false)
+        default: break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let leftEdgeOnly: Bool
+        var right = true
+
+        init(leftEdgeOnly: Bool) { self.leftEdgeOnly = leftEdgeOnly }
+
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let pan = gesture as? UIPanGestureRecognizer else { return false }
+            let speed = pan.velocity(in: nil)
+            right = speed.x > 0
+            return (!leftEdgeOnly || right) && abs(speed.x) > abs(speed.y) * 1.4
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Gallery reserves this strip before the album's pager starts
+            // tracking. A short drag must leave the current photo in place.
+            if leftEdgeOnly {
+                guard let window = touch.window else { return false }
+                return touch.location(in: window).x <= window.bounds.minX + 24
+            }
+            var view = touch.view
+            while let node = view {
+                if node is UISegmentedControl { return false }
+                if let text = node as? UITextView, text.selectedRange.length > 0 { return false }
+                if let scroll = node as? UIScrollView, scroll.contentSize.width > scroll.bounds.width + 2 {
+                    return false
+                }
+                view = node.superview
+            }
+            return true
+        }
+
+        // Resolve the axis once. A thumb moving in a shallow arc across a pane
+        // shouldn't also scroll the content or expand the reading tools.
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
+    }
+}

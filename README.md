@@ -2,11 +2,11 @@
 
 Eddy is a local-first personal reader for news feeds, saved web pages, books and PDFs. Subscriptions come from FreshRSS (or any Google Reader-compatible service), anything on the web can be saved for later, and reading progress is remembered the way a book app remembers it.
 
-- **One Rust core, native interfaces.** All business logic lives in a Rust workspace and reaches the UI through UniFFI. macOS (SwiftUI + TextKit 2) comes first; iOS and Android follow.
+- **One Rust core, native interfaces.** All business logic lives in a Rust workspace and reaches the UI through UniFFI. The Mac and [iPhone and iPad](#iphone-and-ipad) clients use SwiftUI and TextKit 2.
 - **Works without a server.** Every client is complete on its own. The optional `eddy-server` adds cross-device sync and search over the full history.
 - **Processing stays on your device.** Full-text extraction, truncation detection, fetch strategies and AI translation, summaries and tagging all run on the client. API keys stay in the system keychain.
 
-Eddy is in early development (0.1.0). The macOS app is the only interface so far, and its UI is English only.
+Eddy is in early development. The iOS and iPadOS client is a development preview. Both native interfaces are in English.
 
 ## Features
 
@@ -24,7 +24,7 @@ Eddy is in early development (0.1.0). The macOS app is the only interface so far
 | Path | Contents |
 | --- | --- |
 | `crates/` | The Rust workspace (see below) |
-| `apple/` | The macOS app (an XcodeGen project) and the `EddyKit` Swift package |
+| `apple/` | The macOS and iOS apps (XcodeGen projects) and the shared `EddyKit` Swift package |
 | `extensions/chrome/` | The "Save to Eddy" Chrome extension |
 | `deploy/` | Dockerfile and compose file for `eddy-server` |
 | `scripts/` | Build and install scripts |
@@ -76,6 +76,30 @@ To try the app without touching your real library, point it at a scratch data di
 ```sh
 open --env EDDY_DATA_DIR=$PWD/build/app-test apple/DerivedData/Build/Products/Debug/Eddy.app
 ```
+
+### iPhone and iPad
+
+On an Apple silicon Mac with Xcode, XcodeGen and Rust installed, build the mobile app from the repository root.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+scripts/build-ios-app.sh
+open apple/EddyMobile.xcodeproj
+```
+
+Choose the EddyMobile scheme and a simulator, then press Run. For a connected device, choose your team under Signing & Capabilities and use a unique bundle identifier if required. To keep signing choices across project regeneration, set `DEVELOPMENT_TEAM` and `EDDY_MOBILE_BUNDLE_ID` in the ignored `apple/Mobile.local.xcconfig`.
+
+The app targets iOS and iPadOS 18 or later. Glass controls use system APIs on version 26 and later. The preview has its own empty library. Use + to import an EPUB or PDF, or open the sidebar settings to pair a server or connect FreshRSS. Video conversion requires a configured Eddy server.
+
+In Feeds, tap the arrow beside a subscription folder to collapse it. Long-press a source, article or Library periodical and choose **Full Text** to set the policy for that subscription. **Use Rules** removes the source override. To switch only the open article, use the reader’s **More** menu.
+
+In **Settings**, choose a reader appearance and configure **Translation** and **Summaries** separately. Each provider needs an API URL, model ID and a key stored in the device keychain. The reader’s **Translate** and **Summary** buttons can also open setup. Generating a new result sends text to the configured provider. Saved translations and summaries can be read offline.
+
+The first build downloads and verifies the three original weights of [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530). The app bundles the fonts for offline reading and includes their [SIL Open Font License](apple/EddyMobile/Fonts/OFL.txt). Open Typography → Font License in the reader to see the copyright notices and license.
+
+The build script generates both arm64 slices and builds for the simulator by default. Use `scripts/build-ios-app.sh debug device` to compile an unsigned device build. Run the script again after changing the Rust interface, adding source files or building for Mac in the same checkout. Each platform’s script regenerates the shared EddyKit binary for its own destinations.
+
+Use Product → Test on a simulator to run the navigation and persistence tests. The tests use temporary libraries and separate keychain services.
 
 ### Windows (Rust core and CLI)
 
