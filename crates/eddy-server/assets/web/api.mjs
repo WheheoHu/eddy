@@ -10,13 +10,22 @@ async function request(method, path, body, options = {}) {
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
-  const res = await fetch("/api/" + path, {
-    method,
-    credentials: "same-origin",
-    headers,
-    keepalive: Boolean(options.keepalive),
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch("/api/" + path, {
+      method,
+      credentials: "same-origin",
+      headers,
+      keepalive: Boolean(options.keepalive),
+      signal: options.signal,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    if (err && err.name !== "AbortError") {
+      err.isNetworkError = true;
+    }
+    throw err;
+  }
   if (res.status === 401 && path !== "pair") {
     throw new UnauthorizedError();
   }
@@ -26,7 +35,9 @@ async function request(method, path, body, options = {}) {
       const data = await res.json();
       if (data && data.error) message = data.error;
     } catch (_) {}
-    throw new Error(message);
+    const err = new Error(message);
+    err.httpStatus = res.status;
+    throw err;
   }
   if (res.status === 204 || res.status === 202) return null;
   return res.json();
@@ -53,8 +64,8 @@ export function rpc(cmd, args) {
   return request("POST", "rpc", payload);
 }
 
-export function getReader(id) {
-  return request("GET", "reader/" + encodeURIComponent(id));
+export function getReader(id, options = {}) {
+  return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
 export function setFullText(id, on) {
@@ -236,8 +247,25 @@ export class LiveSocket {
     }
   }
 
+  reconnectNow() {
+    if (this.closed) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.delay = 1000;
+    this.connect();
+  }
+
   connect() {
     if (this.closed) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      this.onStatus?.("offline");
+      return;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
     this.ws = ws;
@@ -266,13 +294,15 @@ export class LiveSocket {
       if (this.closed) return;
       this.onStatus?.("offline");
       // Check if we were revoked so we drop back to pairing instead of looping.
-      try {
-        await getSession();
-      } catch (err) {
-        if (err instanceof UnauthorizedError) {
-          this.stop();
-          this.onUnauthorized?.();
-          return;
+      if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        try {
+          await getSession();
+        } catch (err) {
+          if (err instanceof UnauthorizedError) {
+            this.stop();
+            this.onUnauthorized?.();
+            return;
+          }
         }
       }
       const wait = this.delay;

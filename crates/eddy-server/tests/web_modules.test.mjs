@@ -36,6 +36,21 @@ import {
   refreshCollectionOrder,
 } from "../assets/web/reading.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
+import {
+  applyOpToBundle,
+  applyOpToItem,
+  coalesceQueueOp,
+  extractBundleImageUrls,
+  formatBytes,
+  isNetworkError,
+  mergeResumePoints,
+  parseReadingState,
+  resolveRestoredSeriesChapter,
+  searchCachedItems,
+  selectionKey,
+  serializeReadingState,
+} from "../assets/web/offline.mjs";
+import { isStandalonePwa } from "../assets/web/pwa.mjs";
 
 function assert(cond, msg) {
   if (!cond) throw new Error("Assertion failed: " + msg);
@@ -664,6 +679,165 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
     html.includes('data-orig-src="https://example.com/pic.png"'),
     "image carries sanitized data-orig-src"
   );
+}
+
+// 10. Offline helpers, queue coalescing, state restore, series follow & offline search
+{
+  // isNetworkError classification
+  assertEq(isNetworkError(new TypeError("Failed to fetch")), true, "TypeError is network error");
+  assertEq(
+    isNetworkError(Object.assign(new Error("Offline"), { isNetworkError: true })),
+    true,
+    "tagged network error"
+  );
+  assertEq(
+    isNetworkError(Object.assign(new Error("Unauthorized"), { name: "UnauthorizedError" })),
+    false,
+    "UnauthorizedError is not network error"
+  );
+  assertEq(
+    isNetworkError(Object.assign(new Error("Aborted"), { name: "AbortError" })),
+    false,
+    "AbortError is not network error"
+  );
+  assertEq(
+    isNetworkError(Object.assign(new Error("Not found"), { httpStatus: 404 })),
+    false,
+    "HTTP 404 is not network error"
+  );
+
+  // selectionKey stability
+  assertEq(selectionKey({ type: "smart", smart: "unread" }, "all"), "smart:unread|all", "smart key");
+  assertEq(selectionKey({ type: "feed", feed: "f-42", title: "Blog" }, "unread"), "feed:f-42|unread", "feed key");
+  assertEq(selectionKey({ type: "saved" }, "all"), "saved|all", "saved key");
+  assertEq(selectionKey({ type: "kind", kind: "book" }, "all"), "kind:book|all", "kind key");
+
+  // Queue coalescing: progress supersedes progress (preserving force), read/unread & star/unstar independent
+  let q = [];
+  q = coalesceQueueOp(q, { type: "progress", itemId: "a", payload: { block_id: "b1", offset: 5, force: true } });
+  q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "read" });
+  q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "star" });
+  q = coalesceQueueOp(q, { type: "progress", itemId: "a", payload: { block_id: "b4", offset: 12, force: false } });
+  q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "unread" });
+  assertEq(q.length, 3, "coalesced queue keeps 1 star, 1 progress, 1 unread");
+  assertEq(q[0].mark, "star", "star op retained");
+  assertEq(q[1].type, "progress", "latest progress retained");
+  assertEq(q[1].payload.block_id, "b4", "latest progress block");
+  assertEq(q[1].payload.force, true, "force flag preserved across coalesced progress");
+  assertEq(q[2].mark, "unread", "unread supersedes read");
+
+  // Optimistic item & bundle updates
+  const item = { id: "a", read: false, starred: false, finished: false, progress: 0 };
+  const starred = applyOpToItem(item, { type: "mark", itemId: "a", mark: "star" });
+  assertEq(starred.starred, true, "applyOpToItem star");
+  const doneItem = applyOpToItem(starred, {
+    type: "progress",
+    itemId: "a",
+    payload: { block_id: "b9", offset: 0, at_end: true },
+    createdAt: 5000,
+  });
+  assertEq(doneItem.finished, true, "at_end marks finished");
+  assertEq(doneItem.read, true, "at_end marks read");
+  assertEq(doneItem.progress, 1, "at_end sets progress 1");
+
+  const bundle = {
+    item: { id: "c1", read: false, progress: 0, url: "https://example.com/ch1", kind: "feed", feed_id: "f1" },
+    resume: null,
+    series: { id: "s1", chapters: [{ id: "c1", finished: false, progress: 0 }] },
+    document: {
+      blocks: [
+        { id: "i1", kind: { type: "image", src: "https://cdn.example/1.png" } },
+        { id: "i2", kind: { type: "image", src: "https://cdn.example/1.png" } },
+        { id: "m1", kind: { type: "media", src: "https://cdn.example/v.mp4", poster: "https://cdn.example/p.jpg" } },
+      ],
+    },
+  };
+  const updatedBundle = applyOpToBundle(bundle, {
+    type: "progress",
+    itemId: "c1",
+    payload: { block_id: "p3", offset: 42, at_end: false, progression: 0.4 },
+    createdAt: 9000,
+  });
+  assertEq(updatedBundle.resume.block_id, "p3", "bundle resume block updated");
+  assertEq(updatedBundle.resume.offset, 42, "bundle resume offset updated");
+  assertEq(updatedBundle.resume.updated_at, 9000, "bundle resume timestamp updated");
+
+  // mergeResumePoints prefers newer timestamp
+  assertEq(
+    mergeResumePoints({ block_id: "s", updated_at: 2000 }, { block_id: "l", updated_at: 3000 }).block_id,
+    "l",
+    "local newer resume wins"
+  );
+  assertEq(
+    mergeResumePoints({ block_id: "s", updated_at: 4000 }, { block_id: "l", updated_at: 3000 }).block_id,
+    "s",
+    "server newer resume wins"
+  );
+
+  // extractBundleImageUrls deduplicates images, posters & feed icon
+  const mediaUrls = extractBundleImageUrls(bundle);
+  assertEq(mediaUrls.length, 3, "extracts feed icon + unique image + media poster");
+  assertEq(mediaUrls[0], "/api/feeds/f1/icon", "includes feed icon");
+  assert(mediaUrls[1].includes("/api/image?u=https%3A%2F%2Fcdn.example%2F1.png"), "includes proxied image");
+  assert(mediaUrls[2].includes("/api/image?u=https%3A%2F%2Fcdn.example%2Fp.jpg"), "includes proxied poster");
+
+  // Last reading state round-trip & sanitization
+  const encoded = serializeReadingState({
+    selection: { type: "feed", feed: "f-9", title: "Rust Blog" },
+    listFilter: "unread",
+    activeItemId: "item-123",
+    activeEntryId: "entry-9",
+    seriesId: "series-7",
+    place: "reader",
+    pdfMode: "text",
+    savedAt: 123456,
+  });
+  const parsed = parseReadingState(encoded);
+  assertEq(parsed.selection.type, "feed", "restored selection type");
+  assertEq(parsed.selection.feed, "f-9", "restored feed id");
+  assertEq(parsed.listFilter, "unread", "restored filter");
+  assertEq(parsed.activeItemId, "item-123", "restored activeItemId");
+  assertEq(parsed.seriesId, "series-7", "restored seriesId");
+  assertEq(parsed.place, "reader", "restored mobile place");
+  assertEq(parsed.pdfMode, "text", "restored pdfMode");
+  assertEq(parseReadingState("{bad json"), null, "corrupt reading state returns null");
+  assertEq(
+    parseReadingState(JSON.stringify({ selection: { type: "bogus" }, listFilter: "x", place: "z" })).selection.smart,
+    "all",
+    "invalid selection falls back to smart:all"
+  );
+
+  // Series chapter follow from another device
+  const followed = resolveRestoredSeriesChapter({
+    savedItemId: "ch3",
+    savedAt: 1000,
+    collectionEntry: { next_item_id: "ch5", last_read_at: 2000 },
+  });
+  assertEq(followed.itemId, "ch5", "follows newer chapter from another device");
+  assertEq(followed.followedOtherDevice, true, "flags followedOtherDevice");
+  const kept = resolveRestoredSeriesChapter({
+    savedItemId: "ch3",
+    savedAt: 3000,
+    collectionEntry: { next_item_id: "ch5", last_read_at: 2000 },
+  });
+  assertEq(kept.itemId, "ch3", "keeps local chapter when local save is newer");
+  assertEq(kept.followedOtherDevice, false, "not followed when local is newer");
+
+  // Offline search across cached items
+  const hits = searchCachedItems("rust async", [
+    { id: "1", title: "Async Rust in Depth", author: "Alice", published_at: 100 },
+    { id: "2", title: "Cooking Pasta", author: "Bob", published_at: 500 },
+    { id: "3", title: "Rust Book", excerpt: "Covers async IO", published_at: 300 },
+  ]);
+  assertEq(hits.length, 2, "offline search matches multi-token");
+  assertEq(hits[0].item.id, "3", "offline search sorted by recency");
+  assertEq(hits[1].item.id, "1", "second hit");
+
+  // formatBytes & isStandalonePwa
+  assertEq(formatBytes(0), "0 B", "format 0 B");
+  assertEq(formatBytes(2048), "2.0 KB", "format KB");
+  assertEq(formatBytes(5 * 1024 * 1024), "5.0 MB", "format MB");
+  assertEq(isStandalonePwa(), false, "non-browser standalone check returns false");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");
