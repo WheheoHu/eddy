@@ -236,6 +236,7 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     let csp = page.headers()["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self'"));
+    assert!(csp.contains("font-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Pair This Browser"));
@@ -244,7 +245,7 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
         "index.html must not contain inline style attributes"
     );
 
-    for asset_name in ["app.mjs", "layout.mjs"] {
+    for asset_name in ["app.mjs", "layout.mjs", "reading.mjs"] {
         let asset = browser
             .http
             .get(format!("{}/assets/{asset_name}", server.url))
@@ -260,6 +261,33 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
                 .contains("javascript")
         );
     }
+
+    for subset in ["cjk", "ext"] {
+        let font = browser
+            .http
+            .get(format!("{}/assets/wenkai-1.530-{subset}.woff2", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(font.headers()["content-type"], "font/woff2");
+        assert!(
+            font.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        assert!(font.bytes().await.unwrap().starts_with(b"wOF2"));
+    }
+    let license = browser
+        .http
+        .get(format!("{}/assets/wenkai-OFL.txt", server.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(license.contains("SIL OPEN FONT LICENSE"));
 
     assert_eq!(
         browser.get("session").await.status(),

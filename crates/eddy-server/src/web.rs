@@ -44,6 +44,7 @@ const ASSET_FORMAT: &str = include_str!("../assets/web/format.mjs");
 const ASSET_MATH: &str = include_str!("../assets/web/math.mjs");
 const ASSET_DOC_RENDER: &str = include_str!("../assets/web/doc-render.mjs");
 const ASSET_LAYOUT: &str = include_str!("../assets/web/layout.mjs");
+const ASSET_READING: &str = include_str!("../assets/web/reading.mjs");
 const ASSET_API: &str = include_str!("../assets/web/api.mjs");
 const ASSET_APP: &str = include_str!("../assets/web/app.mjs");
 const ASSET_ICON_32: &[u8] = include_bytes!("../assets/admin/icon-32.png");
@@ -56,7 +57,7 @@ const COOKIE_MAX_AGE: u64 = 180 * 24 * 3600;
 const FREE_ATTEMPTS: u32 = 5;
 const MAX_LOCKOUT: Duration = Duration::from_secs(300);
 
-const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const MEDIA_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /// Tracks consecutive failed web pairing attempts to slow brute-force tries.
@@ -271,16 +272,34 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
             ASSET_DOC_RENDER.as_bytes(),
         ),
         "layout.mjs" => ("text/javascript; charset=utf-8", ASSET_LAYOUT.as_bytes()),
+        "reading.mjs" => ("text/javascript; charset=utf-8", ASSET_READING.as_bytes()),
+        "wenkai-1.530-cjk.woff2" => (
+            "font/woff2",
+            include_bytes!("../assets/web/fonts/wenkai-1.530-cjk.woff2"),
+        ),
+        "wenkai-1.530-ext.woff2" => (
+            "font/woff2",
+            include_bytes!("../assets/web/fonts/wenkai-1.530-ext.woff2"),
+        ),
+        "wenkai-OFL.txt" => (
+            "text/plain; charset=utf-8",
+            include_bytes!("../assets/web/fonts/OFL.txt"),
+        ),
         "api.mjs" => ("text/javascript; charset=utf-8", ASSET_API.as_bytes()),
         "app.mjs" => ("text/javascript; charset=utf-8", ASSET_APP.as_bytes()),
         "icon-32.png" => ("image/png", ASSET_ICON_32),
         "icon-128.png" => ("image/png", ASSET_ICON_128),
         _ => return Err(not_found()),
     };
+    let cache = if content_type == "font/woff2" {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CACHE_CONTROL, cache),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],

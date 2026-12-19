@@ -20,10 +20,21 @@ import {
   computePaneLayout,
   createWheelTracker,
   edgePullTravel,
+  firstVisibleBlock,
   fitTier,
   resolveSwipeTarget,
+  resolveTouchPull,
+  resolveTouchSwipeTarget,
   tierAt,
+  touchPullStatus,
+  touchReaderEdges,
 } from "../assets/web/layout.mjs";
+import {
+  newArticleCount,
+  orderedCollection,
+  readerNeighbors,
+  refreshCollectionOrder,
+} from "../assets/web/reading.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
 
 function assert(cond, msg) {
@@ -312,7 +323,121 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "list", "narrowest reader -> list");
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "sidebar", "narrowest list -> sidebar");
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "left", 100)?.place, "reader", "narrowest list -> reader");
+  const phone = { tier: "narrowest", place: "list", viewportWidth: 390 };
+  for (const start of [0, 2, 21, 22, 195]) {
+    const swipe = resolveTouchSwipeTarget(phone, "right", start);
+    assertEq(swipe?.place, "sidebar", `list opens sidebar from x=${start}`);
+    assertEq(swipe?.commit, 72, "edge and center use the same touch threshold");
+  }
+  const reading = { ...phone, place: "reader", canRead: true };
+  assertEq(resolveTouchSwipeTarget(reading, "right", 2), null, "reader retains browser back edge");
+  assertEq(resolveTouchSwipeTarget(reading, "right", 120)?.place, "list", "reader still supports in-app return");
+  assertEq(resolveTouchSwipeTarget({ ...phone, canRead: true }, "left", 385), null, "browser forward edge");
+  assertEq(resolveTouchSwipeTarget({ ...phone, tier: "medium" }, "right", 2), null, "tablet retains browser gestures");
   assert(edgePullTravel(1) === 116 && edgePullTravel(2) > 116 && edgePullTravel(2) < 164, "edgePullTravel rubber-band");
+
+  const scroller = { scrollTop: 600, clientHeight: 786, scrollHeight: 1786 };
+  const scrolling = touchReaderEdges(scroller);
+  scroller.scrollTop = 999.5;
+  assertEq(resolveTouchPull(scrolling, 0, -180), null, "scroll into the bottom without skipping ahead");
+  const atEnd = touchReaderEdges(scroller);
+  assertEq(resolveTouchPull(atEnd, 1, -3), "next", "a fresh finger can pull immediately after reaching the end");
+  assertEq(resolveTouchPull(atEnd, 0, 80), null, "scroll back up the article");
+  assertEq(resolveTouchPull(atEnd, 80, -10), null, "a horizontal swipe still returns to the list");
+  scroller.scrollTop = 1016;
+  assertEq(resolveTouchPull(touchReaderEdges(scroller), 0, -50), "next", "overscroll at the bottom");
+  scroller.scrollTop = -8;
+  assertEq(resolveTouchPull(touchReaderEdges(scroller), 0, 50), "previous", "overscroll at the top");
+  const short = touchReaderEdges({ scrollTop: 0, clientHeight: 786, scrollHeight: 786 });
+  assertEq(resolveTouchPull(short, 0, 50), "previous", "short article allows previous");
+  assertEq(resolveTouchPull(short, 0, -50), "next", "short article allows next");
+}
+
+{
+  let reads = 0;
+  const blocks = Array.from({ length: 1024 }, (_, i) => ({
+    getBoundingClientRect() {
+      reads++;
+      return { bottom: 10 * (i + 1) };
+    },
+  }));
+  assertEq(firstVisibleBlock(blocks, 10230), blocks[1023], "page turn locates the final block");
+  assert(reads <= 10, "long articles need only logarithmic layout reads");
+  assertEq(firstVisibleBlock(blocks, 3), blocks[0], "first block partly visible");
+  assertEq(firstVisibleBlock(blocks, 15), blocks[1], "second block partly visible");
+  assertEq(firstVisibleBlock(blocks, 10400), blocks[1023], "footer keeps progress at the end");
+}
+
+// Touch page turns need a distinct hold, even after a long, fast flick.
+{
+  const flick = {};
+  assert(touchPullStatus(flick, 230, 0).holding, "a flick alone cannot confirm");
+  assert(!touchPullStatus(flick, 250, 175).armed, "wait for the full hold");
+  assert(touchPullStatus(flick, 265, 180).armed, "continued outward travel does not restart the hold");
+  assert(!touchPullStatus(flick, 236, 360).armed, "retracting on release cancels");
+  assert(!touchPullStatus(flick, 270, 800).armed, "a canceled drag cannot re-arm");
+  const pull = {};
+  assert(!touchPullStatus(pull, 110, 0).holding, "short pull");
+  assert(!touchPullStatus(pull, 110, 500).armed, "short pull held too long");
+  assert(touchPullStatus(pull, 132, 501).holding, "hold starts at threshold");
+  assert(touchPullStatus(pull, 132, 681).armed, "hold complete");
+  assert(!touchPullStatus(pull, 125, 700).armed, "release below threshold");
+
+  const continuous = {};
+  let previous = 0;
+  for (let ms = 0; ms <= 360; ms += 20) {
+    const status = touchPullStatus(continuous, 130 + ms * 0.3, ms);
+    assert(status.fillProgress >= previous, "progress never jumps back while pulling farther");
+    assertEq(status.armed, ms >= 180, "confirm once after 180 ms of continuous pulling");
+    previous = status.fillProgress;
+  }
+  assertEq(previous, 1, "confirmed progress stays full");
+  const jitter = {};
+  touchPullStatus(jitter, 130, 0);
+  assert(touchPullStatus(jitter, 128, 90).fillProgress > 0.7, "slight drift does not reset progress");
+  assert(touchPullStatus(jitter, 131, 180).armed, "small finger motion keeps the original clock");
+  assert(touchPullStatus(jitter, 119, 190).cancelled, "reversing the pull cancels it");
+}
+
+// Follow the visible order, including book boundaries and read-date resorting.
+{
+  const entries = [
+    { id: "note", kind: "web_page", title: "B", added_at: 50 },
+    { id: "site", kind: "web_page", title: "A", url: "https://example.org/post", added_at: 60 },
+    { id: "empty", series_id: "empty", kind: "book", title: "No chapters", added_at: 10 },
+    { id: "book", series_id: "book", kind: "book", title: "Vol 1", next_item_id: "c2", added_at: 20 },
+    { id: "pdf", kind: "pdf", title: "PDF", added_at: 70 },
+  ];
+  const collection = orderedCollection(entries, "read", true);
+  assertEq(collection.map(row => row.id).join(), "book,empty,pdf,site,note", "group order");
+  const pages = orderedCollection(entries.slice(0, 2), "title", false);
+  const next = (id, rows = collection, series = null) => readerNeighbors({ item: { id }, series }, { collection: rows });
+  assertEq(next("site", pages).prev, null, "category boundary");
+  assertEq(next("site", pages).next.id, "note", "next in sorted category");
+  assertEq(next("pdf").prev.id, "c2", "resume previous book, skipping an empty series");
+  assertEq(next("pdf").prev.entryId, "book", "highlight series in the list");
+  assertEq(next("pdf").next.source, "example.org", "source falls back to site");
+  const series = { id: "book", title: "Vol 1", chapters: [{ id: "c1" }, { id: "c2" }] };
+  assertEq(next("c1", collection, series).next.source, "Vol 1", "chapter source");
+  assertEq(next("c2", collection, series).next.id, "pdf", "continue after last chapter");
+  assertEq(next("c2", collection, series).prev.id, "c1", "within book");
+  const fresh = refreshCollectionOrder(collection, [entries[0], entries[1], { ...entries[3], next_item_id: "c1" }]);
+  assertEq(next("site", fresh).prev.id, "c1", "preserve order but update resume ID and skip deletions");
+  const list = { items: [{ id: "x" }, { id: "y", feed: "Daily", url: "https://example.org" }], total: 3 };
+  assertEq(readerNeighbors({ item: list.items[0] }, list).next.source, "Daily", "source prefers feed");
+  assert(readerNeighbors({ item: list.items[1] }, list).hasMore, "page boundary");
+}
+
+{
+  const first = { id: "feed", total: 3, latest_published_at: 10, unread: 2 };
+  const second = { ...first, id: "second" };
+  const added = { ...first, total: 5, latest_published_at: 20 };
+  assertEq(newArticleCount([], [first]), 0, "no notification on sign-in");
+  assertEq(newArticleCount([first], [{ ...first, unread: 3 }]), 0, "read receipts");
+  assertEq(newArticleCount([first], [{ ...first, total: 4 }], true), 0, "backfill");
+  assertEq(newArticleCount([first], [{ ...first, total: 4 }]), 1, "new article with same publication date");
+  assertEq(newArticleCount([first, second], [added, { ...second, total: 4, latest_published_at: 13 }]), 3, "library-wide refresh");
+  assertEq(newArticleCount([added], [added]), 0, "no duplicate on socket echo");
 }
 
 // 9. Trackpad wheel classifier, momentum absorption & vertical edge pull

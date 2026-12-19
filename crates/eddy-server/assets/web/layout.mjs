@@ -14,6 +14,8 @@ export const SWIPE_COMMIT = 90;
 export const TOUCH_SWIPE_COMMIT = 72;
 export const PULL_THRESHOLD = 180;
 export const TOUCH_PULL_THRESHOLD = 130;
+const TOUCH_HOLD_MS = 180;
+const TOUCH_PULL_SLOP = 4;
 export const SWIPE_IDLE_MS = 140;
 export const PULL_IDLE_MS = 480;
 export const SINK_DEPTH = 0.06;
@@ -444,6 +446,68 @@ export function resolveSwipeTarget(params, fingers, pointerX = 0) {
     }
   }
   return null;
+}
+
+// The list has no earlier history entry on a phone. Its left edge belongs
+// to the sidebar. Leave the other edges available to browser navigation.
+export function resolveTouchSwipeTarget(params, fingers, startX) {
+  const fromList = params.tier === "narrowest" && params.place === "list";
+  if (startX < 22 && !(fromList && fingers === "right")) return null;
+  if (startX > params.viewportWidth - 22) return null;
+  const target = resolveSwipeTarget(params, fingers, startX);
+  return target && { ...target, commit: TOUCH_SWIPE_COMMIT };
+}
+
+// A fresh finger contact, unlike a wheel event, cannot be momentum.
+// Snapshot the edges at touchstart so scrolling into an edge never turns
+// the page on that same drag. Allow for rounding and Safari overscroll.
+export function touchReaderEdges({ scrollTop, scrollHeight, clientHeight }) {
+  return {
+    top: scrollTop <= 2,
+    bottom: scrollHeight - clientHeight - scrollTop <= 2,
+  };
+}
+
+export function resolveTouchPull(edges, dx, dy) {
+  if (!edges || Math.abs(dx) > Math.abs(dy)) return null;
+  if (dy < 0 && edges.bottom) return "next";
+  if (dy > 0 && edges.top) return "previous";
+  return null;
+}
+
+// Distance fills the first 70%. Once across the threshold, continuing
+// outward keeps the same clock running for the remaining 30%.
+export function touchPullStatus(pull, distance, now) {
+  pull.peak = Math.max(pull.peak || 0, distance);
+  const crossed = pull.peak >= TOUCH_PULL_THRESHOLD;
+  // Ignore small finger movements near the threshold. A deliberate
+  // reversal cancels this contact, even if the finger moves out again.
+  if (pull.peak - distance >= RETRACT_CANCEL_PX ||
+      (crossed && distance < TOUCH_PULL_THRESHOLD - TOUCH_PULL_SLOP)) {
+    pull.retracted = true;
+  }
+  if (pull.retracted) {
+    return { holding: false, armed: false, cancelled: true, fillProgress: 0 };
+  }
+  if (!crossed) {
+    return { holding: false, armed: false, fillProgress: 0.7 * pull.peak / TOUCH_PULL_THRESHOLD };
+  }
+  pull.since ??= now;
+  const fraction = Math.min(1, (now - pull.since) / TOUCH_HOLD_MS);
+  return { holding: fraction < 1, armed: fraction === 1, fillProgress: 0.7 + 0.3 * fraction };
+}
+
+// Reader blocks are laid out in document order. Saving progress on a page
+// turn at the end of a long article shouldn't measure every preceding block.
+export function firstVisibleBlock(blocks, top) {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (blocks[mid].getBoundingClientRect().bottom > top) hi = mid;
+    else lo = mid + 1;
+  }
+  return blocks[lo];
 }
 
 /**
