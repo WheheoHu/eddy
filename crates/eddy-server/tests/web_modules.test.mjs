@@ -26,8 +26,15 @@ import {
   resolveTouchPull,
   resolveTouchSwipeTarget,
   tierAt,
+  touchPullStatus,
   touchReaderEdges,
 } from "../assets/web/layout.mjs";
+import {
+  newArticleCount,
+  orderedCollection,
+  readerNeighbors,
+  refreshCollectionOrder,
+} from "../assets/web/reading.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
 
 function assert(cond, msg) {
@@ -359,6 +366,64 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(firstVisibleBlock(blocks, 3), blocks[0], "first block partly visible");
   assertEq(firstVisibleBlock(blocks, 15), blocks[1], "second block partly visible");
   assertEq(firstVisibleBlock(blocks, 10400), blocks[1023], "footer keeps progress at the end");
+}
+
+// Touch page turns need a distinct hold, even after a long, fast flick.
+{
+  const flick = {};
+  assert(touchPullStatus(flick, 230, 0).holding, "a flick alone cannot confirm");
+  assert(!touchPullStatus(flick, 250, 175).armed, "moving finger is still pulling");
+  assert(!touchPullStatus(flick, 252, 354).armed, "wait for the full hold");
+  assert(touchPullStatus(flick, 253, 355).armed, "arm even if the finger stops moving");
+  assert(!touchPullStatus(flick, 236, 360).armed, "retracting on release cancels");
+  assert(!touchPullStatus(flick, 270, 800).armed, "a canceled drag cannot re-arm");
+  const pull = {};
+  assert(!touchPullStatus(pull, 110, 0).holding, "short pull");
+  assert(!touchPullStatus(pull, 110, 500).armed, "short pull held too long");
+  assert(touchPullStatus(pull, 132, 501).holding, "hold starts at threshold");
+  assert(touchPullStatus(pull, 132, 681).armed, "hold complete");
+  assert(!touchPullStatus(pull, 125, 700).armed, "release below threshold");
+}
+
+// Follow the visible order, including book boundaries and read-date resorting.
+{
+  const entries = [
+    { id: "note", kind: "web_page", title: "B", added_at: 50 },
+    { id: "site", kind: "web_page", title: "A", url: "https://example.org/post", added_at: 60 },
+    { id: "empty", series_id: "empty", kind: "book", title: "No chapters", added_at: 10 },
+    { id: "book", series_id: "book", kind: "book", title: "Vol 1", next_item_id: "c2", added_at: 20 },
+    { id: "pdf", kind: "pdf", title: "PDF", added_at: 70 },
+  ];
+  const collection = orderedCollection(entries, "read", true);
+  assertEq(collection.map(row => row.id).join(), "book,empty,pdf,site,note", "group order");
+  const pages = orderedCollection(entries.slice(0, 2), "title", false);
+  const next = (id, rows = collection, series = null) => readerNeighbors({ item: { id }, series }, { collection: rows });
+  assertEq(next("site", pages).prev, null, "category boundary");
+  assertEq(next("site", pages).next.id, "note", "next in sorted category");
+  assertEq(next("pdf").prev.id, "c2", "resume previous book, skipping an empty series");
+  assertEq(next("pdf").prev.entryId, "book", "highlight series in the list");
+  assertEq(next("pdf").next.source, "example.org", "source falls back to site");
+  const series = { id: "book", title: "Vol 1", chapters: [{ id: "c1" }, { id: "c2" }] };
+  assertEq(next("c1", collection, series).next.source, "Vol 1", "chapter source");
+  assertEq(next("c2", collection, series).next.id, "pdf", "continue after last chapter");
+  assertEq(next("c2", collection, series).prev.id, "c1", "within book");
+  const fresh = refreshCollectionOrder(collection, [entries[0], entries[1], { ...entries[3], next_item_id: "c1" }]);
+  assertEq(next("site", fresh).prev.id, "c1", "preserve order but update resume ID and skip deletions");
+  const list = { items: [{ id: "x" }, { id: "y", feed: "Daily", url: "https://example.org" }], total: 3 };
+  assertEq(readerNeighbors({ item: list.items[0] }, list).next.source, "Daily", "source prefers feed");
+  assert(readerNeighbors({ item: list.items[1] }, list).hasMore, "page boundary");
+}
+
+{
+  const first = { id: "feed", total: 3, latest_published_at: 10, unread: 2 };
+  const second = { ...first, id: "second" };
+  const added = { ...first, total: 5, latest_published_at: 20 };
+  assertEq(newArticleCount([], [first]), 0, "no notification on sign-in");
+  assertEq(newArticleCount([first], [{ ...first, unread: 3 }]), 0, "read receipts");
+  assertEq(newArticleCount([first], [{ ...first, total: 4 }], true), 0, "backfill");
+  assertEq(newArticleCount([first], [{ ...first, total: 4 }]), 1, "new article with same publication date");
+  assertEq(newArticleCount([first, second], [added, { ...second, total: 4, latest_published_at: 13 }]), 3, "library-wide refresh");
+  assertEq(newArticleCount([added], [added]), 0, "no duplicate on socket echo");
 }
 
 // 9. Trackpad wheel classifier, momentum absorption & vertical edge pull

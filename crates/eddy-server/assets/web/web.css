@@ -1137,8 +1137,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   background: var(--accent-tint);
 }
 .edge-indicator.is-armed .edge-indicator-fill {
-  background: var(--accent-tint);
-  filter: saturate(1.4);
+  background: var(--accent);
 }
 .edge-indicator-content {
   position: relative;
@@ -1157,7 +1156,8 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   flex: 0 0 auto;
   color: var(--text2);
 }
-.edge-indicator.is-armed .edge-indicator-content svg { color: var(--accent); }
+.edge-indicator.is-armed .edge-indicator-content,
+.edge-indicator.is-armed .edge-indicator-content svg { color: var(--accent-text); }
 .edge-indicator-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1221,8 +1221,21 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .doc-media {
   max-width: 100%;
 }
+/* LXGW WenKai Regular v1.530. The license is served at /assets/wenkai-OFL.txt. */
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("/assets/wenkai-1.530-cjk.woff2") format("woff2");
+  font-display: swap;
+  unicode-range: U+3000-303F, U+3100-312F, U+31A0-31BF, U+4E00-9FFF, U+FE10-FE1F, U+FE30-FE4F, U+FF01-FF60, U+FFE0-FFE6;
+}
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("/assets/wenkai-1.530-ext.woff2") format("woff2");
+  font-display: swap;
+  unicode-range: U+2E80-2FFF, U+31C0-31EF, U+3400-4DBF, U+F900-FAFF, U+20000-3FFFF;
+}
 #reader-col[data-reader-font="serif"] .reader-article {
-  font-family: "Iowan Old Style", "New York", Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-family: "LXGW WenKai", "Iowan Old Style", "New York", Georgia, "Songti SC", "Noto Serif CJK SC", serif;
 }
 
 /* Translation-only reading mode */
@@ -1506,7 +1519,34 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 }
 
 /* Article and series navigation */
-.article-next { display: none; }
+.article-links {
+  display: none;
+  align-items: center;
+  gap: 12px;
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  font: 500 13px/1.4 system-ui, sans-serif;
+}
+.collection-links { display: flex; }
+.article-prev { font-size: 20px; }
+.article-next {
+  min-width: 0;
+  flex: 1;
+  padding: 14px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text2);
+  text-align: left;
+}
+.article-next:not(:disabled) { color: var(--accent); cursor: pointer; }
+.next-title, .next-label, .sequence-progress {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.next-title:not(:empty) { margin-top: 4px; color: var(--text1); font-size: 16px; }
+.next-hint { display: none; }
 .series-footer {
   margin-top: 36px;
   padding-top: 18px;
@@ -2125,29 +2165,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
     padding: 18px calc(18px + env(safe-area-inset-right, 0px)) 64px calc(18px + env(safe-area-inset-left, 0px));
     overscroll-behavior-y: none;
   }
-  .reader-scroll:has(.article-next:not([hidden])) { padding-bottom: 12px; }
-  .article-next {
-    display: block;
-    width: 100%;
-    margin-top: 24px;
-    padding: 14px 0;
-    border: 0;
-    border-top: 1px solid var(--line);
-    background: transparent;
-    color: var(--text2);
-    font: 500 13px/1.4 system-ui, sans-serif;
-    text-align: left;
-  }
-  .article-next:not(:disabled) { color: var(--accent); cursor: pointer; }
-  .article-next span {
-    display: block;
-    margin-top: 4px;
-    color: var(--text1);
-    font-size: 16px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .reader-scroll:has(.article-links:not([hidden])) { padding-bottom: 12px; }
+  .article-links { display: flex; }
+  .next-hint { display: block; margin-top: 4px; color: var(--text2); font-weight: 400; }
   .article-title { font-size: 1.42em; line-height: 1.28; }
   .summary-panel-body { padding: 4px 18px 14px; }
 

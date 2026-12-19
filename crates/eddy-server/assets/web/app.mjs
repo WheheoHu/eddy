@@ -50,20 +50,21 @@ import {
   resolveTouchPull,
   resolveTouchSwipeTarget,
   tierAt,
+  touchPullStatus,
   touchReaderEdges,
 } from "./layout.mjs";
+import {
+  KIND_META,
+  KIND_ORDER,
+  collectionOpenId,
+  newArticleCount,
+  orderedCollection,
+  readerNeighbors,
+  refreshCollectionOrder,
+} from "./reading.mjs";
 
 const PAGE_SIZE = 80;
 const $ = (id) => document.getElementById(id);
-
-const KIND_ORDER = ["book", "web_series", "pdf", "web_page", "media"];
-const KIND_META = {
-  book: { plural: "Books", singular: "Book" },
-  web_series: { plural: "Web Series", singular: "Series" },
-  pdf: { plural: "PDFs", singular: "PDF" },
-  web_page: { plural: "Web Pages", singular: "Web Page" },
-  media: { plural: "Media", singular: "Media" },
-};
 
 const ICON_SVG = {
   tray: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.25 9.25l1.4-5.5A1 1 0 0 1 4.62 3h6.76a1 1 0 0 1 .97.75l1.4 5.5v3a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-3z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M2.25 9.25h3.1l1 1.5h3.3l1-1.5h3.1M4.75 5.6h6.5M4.3 7.4h7.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -108,6 +109,8 @@ const state = {
   folders: [],
   tags: [],
   collection: [],
+  collectionRows: [],
+  readingOrder: null,
   continueCount: 0,
   collapsedFolders: loadCollapsedFolders(),
   items: [],
@@ -158,7 +161,8 @@ const state = {
 
   // Preferences
   prefs: {
-    font: localStorage.getItem("eddy.web.font") === "serif" ? "serif" : "sans",
+    // The old key also recorded the implicit Sans default on every launch.
+    font: localStorage.getItem("eddy.web.font.v2") === "sans" ? "sans" : "serif",
     size: Number(localStorage.getItem("eddy.web.size")) || 17,
     width: Number(localStorage.getItem("eddy.web.width")) || 700,
     lh: Number(localStorage.getItem("eddy.web.lh")) || 1.7,
@@ -177,6 +181,8 @@ const state = {
   lastSentBlock: null,
   lastSentOffset: 0,
   toastTimer: null,
+  newArticles: 0,
+  navigationRequest: 0,
   syncRefreshTimer: null,
   wheelIdleTimer: null,
   lastScrollTopChangeAt: 0,
@@ -197,7 +203,7 @@ function applyPrefs() {
   p.size = clampNum(p.size, 14, 24, 17);
   p.width = clampNum(p.width, 540, 880, 700);
   p.lh = Number(clampNum(p.lh, 1.35, 1.95, 1.7).toFixed(2));
-  if (!["sans", "serif"].includes(p.font)) p.font = "sans";
+  if (!["sans", "serif"].includes(p.font)) p.font = "serif";
   if (!["app", "light", "dark"].includes(p.appearance)) p.appearance = "app";
 
   const readerCol = $("reader-col");
@@ -234,7 +240,7 @@ function applyPrefs() {
     }
   }
 
-  localStorage.setItem("eddy.web.font", p.font);
+  localStorage.setItem("eddy.web.font.v2", p.font);
   localStorage.setItem("eddy.web.size", String(p.size));
   localStorage.setItem("eddy.web.width", String(p.width));
   localStorage.setItem("eddy.web.lh", String(p.lh));
@@ -256,14 +262,16 @@ function updateSwitchBar(barEl, activeIndex) {
   }
 }
 
-function toast(msg) {
+function toast(msg, duration = 2600, newArticles = 0) {
   const el = $("toast");
+  state.newArticles = newArticles;
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 2600);
+    state.newArticles = 0;
+  }, duration);
 }
 
 /* ---------- Four-Tier Pane Layout Engine ---------- */
@@ -487,6 +495,7 @@ function showPairView(errorMsg = "") {
 
 async function enterApp(session) {
   state.session = session;
+  state.feeds = [];
   $("pair-view").hidden = true;
   $("workspace").hidden = false;
   state.fitted = false;
@@ -622,6 +631,7 @@ function showsBottomFilter(sel = state.selection) {
 }
 
 async function loadNavigation() {
+  const request = ++state.navigationRequest;
   const [feedsRes, foldersRes, tagsRes, collRes, contRes, feedFtRes] = await Promise.all([
     rpc("feeds.list"),
     rpc("folders"),
@@ -630,6 +640,12 @@ async function loadNavigation() {
     rpc("items.list", { scope: "continue", unread: false, limit: 1, offset: 0 }),
     getFeedsFullText().catch(() => ({})),
   ]);
+  if (request !== state.navigationRequest) return;
+  const added = newArticleCount(state.feeds, feedsRes.feeds || [], state.session?.loading_history);
+  if (added) {
+    const count = state.newArticles + added;
+    toast(`${count} new ${count === 1 ? "article" : "articles"}`, 6000, count);
+  }
   state.feeds = feedsRes.feeds || [];
   state.feedFullText = feedFtRes && typeof feedFtRes === "object" ? feedFtRes : {};
   state.folders = foldersRes.folders || [];
@@ -762,6 +778,7 @@ function chooseSelection(nextSel) {
   state.searchQuery = "";
   state.searchHits = null;
   state.selection = nextSel;
+  state.readingOrder = null;
   state.readHere.clear();
   if (state.tier === "narrowest") {
     go("list");
@@ -778,18 +795,6 @@ function progressRingSvg(value) {
   const frac = Math.max(0.04, Math.min(1, Number(value) || 0));
   const offset = (circ * (1 - frac)).toFixed(2);
   return `<svg class="progress-ring" viewBox="0 0 14 14" aria-hidden="true"><circle class="progress-ring-track" cx="7" cy="7" r="${r}" fill="none" stroke-width="2"/><circle class="progress-ring-fill" cx="7" cy="7" r="${r}" fill="none" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}"/></svg>`;
-}
-
-function sortCollectionEntries(entries) {
-  const list = entries.slice();
-  if (state.collectionSort === "title") {
-    list.sort((a, b) => (a.title || "").localeCompare(b.title || ""));
-  } else if (state.collectionSort === "read") {
-    list.sort((a, b) => (b.last_read_at || b.added_at || 0) - (a.last_read_at || a.added_at || 0));
-  } else {
-    list.sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
-  }
-  return list;
 }
 
 function updateListChrome(noteText) {
@@ -828,7 +833,10 @@ async function loadList(reset = true, opts = {}) {
     footer.hidden = true;
     $("list-title").textContent = selectionTitle();
     const kindParam = state.selection.type === "kind" ? { kind: state.selection.kind } : {};
+    const selection = state.selection;
     const res = await rpc("collection", kindParam);
+    if (selection !== state.selection || state.searchQuery) return;
+    if (!opts.retainPages && !opts.keepReader) state.readingOrder = null;
     const entries = res.entries || [];
     if (state.selection.type === "saved") {
       state.collection = entries;
@@ -853,12 +861,22 @@ async function loadList(reset = true, opts = {}) {
   const { selection, listFilter } = state;
   const offset = reset ? 0 : state.items.length;
   const pageSize = opts.retainPages ? Math.max(PAGE_SIZE, state.items.length) : PAGE_SIZE;
-  const page = await rpc("items.list", {
+  const query = {
     scope: queryScope,
     unread: unreadOnly,
     limit: starredFilter && queryScope !== "starred" ? 200 : pageSize,
     offset,
-  });
+  };
+  const page = await rpc("items.list", query);
+  // If a full list grew at the top, keep the old tail (including the
+  // article currently being read) within the loaded window as well.
+  if (opts.retainPages && page.total > state.total && page.items?.length === query.limit &&
+      page.items[0].id !== state.items[0]?.id && !(starredFilter && queryScope !== "starred")) {
+    const start = page.items.findIndex(item => item.id === state.items[0]?.id);
+    const limit = start > 0 ? start : Math.min(page.total - state.total, PAGE_SIZE);
+    const tail = await rpc("items.list", { ...query, offset: page.items.length, limit });
+    page.items.push(...tail.items);
+  }
 
   // The reader can request the next page while the user changes lists.
   if (state.searchQuery || selection !== state.selection || listFilter !== state.listFilter) return;
@@ -867,6 +885,11 @@ async function loadList(reset = true, opts = {}) {
     fetched = fetched.filter((i) => i.starred);
   }
 
+  const scroll = $("list-scroll");
+  const anchor = opts.retainPages && scroll.scrollTop > 0 && state.items[0]?.id !== fetched[0]?.id
+    ? firstVisibleBlock($("item-list").children, scroll.getBoundingClientRect().top)
+    : null;
+  const anchorTop = anchor ? anchor.offsetTop - scroll.scrollTop : 0;
   if (reset) {
     // Keep articles read during this unread-only session in place (readHere)
     if (unreadOnly && state.readHere.size > 0) {
@@ -886,6 +909,10 @@ async function loadList(reset = true, opts = {}) {
   const unreadCount = state.items.filter((i) => !i.read).length;
   updateListChrome(`${unreadCount} ${unreadCount === 1 ? "Unread Item" : "Unread Items"}`);
   renderItemList();
+  if (anchor?.dataset.itemId) {
+    const row = $("item-list").querySelector(`[data-item-id="${CSS.escape(anchor.dataset.itemId)}"]`);
+    if (row) scroll.scrollTop = row.offsetTop - anchorTop;
+  }
 }
 
 async function loadMoreItems() {
@@ -972,17 +999,19 @@ function renderItemList() {
 }
 
 function renderCollectionList(entries) {
+  const grouped = state.selection.type === "saved";
+  const sorted = orderedCollection(entries, state.collectionSort, grouped);
+  state.collectionRows = sorted;
+  if (state.readingOrder) state.readingOrder = refreshCollectionOrder(state.readingOrder, sorted);
   syncArticleNext();
   const listEl = $("item-list");
   if (entries.length === 0) {
     listEl.innerHTML = `<div class="empty-state"><div class="empty-title">Nothing Here</div><div class="small faint">Click + to save a web page, note, or web series.</div></div>`;
     return;
   }
-  const sorted = sortCollectionEntries(entries);
-  const grouped = state.selection.type === "saved";
 
   const renderRow = (e) => {
-    const openId = e.next_item_id || e.id;
+    const openId = collectionOpenId(e);
     const active =
       e.id === state.activeEntryId ||
       openId === state.activeItemId ||
@@ -996,7 +1025,7 @@ function renderCollectionList(entries) {
     if (e.chapters > 1) subParts.push(`${e.finished}/${e.chapters} chapters`);
     else if (e.text_len > 0) subParts.push(readingMinutes(e.text_len));
     const showRing = e.progress > 0.02 && e.progress < 0.99;
-    return `<button type="button" class="item-row coll-row${active ? " active" : ""}" data-coll-open="${escapeAttr(openId)}" data-coll-entry="${escapeAttr(e.id)}">
+    return `<button type="button" class="item-row coll-row${active ? " active" : ""}" ${openId ? `data-coll-open="${escapeAttr(openId)}"` : "disabled"} data-coll-entry="${escapeAttr(e.id)}">
       <span class="coll-thumb kind-${escapeAttr(e.kind)}">${kindIcon(e.kind)}</span>
       <div class="item-row-content">
         <div class="item-row-meta">
@@ -1015,13 +1044,13 @@ function renderCollectionList(entries) {
   }
 
   const rows = [];
-  let first = true;
-  for (const kind of KIND_ORDER) {
-    const group = sorted.filter((e) => e.kind === kind);
-    if (group.length === 0) continue;
-    rows.push(`<div class="list-group-heading${first ? " first" : ""}">${escapeHtml(KIND_META[kind].plural)}</div>`);
-    for (const entry of group) rows.push(renderRow(entry));
-    first = false;
+  let lastKind;
+  for (const entry of sorted) {
+    if (lastKind !== entry.kind) {
+      rows.push(`<div class="list-group-heading${lastKind ? "" : " first"}">${escapeHtml(KIND_META[entry.kind]?.plural || entry.kind)}</div>`);
+      lastKind = entry.kind;
+    }
+    rows.push(renderRow(entry));
   }
   updateListRows(rows);
 }
@@ -1029,50 +1058,64 @@ function renderCollectionList(entries) {
 /* ---------- Reader & Neighbors ---------- */
 
 function getReaderNeighbors() {
-  const b = state.reader;
-  if (!b) return null;
-  if (b.series && Array.isArray(b.series.chapters) && b.series.chapters.length > 0) {
-    const chs = b.series.chapters;
-    const idx = chs.findIndex((c) => c.id === b.item.id);
-    return {
-      prev: idx > 0 ? { id: chs[idx - 1].id, title: chs[idx - 1].title, atEnd: true } : null,
-      next: idx >= 0 && idx < chs.length - 1 ? { id: chs[idx + 1].id, title: chs[idx + 1].title, atEnd: false } : null,
-      prevEndLabel: "First chapter",
-      nextEndLabel: "Last chapter",
-    };
+  return readerNeighbors(state.reader, {
+    collection: isCollectionSelection() && !state.searchQuery
+      ? state.readingOrder || state.collectionRows : null,
+    items: state.items,
+    total: state.total,
+    loadingMore: $("btn-load-more").disabled,
+  });
+}
+
+function openNeighbor(direction) {
+  const neighbors = getReaderNeighbors();
+  const target = direction === "next" ? neighbors?.next : neighbors?.prev;
+  if (target) {
+    openItem(target.id, {
+      entryId: target.entryId,
+      arrival: direction === "next" ? "below" : "above",
+    });
+  } else if (direction === "next" && neighbors?.hasMore) {
+    loadMoreItems();
   }
-  if (!isCollectionSelection() && state.items.length > 0) {
-    const idx = state.items.findIndex((i) => i.id === b.item.id);
-    if (idx >= 0) {
-      const hasMore = idx === state.items.length - 1 && state.items.length < state.total;
-      return {
-        prev: idx > 0 ? { id: state.items[idx - 1].id, title: state.items[idx - 1].title, atEnd: false } : null,
-        next: idx < state.items.length - 1 ? { id: state.items[idx + 1].id, title: state.items[idx + 1].title, atEnd: false } : null,
-        prevEndLabel: "Start of list",
-        hasMore,
-        nextEndLabel: hasMore
-          ? ($("btn-load-more").disabled ? "Loading more articles…" : "Load more articles")
-          : "End of list",
-      };
-    }
-  }
-  return null;
 }
 
 function syncArticleNext() {
-  const button = $("reader-article").querySelector(".article-next");
-  if (!button) return;
+  const reader = state.reader;
+  if (!reader) return;
   const neighbors = getReaderNeighbors();
-  button.hidden = !neighbors;
-  if (!neighbors) return;
-  const { next, hasMore, nextEndLabel } = neighbors;
-  button.disabled = !next && (!hasMore || $("btn-load-more").disabled);
-  button.textContent = next ? "Next article · Swipe up or tap" : nextEndLabel;
-  if (next) {
-    const title = document.createElement("span");
-    title.textContent = next.title || "Untitled";
-    button.append(title);
+  const pdf = state.pdfMode === "pdf";
+  const { prev, next, hasMore, nextEndLabel } = neighbors || {};
+  // Native PDF viewers own scrolling inside the iframe. Keep navigation
+  // reachable outside it, just like the chapter controls on books.
+  $("sequence-bar").hidden = !reader.series && !(pdf && neighbors);
+  if (reader.series || pdf) {
+    $("seq-prev").disabled = !prev;
+    $("seq-next").disabled = !next;
+    $("seq-prev").title = prev?.chapter ? "Previous chapter ([)" : "Previous article";
+    $("seq-next").title = next?.chapter ? "Next chapter (])" : "Next article";
+    if (!reader.series) {
+      $("seq-title").textContent = next?.title || reader.item.title;
+      $("seq-progress").textContent = next ? `Next article · ${next.source}` : nextEndLabel || "";
+    }
   }
+  if (pdf) return;
+  const nav = $("reader-article").querySelector(".article-links");
+  if (!nav) return;
+  nav.hidden = !neighbors;
+  if (!neighbors) return;
+  const collection = isCollectionSelection() && !state.searchQuery;
+  nav.classList.toggle("collection-links", collection);
+  const previous = nav.querySelector(".article-prev");
+  previous.hidden = !collection || !prev;
+  previous.title = prev ? `Previous · ${prev.source} · ${prev.title}` : "";
+  const button = nav.querySelector(".article-next");
+  button.disabled = !next && (!hasMore || $("btn-load-more").disabled);
+  button.querySelector(".next-label").textContent = next
+    ? `${next.chapter ? "Next chapter" : "Next article"} · ${next.source}`
+    : nextEndLabel;
+  button.querySelector(".next-title").textContent = next ? next.title || "Untitled" : "";
+  button.querySelector(".next-hint").hidden = !next;
 }
 
 function inferArrivalSide(oldId, newId) {
@@ -1699,14 +1742,9 @@ function renderReader(opts = {}) {
       .join("");
 
     const chIdx = b.series.chapters.findIndex((c) => c.id === item.id);
-    $("sequence-bar").hidden = false;
     $("seq-title").textContent = b.series.title;
     $("seq-progress").textContent =
       chIdx >= 0 ? `Chapter ${chIdx + 1} of ${b.series.chapters.length}` : `${b.series.chapters.length} Chapters`;
-    $("seq-prev").disabled = !b.series.prev_item_id;
-    $("seq-next").disabled = !b.series.next_item_id;
-  } else {
-    $("sequence-bar").hidden = true;
   }
   syncTocClasses();
 
@@ -1714,6 +1752,7 @@ function renderReader(opts = {}) {
   if (isPdf && state.pdfMode === "pdf") {
     scroller.hidden = true;
     pdfContainer.hidden = false;
+    syncArticleNext();
     const targetSrc = "/api/items/" + encodeURIComponent(item.id) + "/file";
     if ($("pdf-frame").getAttribute("src") !== targetSrc) {
       $("pdf-frame").setAttribute("src", targetSrc);
@@ -1759,7 +1798,7 @@ function renderReader(opts = {}) {
       })
     : `<div class="empty-state"><div>No reflowed text available for this item.</div></div>`;
 
-  const navigation = b.series
+  const navigation = b.series && (!isCollectionSelection() || state.searchQuery)
     ? `<nav class="series-footer" aria-label="Chapter navigation">
         ${
           b.series.prev_item_id
@@ -1772,7 +1811,14 @@ function renderReader(opts = {}) {
             : `<span></span>`
         }
       </nav>`
-    : `<button type="button" class="article-next" hidden></button>`;
+    : `<nav class="article-links" aria-label="Article navigation" hidden>
+        <button type="button" class="icon-btn article-prev" aria-label="Previous article" hidden>←</button>
+        <button type="button" class="article-next">
+          <span class="next-label"></span>
+          <span class="next-title"></span>
+          <span class="next-hint">Swipe up and hold or tap</span>
+        </button>
+      </nav>`;
 
   articleEl.innerHTML = `<header class="article-header">
       ${crumb ? `<div class="article-crumb">${escapeHtml(crumb)}</div>` : ""}
@@ -2032,7 +2078,15 @@ async function setTagOnActive(name, on) {
 
 /* ---------- Edge Pull Visual Feedback ---------- */
 
-function showEdgePull(direction, progress, armed) {
+function vibrateBriefly(milliseconds) {
+  try {
+    navigator.vibrate?.(milliseconds);
+  } catch (_) {
+    // A browser or device policy can also disable feedback at runtime.
+  }
+}
+
+function showEdgePull(direction, progress, armed, holding = false, fillProgress = progress) {
   if (state.pageTurn || state.springTimer) {
     cancelPageTurn();
   }
@@ -2047,30 +2101,32 @@ function showEdgePull(direction, progress, armed) {
   scroller.style.transform = `translate3d(0, ${shift.toFixed(1)}px, 0)`;
 
   // Only the two transforms need to change on every drag frame.
-  fill.style.transform = `scaleX(${Math.min(1, progress)})`;
+  fill.style.transform = `scaleX(${Math.min(1, fillProgress)})`;
   if (
     !ind.hidden &&
     ind.classList.contains("is-top") === (direction === "previous") &&
-    (fill.hidden || ind.classList.contains("is-armed") === armed)
+    (fill.hidden || (ind.classList.contains("is-armed") === armed &&
+      ind.classList.contains("is-holding") === holding))
   ) return;
 
   const neighbors = getReaderNeighbors();
   if (!neighbors) return;
   const target = direction === "previous" ? neighbors.prev : neighbors.next;
+  ind.dataset.target = target?.id || "";
   scroller.classList.remove("is-springing", "is-committing");
   scroller.classList.add("is-pulling");
   ind.hidden = false;
   ind.classList.toggle("is-top", direction === "previous");
   ind.classList.toggle("is-bottom", direction === "next");
   ind.classList.toggle("is-armed", Boolean(target && armed));
-  $("edge-icon-up").hidden = direction !== "previous";
-  $("edge-icon-down").hidden = direction !== "next";
+  ind.classList.toggle("is-holding", Boolean(target && holding));
+  $("edge-icon-up").toggleAttribute("hidden", direction !== "previous");
+  $("edge-icon-down").toggleAttribute("hidden", direction !== "next");
 
   fill.hidden = !target;
   if (target) {
-    label.textContent = armed
-      ? `Release to open: ${target.title}`
-      : `${direction === "previous" ? "Previous" : "Next"}: ${target.title}`;
+    const cue = armed ? "Release to open" : holding ? "Hold to open" : direction === "previous" ? "Previous" : "Next";
+    label.textContent = `${cue} · ${target.source} · ${target.title}`;
   } else {
     label.textContent =
       direction === "previous" ? neighbors.prevEndLabel : neighbors.nextEndLabel;
@@ -2089,7 +2145,7 @@ function endEdgePull(direction, committed) {
       : neighbors.next
     : null;
 
-  if (!committed || !target) {
+  if (!committed || !target || ind.dataset.target !== target.id) {
     springBackReaderScroll();
     return;
   }
@@ -2102,6 +2158,7 @@ function endEdgePull(direction, committed) {
 
   openItem(target.id, {
     arrival: direction === "next" ? "below" : "above",
+    entryId: target.entryId,
     landAtEnd: target.atEnd,
   });
 }
@@ -2181,6 +2238,7 @@ function setupGestures() {
   state.cancelActiveGesture = () => {
     clearTimeout(state.wheelIdleTimer);
     wheelTracker.cancel();
+    finishTouch(true);
   };
 
   ws.addEventListener(
@@ -2195,7 +2253,7 @@ function setupGestures() {
       const inReader =
         Boolean(state.reader) &&
         !scroller.hidden &&
-        Boolean(e.target.closest("#reader-scroll"));
+        scroller.contains(e.target);
       const atTop = inReader && scroller.scrollTop <= 1;
       const atBottom =
         inReader &&
@@ -2233,6 +2291,19 @@ function setupGestures() {
   let touch = null;
   let pullFrame = null;
 
+  function paintPull() {
+    pullFrame = null;
+    const progress = touch.distance / TOUCH_PULL_THRESHOLD;
+    const status = touchPullStatus(touch.pull, touch.distance, performance.now());
+    const fill = Math.min(1, progress) * 0.7 + status.fraction * 0.3;
+    showEdgePull(touch.direction, progress, status.armed, status.holding, fill);
+    if (status.holding) pullFrame = requestAnimationFrame(paintPull);
+    if (status.armed && !touch.confirmed && $("edge-indicator").classList.contains("is-armed")) {
+      touch.confirmed = true;
+      vibrateBriefly(12);
+    }
+  }
+
   ws.addEventListener(
     "touchstart",
     (e) => {
@@ -2246,7 +2317,7 @@ function setupGestures() {
       const inReader =
         Boolean(state.reader) &&
         !scroller.hidden &&
-        Boolean(e.target.closest("#reader-scroll"));
+        scroller.contains(e.target);
       touch = {
         startX: t.clientX,
         startY: t.clientY,
@@ -2255,8 +2326,7 @@ function setupGestures() {
         target: null,
         direction: null,
         distance: 0,
-        maxDistance: 0,
-        retracted: false,
+        pull: {},
         edges: inReader ? touchReaderEdges(scroller) : null,
         el: e.target,
       };
@@ -2313,27 +2383,15 @@ function setupGestures() {
         applyLayout();
       } else if (touch.mode === "pull") {
         if (e.cancelable) e.preventDefault();
-        const dist = Math.max(0, touch.direction === "previous" ? dy : -dy);
-        touch.distance = dist;
-        if (dist > touch.maxDistance) {
-          touch.maxDistance = dist;
-          touch.retracted = false;
-        } else if (touch.maxDistance - dist >= 12) {
-          touch.retracted = true;
-        }
-        if (pullFrame === null) {
-          pullFrame = requestAnimationFrame(() => {
-            pullFrame = null;
-            const progress = touch.distance / TOUCH_PULL_THRESHOLD;
-            showEdgePull(touch.direction, progress, progress >= 1 && !touch.retracted);
-          });
-        }
+        touch.distance = Math.max(0, touch.direction === "previous" ? dy : -dy);
+        touchPullStatus(touch.pull, touch.distance, performance.now());
+        if (pullFrame === null) pullFrame = requestAnimationFrame(paintPull);
       }
     },
     { passive: false }
   );
 
-  function finishTouch(cancelled) {
+  function finishTouch(cancelled, finger) {
     if (!touch) return;
     const elapsed = Math.max(1, performance.now() - touch.startTime);
     const velocity = touch.distance / elapsed;
@@ -2350,17 +2408,20 @@ function setupGestures() {
     } else if (touch.mode === "pull") {
       cancelAnimationFrame(pullFrame);
       pullFrame = null;
-      const committed =
-        !cancelled &&
-        !touch.retracted &&
-        touch.distance >= TOUCH_PULL_THRESHOLD;
+      const dy = finger ? finger.clientY - touch.startY : 0;
+      const distance = touch.direction === "previous" ? dy : -dy;
+      const committed = !cancelled && touch.confirmed &&
+        touchPullStatus(touch.pull, distance, performance.now()).armed;
       endEdgePull(touch.direction, committed);
     }
     touch = null;
   }
 
-  ws.addEventListener("touchend", () => finishTouch(false), { passive: true });
+  ws.addEventListener("touchend", (e) => finishTouch(false, e.changedTouches[0]), { passive: true });
   ws.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) finishTouch(true);
+  });
 }
 
 /* ---------- List Column Resize Handle ---------- */
@@ -2471,11 +2532,11 @@ async function runPaletteSearch(query) {
     }
   }
   for (const coll of state.collection) {
-    if ((coll.title || "").toLowerCase().includes(lower)) {
+    if (collectionOpenId(coll) && (coll.title || "").toLowerCase().includes(lower)) {
       quickMatches.push({
         group: "Collection",
         kind: "item",
-        id: coll.next_item_id || coll.id,
+        id: collectionOpenId(coll),
         entryId: coll.id,
         title: coll.title,
         sub: KIND_META[coll.kind]?.singular || coll.kind,
@@ -4193,11 +4254,7 @@ function setupLongPressContextMenus() {
           const resolved = resolveContextMenu(info.target);
           if (!resolved || resolved.items.length === 0) return;
           state.suppressClickUntil = performance.now() + 550;
-          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-            try {
-              navigator.vibrate(10);
-            } catch (_) {}
-          }
+          vibrateBriefly(10);
           openContextMenu(resolved, { x: info.x, y: info.y });
         }, 480);
       },
@@ -4512,9 +4569,9 @@ function wireEvents() {
     try {
       state.session = await refreshServer();
       updateSessionInfo();
-      await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
+      await Promise.all([loadNavigation(), loadList(true, { retainPages: true })]);
       setSyncFooter("live");
-      toast("Refreshed.");
+      if (!state.newArticles) toast("Refreshed.");
     } catch (err) {
       setSyncFooter("offline");
       handleError(err);
@@ -4659,6 +4716,7 @@ function wireEvents() {
     }
     const collBtn = e.target.closest("[data-coll-open]");
     if (collBtn) {
+      state.readingOrder = state.collectionRows;
       openItem(collBtn.dataset.collOpen, { entryId: collBtn.dataset.collEntry });
     }
   });
@@ -4813,15 +4871,8 @@ function wireEvents() {
   });
   $("btn-delete-item").addEventListener("click", deleteActiveItem);
 
-  // SequenceBar prev/next chapter
-  $("seq-prev").addEventListener("click", () => {
-    const id = state.reader?.series?.prev_item_id;
-    if (id) openItem(id, { arrival: "above" });
-  });
-  $("seq-next").addEventListener("click", () => {
-    const id = state.reader?.series?.next_item_id;
-    if (id) openItem(id, { arrival: "below" });
-  });
+  $("seq-prev").addEventListener("click", () => openNeighbor("previous"));
+  $("seq-next").addEventListener("click", () => openNeighbor("next"));
 
   // Tags popover
   $("btn-tags").addEventListener("click", (e) => {
@@ -4975,10 +5026,8 @@ function wireEvents() {
       return;
     }
 
-    if (e.target.closest(".article-next")) {
-      const neighbors = getReaderNeighbors();
-      if (neighbors?.next) openItem(neighbors.next.id, { arrival: "below" });
-      else if (neighbors?.hasMore) loadMoreItems();
+    if (e.target.closest(".article-next, .article-prev")) {
+      openNeighbor(e.target.closest(".article-next") ? "next" : "previous");
       return;
     }
 
@@ -5316,6 +5365,14 @@ function wireEvents() {
       e.preventDefault();
       openSearchPalette();
     } else if (e.key === "j" || e.key === "k") {
+      if (isCollectionSelection() && !state.searchQuery) {
+        if (getReaderNeighbors()) openNeighbor(e.key === "j" ? "next" : "previous");
+        else {
+          const first = state.collectionRows.find(collectionOpenId);
+          if (first) openItem(collectionOpenId(first), { entryId: first.id });
+        }
+        return;
+      }
       if (state.items.length === 0) return;
       const idx = state.items.findIndex((i) => i.id === state.activeItemId);
       const next =

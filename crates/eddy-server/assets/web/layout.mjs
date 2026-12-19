@@ -14,6 +14,7 @@ export const SWIPE_COMMIT = 90;
 export const TOUCH_SWIPE_COMMIT = 72;
 export const PULL_THRESHOLD = 180;
 export const TOUCH_PULL_THRESHOLD = 130;
+const TOUCH_HOLD_MS = 180;
 export const SWIPE_IDLE_MS = 140;
 export const PULL_IDLE_MS = 480;
 export const SINK_DEPTH = 0.06;
@@ -471,6 +472,24 @@ export function resolveTouchPull(edges, dx, dy) {
   if (dy < 0 && edges.bottom) return "next";
   if (dy > 0 && edges.top) return "previous";
   return null;
+}
+
+// A fast flick can travel well beyond the threshold. Only arm once the
+// finger has settled, allowing small movements while holding the page.
+export function touchPullStatus(pull, distance, now) {
+  pull.peak = Math.max(pull.peak || 0, distance);
+  if (pull.peak - distance >= RETRACT_CANCEL_PX) pull.retracted = true;
+  if (distance < TOUCH_PULL_THRESHOLD || pull.retracted) {
+    pull.since = null;
+    return { holding: false, armed: false, fraction: 0 };
+  }
+  if (pull.since == null || (!pull.armed && distance - pull.anchor >= RETRACT_CANCEL_PX)) {
+    pull.since = now;
+    pull.anchor = distance;
+  }
+  const fraction = Math.min(1, (now - pull.since) / TOUCH_HOLD_MS);
+  pull.armed = fraction === 1;
+  return { holding: !pull.armed, armed: pull.armed, fraction };
 }
 
 // Reader blocks are laid out in document order. Saving progress on a page
