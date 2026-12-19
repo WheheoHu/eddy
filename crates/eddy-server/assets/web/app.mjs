@@ -47,8 +47,10 @@ import {
   firstVisibleBlock,
   fitTier,
   resolveSwipeTarget,
+  resolveTouchPull,
   resolveTouchSwipeTarget,
   tierAt,
+  touchReaderEdges,
 } from "./layout.mjs";
 
 const PAGE_SIZE = 80;
@@ -848,6 +850,7 @@ async function loadList(reset = true, opts = {}) {
     queryScope = "starred";
   }
 
+  const { selection, listFilter } = state;
   const offset = reset ? 0 : state.items.length;
   const pageSize = opts.retainPages ? Math.max(PAGE_SIZE, state.items.length) : PAGE_SIZE;
   const page = await rpc("items.list", {
@@ -857,6 +860,8 @@ async function loadList(reset = true, opts = {}) {
     offset,
   });
 
+  // The reader can request the next page while the user changes lists.
+  if (state.searchQuery || selection !== state.selection || listFilter !== state.listFilter) return;
   let fetched = page.items || [];
   if (starredFilter && queryScope !== "starred") {
     fetched = fetched.filter((i) => i.starred);
@@ -883,6 +888,21 @@ async function loadList(reset = true, opts = {}) {
   renderItemList();
 }
 
+async function loadMoreItems() {
+  const button = $("btn-load-more");
+  if (button.disabled) return;
+  button.disabled = true;
+  syncArticleNext();
+  try {
+    await loadList(false);
+  } catch (err) {
+    handleError(err);
+  } finally {
+    button.disabled = false;
+    syncArticleNext();
+  }
+}
+
 // Progress and read receipts also arrive over the live socket. Preserve
 // unchanged rows (including their decoded icons) during those refreshes.
 const rowMarkup = new WeakMap();
@@ -905,6 +925,7 @@ function updateListRows(rows) {
 }
 
 function renderItemList() {
+  syncArticleNext();
   const listEl = $("item-list");
   if (state.items.length === 0) {
     listEl.innerHTML = `<div class="empty-state"><div class="empty-title">${
@@ -951,6 +972,7 @@ function renderItemList() {
 }
 
 function renderCollectionList(entries) {
+  syncArticleNext();
   const listEl = $("item-list");
   if (entries.length === 0) {
     listEl.innerHTML = `<div class="empty-state"><div class="empty-title">Nothing Here</div><div class="small faint">Click + to save a web page, note, or web series.</div></div>`;
@@ -1022,15 +1044,35 @@ function getReaderNeighbors() {
   if (!isCollectionSelection() && state.items.length > 0) {
     const idx = state.items.findIndex((i) => i.id === b.item.id);
     if (idx >= 0) {
+      const hasMore = idx === state.items.length - 1 && state.items.length < state.total;
       return {
         prev: idx > 0 ? { id: state.items[idx - 1].id, title: state.items[idx - 1].title, atEnd: false } : null,
         next: idx < state.items.length - 1 ? { id: state.items[idx + 1].id, title: state.items[idx + 1].title, atEnd: false } : null,
         prevEndLabel: "Start of list",
-        nextEndLabel: "End of list",
+        hasMore,
+        nextEndLabel: hasMore
+          ? ($("btn-load-more").disabled ? "Loading more articles…" : "Load more articles")
+          : "End of list",
       };
     }
   }
   return null;
+}
+
+function syncArticleNext() {
+  const button = $("reader-article").querySelector(".article-next");
+  if (!button) return;
+  const neighbors = getReaderNeighbors();
+  button.hidden = !neighbors;
+  if (!neighbors) return;
+  const { next, hasMore, nextEndLabel } = neighbors;
+  button.disabled = !next && (!hasMore || $("btn-load-more").disabled);
+  button.textContent = next ? "Next article · Swipe up or tap" : nextEndLabel;
+  if (next) {
+    const title = document.createElement("span");
+    title.textContent = next.title || "Untitled";
+    button.append(title);
+  }
 }
 
 function inferArrivalSide(oldId, newId) {
@@ -1199,6 +1241,9 @@ async function openItem(id, opts = {}) {
     if (!bundle.summary) state.showSummary = false;
     renderReader();
     applyLayout();
+    if (state.tier === "narrowest" && getReaderNeighbors()?.hasMore) {
+      loadMoreItems();
+    }
 
     // Auto-mark feed articles read on open (retaining row in unread filter via readHere)
     if (bundle.item.kind === "feed" && !bundle.item.read) {
@@ -1714,7 +1759,7 @@ function renderReader(opts = {}) {
       })
     : `<div class="empty-state"><div>No reflowed text available for this item.</div></div>`;
 
-  const seriesFooter = b.series
+  const navigation = b.series
     ? `<nav class="series-footer" aria-label="Chapter navigation">
         ${
           b.series.prev_item_id
@@ -1727,7 +1772,7 @@ function renderReader(opts = {}) {
             : `<span></span>`
         }
       </nav>`
-    : "";
+    : `<button type="button" class="article-next" hidden></button>`;
 
   articleEl.innerHTML = `<header class="article-header">
       ${crumb ? `<div class="article-crumb">${escapeHtml(crumb)}</div>` : ""}
@@ -1737,7 +1782,8 @@ function renderReader(opts = {}) {
     </header>
     ${resumeBanner}
     <div id="doc-body" class="doc-body">${bodyHtml}</div>
-    ${seriesFooter}`;
+    ${navigation}`;
+  syncArticleNext();
 
   for (const img of articleEl.querySelectorAll("img.reader-img")) {
     img.addEventListener("error", () => img.classList.add("broken"));
@@ -2211,12 +2257,7 @@ function setupGestures() {
         distance: 0,
         maxDistance: 0,
         retracted: false,
-        canEdgePull: now - state.lastScrollTopChangeAt >= 150,
-        inReader,
-        atTop: inReader && scroller.scrollTop <= 1,
-        atBottom:
-          inReader &&
-          scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2,
+        edges: inReader ? touchReaderEdges(scroller) : null,
         el: e.target,
       };
     },
@@ -2232,8 +2273,18 @@ function setupGestures() {
       const dy = t.clientY - touch.startY;
 
       if (touch.mode === "undecided") {
-        if (Math.hypot(dx, dy) < 10) return;
-        if (Math.abs(dx) > 1.45 * Math.abs(dy)) {
+        const direction = resolveTouchPull(touch.edges, dx, dy);
+        if (direction && getReaderNeighbors()) {
+          // Claim an outward move before WebKit starts native overscroll.
+          if (Math.abs(dy) < 4) {
+            if (e.cancelable) e.preventDefault();
+            return;
+          }
+          touch.mode = "pull";
+          touch.direction = direction;
+        } else if (Math.hypot(dx, dy) < 10) {
+          return;
+        } else if (Math.abs(dx) > 1.45 * Math.abs(dy)) {
           if (canScrollHorizontallyAt(touch.el, -dx)) {
             touch.mode = "scroll";
             return;
@@ -2249,17 +2300,8 @@ function setupGestures() {
             return;
           }
         } else {
-          const neighbors = touch.inReader ? getReaderNeighbors() : null;
-          if (touch.canEdgePull && neighbors && dy > 0 && touch.atTop) {
-            touch.mode = "pull";
-            touch.direction = "previous";
-          } else if (touch.canEdgePull && neighbors && dy < 0 && touch.atBottom) {
-            touch.mode = "pull";
-            touch.direction = "next";
-          } else {
-            touch.mode = "scroll";
-            return;
-          }
+          touch.mode = "scroll";
+          return;
         }
       }
 
@@ -2270,7 +2312,7 @@ function setupGestures() {
         state.drag = { ...touch.target, distance: dist };
         applyLayout();
       } else if (touch.mode === "pull") {
-        e.preventDefault();
+        if (e.cancelable) e.preventDefault();
         const dist = Math.max(0, touch.direction === "previous" ? dy : -dy);
         touch.distance = dist;
         if (dist > touch.maxDistance) {
@@ -4620,9 +4662,7 @@ function wireEvents() {
       openItem(collBtn.dataset.collOpen, { entryId: collBtn.dataset.collEntry });
     }
   });
-  $("btn-load-more").addEventListener("click", () => {
-    loadList(false).catch(handleError);
-  });
+  $("btn-load-more").addEventListener("click", loadMoreItems);
 
   // Reader toolbar actions
   $("btn-toc").addEventListener("click", () => {
@@ -4932,6 +4972,13 @@ function wireEvents() {
       } catch (err) {
         handleError(err);
       }
+      return;
+    }
+
+    if (e.target.closest(".article-next")) {
+      const neighbors = getReaderNeighbors();
+      if (neighbors?.next) openItem(neighbors.next.id, { arrival: "below" });
+      else if (neighbors?.hasMore) loadMoreItems();
       return;
     }
 

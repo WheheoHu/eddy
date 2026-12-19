@@ -456,6 +456,23 @@ export function resolveTouchSwipeTarget(params, fingers, startX) {
   return target && { ...target, commit: TOUCH_SWIPE_COMMIT };
 }
 
+// A fresh finger contact, unlike a wheel event, cannot be momentum.
+// Snapshot the edges at touchstart so scrolling into an edge never turns
+// the page on that same drag. Allow for rounding and Safari overscroll.
+export function touchReaderEdges({ scrollTop, scrollHeight, clientHeight }) {
+  return {
+    top: scrollTop <= 2,
+    bottom: scrollHeight - clientHeight - scrollTop <= 2,
+  };
+}
+
+export function resolveTouchPull(edges, dx, dy) {
+  if (!edges || Math.abs(dx) > Math.abs(dy)) return null;
+  if (dy < 0 && edges.bottom) return "next";
+  if (dy > 0 && edges.top) return "previous";
+  return null;
+}
+
 // Reader blocks are laid out in document order. Saving progress on a page
 // turn at the end of a long article shouldn't measure every preceding block.
 export function firstVisibleBlock(blocks, top) {

@@ -23,8 +23,10 @@ import {
   firstVisibleBlock,
   fitTier,
   resolveSwipeTarget,
+  resolveTouchPull,
   resolveTouchSwipeTarget,
   tierAt,
+  touchReaderEdges,
 } from "../assets/web/layout.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
 
@@ -326,6 +328,22 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(resolveTouchSwipeTarget({ ...phone, canRead: true }, "left", 385), null, "browser forward edge");
   assertEq(resolveTouchSwipeTarget({ ...phone, tier: "medium" }, "right", 2), null, "tablet retains browser gestures");
   assert(edgePullTravel(1) === 116 && edgePullTravel(2) > 116 && edgePullTravel(2) < 164, "edgePullTravel rubber-band");
+
+  const scroller = { scrollTop: 600, clientHeight: 786, scrollHeight: 1786 };
+  const scrolling = touchReaderEdges(scroller);
+  scroller.scrollTop = 999.5;
+  assertEq(resolveTouchPull(scrolling, 0, -180), null, "scroll into the bottom without skipping ahead");
+  const atEnd = touchReaderEdges(scroller);
+  assertEq(resolveTouchPull(atEnd, 1, -3), "next", "a fresh finger can pull immediately after reaching the end");
+  assertEq(resolveTouchPull(atEnd, 0, 80), null, "scroll back up the article");
+  assertEq(resolveTouchPull(atEnd, 80, -10), null, "a horizontal swipe still returns to the list");
+  scroller.scrollTop = 1016;
+  assertEq(resolveTouchPull(touchReaderEdges(scroller), 0, -50), "next", "overscroll at the bottom");
+  scroller.scrollTop = -8;
+  assertEq(resolveTouchPull(touchReaderEdges(scroller), 0, 50), "previous", "overscroll at the top");
+  const short = touchReaderEdges({ scrollTop: 0, clientHeight: 786, scrollHeight: 786 });
+  assertEq(resolveTouchPull(short, 0, 50), "previous", "short article allows previous");
+  assertEq(resolveTouchPull(short, 0, -50), "next", "short article allows next");
 }
 
 {

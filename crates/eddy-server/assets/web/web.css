@@ -538,6 +538,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
 .compact-only { display: none; }
 #reader-col[data-compact="true"] .compact-hide { display: none !important; }
+@media (min-width: 701px) {
+  #reader-col[data-compact="true"] .compact-ai { display: none; }
+}
 #reader-col[data-compact="true"] .compact-only { display: inline-flex; }
 #reader-col[data-tier="narrowest"] #btn-reader-close { display: none !important; }
 
@@ -1502,7 +1505,8 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   font-size: 0.94em;
 }
 
-/* Series Footer & Bottom SequenceBar */
+/* Article and series navigation */
+.article-next { display: none; }
 .series-footer {
   margin-top: 36px;
   padding-top: 18px;
@@ -2041,6 +2045,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
     flex-wrap: wrap;
   }
   .sidebar-strip, .reader-strip { justify-content: space-around; }
+  .reader-strip { flex-wrap: nowrap; gap: 0; }
+  .reader-strip .icon-btn { flex: 1 1 42px; min-width: 0; max-width: 48px; }
+  #more-translate-group, #more-summary { display: none; }
   .strip-left, .strip-right { display: contents; }
   .sequence-bar {
     height: 48px;
@@ -2051,9 +2058,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .icon-btn { width: 42px; min-width: 42px; height: 42px; border-radius: 9px; }
   .icon-btn svg { width: 18px; height: 18px; }
   .icon-btn-aa { width: 42px; min-width: 42px; font-size: 14px; }
-  .switch-bar-compact { height: 34px; }
+  .switch-bar-compact { height: 34px; margin-right: 0; }
   .switch-bar-compact .switch-seg,
-  .switch-bar-compact .switch-knob { width: 36px; }
+  .switch-bar-compact .switch-knob { width: min(10vw, 36px); }
   .switch-bar-filter { height: 38px; padding: 3px; }
   .switch-bar-filter .switch-seg { width: clamp(42px, 13vw, 52px); height: 32px; }
   .switch-bar-filter .switch-knob { width: clamp(42px, 13vw, 52px); top: 3px; bottom: 3px; }
@@ -2094,13 +2101,14 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .item-row-content { gap: 3px; grid-template-columns: minmax(0, 1fr); }
   .item-row-meta { font-size: 13.5px; gap: 7px; }
   .feed-icon-sm { width: 16px; height: 16px; }
-  /* One line of metadata, then two lines shared by title and preview.
-     A wrapping title pushes the entire preview below the clip. */
+  /* Metadata has its own line. A three-line title takes precedence
+     over the optional single line of preview text. */
   .item-row-text, .item-row-title { font-size: 16.5px; line-height: 1.38; }
+  .item-row-title { -webkit-line-clamp: 3; }
   .item-row-text {
     display: block;
     overflow: hidden;
-    max-height: calc(2lh + 2px);
+    max-height: calc(3lh + 2px);
     overflow-wrap: anywhere;
   }
   .item-row-excerpt {
@@ -2115,6 +2123,30 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
   .reader-scroll {
     padding: 18px calc(18px + env(safe-area-inset-right, 0px)) 64px calc(18px + env(safe-area-inset-left, 0px));
+    overscroll-behavior-y: none;
+  }
+  .reader-scroll:has(.article-next:not([hidden])) { padding-bottom: 12px; }
+  .article-next {
+    display: block;
+    width: 100%;
+    margin-top: 24px;
+    padding: 14px 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    background: transparent;
+    color: var(--text2);
+    font: 500 13px/1.4 system-ui, sans-serif;
+    text-align: left;
+  }
+  .article-next:not(:disabled) { color: var(--accent); cursor: pointer; }
+  .article-next span {
+    display: block;
+    margin-top: 4px;
+    color: var(--text1);
+    font-size: 16px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .article-title { font-size: 1.42em; line-height: 1.28; }
   .summary-panel-body { padding: 4px 18px 14px; }
