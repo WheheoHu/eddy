@@ -239,7 +239,9 @@
                 </div>
               </div>
 
-              <div id="reader-outgoing" class="reader-scroll reader-outgoing" hidden aria-hidden="true">
+              <!-- The scroll views trade roles on each turn. The outgoing
+                   article stays in its original scroll view until it leaves. -->
+              <div id="reader-outgoing" class="reader-scroll" hidden inert>
                 <article id="reader-outgoing-article" class="reader-article"></article>
               </div>
 
@@ -247,15 +249,16 @@
                 <iframe id="pdf-frame" class="pdf-frame" title="PDF document"></iframe>
               </div>
 
-              <div id="reader-scroll" class="reader-scroll" data-reading-mode="bilingual">
-                <div id="reader-empty" class="empty-state reader-empty">
-                  <svg class="empty-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <path d="M4 6h16M4 10h12M4 14h16M4 18h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-                  </svg>
-                  <div class="empty-title">No Article Selected</div>
-                  <div class="small faint">J and K move through the list.</div>
-                </div>
-                <article id="reader-article" class="reader-article" hidden></article>
+              <div id="reader-empty" class="empty-state reader-empty">
+                <svg class="empty-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M4 6h16M4 10h12M4 14h16M4 18h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <div class="empty-title">No Article Selected</div>
+                <div class="small faint">J and K move through the list.</div>
+              </div>
+
+              <div id="reader-scroll" class="reader-scroll" hidden>
+                <article id="reader-article" class="reader-article"></article>
               </div>
             </div>
 

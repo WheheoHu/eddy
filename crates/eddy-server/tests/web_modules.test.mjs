@@ -20,8 +20,10 @@ import {
   computePaneLayout,
   createWheelTracker,
   edgePullTravel,
+  firstVisibleBlock,
   fitTier,
   resolveSwipeTarget,
+  resolveTouchSwipeTarget,
   tierAt,
 } from "../assets/web/layout.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
@@ -312,7 +314,33 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "reader", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "list", "narrowest reader -> list");
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "right", 100)?.place, "sidebar", "narrowest list -> sidebar");
   assertEq(resolveSwipeTarget({ tier: "narrowest", place: "list", canRead: true, viewportWidth: 390 }, "left", 100)?.place, "reader", "narrowest list -> reader");
+  const phone = { tier: "narrowest", place: "list", viewportWidth: 390 };
+  for (const start of [0, 2, 21, 22, 195]) {
+    const swipe = resolveTouchSwipeTarget(phone, "right", start);
+    assertEq(swipe?.place, "sidebar", `list opens sidebar from x=${start}`);
+    assertEq(swipe?.commit, 72, "edge and center use the same touch threshold");
+  }
+  const reading = { ...phone, place: "reader", canRead: true };
+  assertEq(resolveTouchSwipeTarget(reading, "right", 2), null, "reader retains browser back edge");
+  assertEq(resolveTouchSwipeTarget(reading, "right", 120)?.place, "list", "reader still supports in-app return");
+  assertEq(resolveTouchSwipeTarget({ ...phone, canRead: true }, "left", 385), null, "browser forward edge");
+  assertEq(resolveTouchSwipeTarget({ ...phone, tier: "medium" }, "right", 2), null, "tablet retains browser gestures");
   assert(edgePullTravel(1) === 116 && edgePullTravel(2) > 116 && edgePullTravel(2) < 164, "edgePullTravel rubber-band");
+}
+
+{
+  let reads = 0;
+  const blocks = Array.from({ length: 1024 }, (_, i) => ({
+    getBoundingClientRect() {
+      reads++;
+      return { bottom: 10 * (i + 1) };
+    },
+  }));
+  assertEq(firstVisibleBlock(blocks, 10230), blocks[1023], "page turn locates the final block");
+  assert(reads <= 10, "long articles need only logarithmic layout reads");
+  assertEq(firstVisibleBlock(blocks, 3), blocks[0], "first block partly visible");
+  assertEq(firstVisibleBlock(blocks, 15), blocks[1], "second block partly visible");
+  assertEq(firstVisibleBlock(blocks, 10400), blocks[1023], "footer keeps progress at the end");
 }
 
 // 9. Trackpad wheel classifier, momentum absorption & vertical edge pull

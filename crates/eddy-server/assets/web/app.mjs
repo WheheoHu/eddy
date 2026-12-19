@@ -40,13 +40,14 @@ import {
 import {
   DEFAULT_LIST_WIDTH,
   TOUCH_PULL_THRESHOLD,
-  TOUCH_SWIPE_COMMIT,
   clampListWidth,
   computePaneLayout,
   createWheelTracker,
   edgePullTravel,
+  firstVisibleBlock,
   fitTier,
   resolveSwipeTarget,
+  resolveTouchSwipeTarget,
   tierAt,
 } from "./layout.mjs";
 
@@ -124,7 +125,7 @@ const state = {
   prevReaderTitle: "",
   edgePullShift: 0,
   springTimer: null,
-  pageTurnTimer: null,
+  pageTurn: null,
   dialogResolve: null,
   ctx: null,
   contextTargetEl: null,
@@ -346,24 +347,26 @@ function applyLayout() {
     handle.style.left = `${layout.resizeHandle.x}px`;
   }
 
-  // Leading strip buttons (exactly one column leads at a time)
+  // A phone can reveal any strip mid-swipe. Keep its buttons in place
+  // before the gesture starts so they don't pop in on release.
+  const phone = layout.tier === "narrowest";
   const sideBtn = $("btn-sidebar-toggle");
-  sideBtn.hidden = layout.leading !== "sidebar";
+  sideBtn.hidden = !phone && layout.leading !== "sidebar";
   sideBtn.classList.toggle("on", layout.sidebarShown);
   sideBtn.title = layout.sidebarShown ? "Hide sidebar" : "Show sidebar";
   sideBtn.disabled =
     layout.tier === "narrow" && layout.sidebarShown && !state.activeItemId;
 
   const listSideBtn = $("btn-list-sidebar");
-  listSideBtn.hidden = layout.leading !== "list";
-  listSideBtn.classList.toggle("on", layout.sidebarShown);
-  listSideBtn.title = layout.sidebarShown ? "Hide sidebar" : "Show sidebar";
+  listSideBtn.hidden = !phone && layout.leading !== "list";
+  listSideBtn.classList.toggle("on", !phone && layout.sidebarShown);
+  listSideBtn.title = !phone && layout.sidebarShown ? "Hide sidebar" : "Show sidebar";
 
   const readerSideBtn = $("btn-reader-sidebar");
   const readerBackBtn = $("btn-reader-back");
   const readerLeads = layout.leading === "reader";
   readerSideBtn.hidden = !(readerLeads && layout.tier === "narrow");
-  readerBackBtn.hidden = !(readerLeads && layout.tier === "narrowest");
+  readerBackBtn.hidden = !phone;
 
   const closeBtn = $("btn-reader-close");
   closeBtn.hidden = !state.activeItemId;
@@ -414,9 +417,20 @@ function handleViewportResize() {
 function go(newPlace, opts = {}) {
   if (newPlace === "reader" && !state.activeItemId) return;
   const prevPlace = state.place;
+  if (prevPlace === "reader" && newPlace === "list" && state.tier === "narrowest") {
+    flushProgress(true).catch(() => {});
+  }
   state.place = newPlace;
   state.drag = null;
+  // History navigation can already have displayed the destination snapshot.
+  // Settle immediately instead of replaying the slide over it.
+  if (opts.fromPopState) $("workspace").classList.add("is-unfitted");
   applyLayout();
+  if (opts.fromPopState) {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      $("workspace").classList.remove("is-unfitted");
+    }));
+  }
   if (
     state.tier === "narrowest" &&
     !opts.fromPopState &&
@@ -528,7 +542,7 @@ function startLiveSocket() {
       state.syncRefreshTimer = setTimeout(() => {
         loadNavigation().catch(() => {});
         if (!state.searchQuery) {
-          loadList(true, { keepReader: true }).catch(() => {});
+          loadList(true, { retainPages: true }).catch(() => {});
         }
       }, 350);
     },
@@ -783,6 +797,7 @@ function updateListChrome(noteText) {
   $("btn-mark-all-read").hidden = isColl || Boolean(state.searchQuery);
   $("btn-clear-search").hidden = !state.searchQuery;
   $("list-filter-bar").hidden = !showFilter;
+  $("list-filter-switch").hidden = !showFilter;
   if (showFilter) {
     const idx = state.listFilter === "starred" ? 0 : state.listFilter === "unread" ? 1 : 2;
     updateSwitchBar($("list-filter-switch"), idx);
@@ -834,10 +849,11 @@ async function loadList(reset = true, opts = {}) {
   }
 
   const offset = reset ? 0 : state.items.length;
+  const pageSize = opts.retainPages ? Math.max(PAGE_SIZE, state.items.length) : PAGE_SIZE;
   const page = await rpc("items.list", {
     scope: queryScope,
     unread: unreadOnly,
-    limit: starredFilter && queryScope !== "starred" ? 200 : PAGE_SIZE,
+    limit: starredFilter && queryScope !== "starred" ? 200 : pageSize,
     offset,
   });
 
@@ -867,6 +883,27 @@ async function loadList(reset = true, opts = {}) {
   renderItemList();
 }
 
+// Progress and read receipts also arrive over the live socket. Preserve
+// unchanged rows (including their decoded icons) during those refreshes.
+const rowMarkup = new WeakMap();
+
+function updateListRows(rows) {
+  const list = $("item-list");
+  const children = list.children;
+  const common = Math.min(children.length, rows.length);
+  while (children.length > rows.length) list.lastElementChild.remove();
+  for (let i = 0; i < common; i++) {
+    if (rowMarkup.get(children[i]) !== rows[i]) {
+      children[i].outerHTML = rows[i];
+      rowMarkup.set(children[i], rows[i]);
+    }
+  }
+  if (common < rows.length) {
+    list.insertAdjacentHTML("beforeend", rows.slice(common).join(""));
+    for (let i = common; i < rows.length; i++) rowMarkup.set(children[i], rows[i]);
+  }
+}
+
 function renderItemList() {
   const listEl = $("item-list");
   if (state.items.length === 0) {
@@ -877,9 +914,8 @@ function renderItemList() {
   }
   const now = Date.now();
   const marksFinished = state.selection.type === "smart" && state.selection.smart === "continue";
-  listEl.innerHTML = state.items
-    .map((item, idx) => {
-      const active = item.id === state.activeItemId;
+  updateListRows(
+    state.items.map((item, idx) => {
       const snippet = state.searchHits ? state.searchHits[idx]?.snippet : item.excerpt;
       const source = item.feed || hostOf(item.url) || (item.format === "pdf" ? "PDF" : "Saved");
       const when = ago(item.published_at || item.added_at, now);
@@ -889,7 +925,7 @@ function renderItemList() {
         item.kind === "feed" && item.feed_id
           ? `<img class="feed-icon-sm" src="${escapeAttr("/api/feeds/" + encodeURIComponent(item.feed_id) + "/icon")}" alt="" loading="lazy">`
           : "";
-      return `<button type="button" class="item-row${active ? " active" : ""}${item.read ? " read" : ""}" data-item-id="${escapeAttr(item.id)}">
+      return `<button type="button" class="item-row" data-item-id="${escapeAttr(item.id)}">
         <span class="unread-square" aria-hidden="true"></span>
         <div class="item-row-content">
           <div class="item-row-meta">
@@ -898,12 +934,20 @@ function renderItemList() {
             ${done ? '<span class="done-check" aria-label="Finished">\u2713</span>' : inProgress ? progressRingSvg(item.progress) : ""}
             <span class="item-row-when">${escapeHtml(when)}</span>
           </div>
-          <div class="item-row-title">${escapeHtml(item.title || "Untitled")}</div>
-          ${snippet ? `<div class="item-row-excerpt">${escapeHtml(snippet)}</div>` : ""}
+          <div class="item-row-text">
+            <div class="item-row-title">${escapeHtml(item.title || "Untitled")}</div>
+            ${snippet ? `<div class="item-row-excerpt">${escapeHtml(snippet)}</div>` : ""}
+          </div>
         </div>
       </button>`;
     })
-    .join("");
+  );
+  // Both flags can change locally before the server refreshes the list.
+  state.items.forEach((item, i) => {
+    const row = listEl.children[i];
+    row.classList.toggle("active", item.id === state.activeItemId);
+    row.classList.toggle("read", Boolean(item.read));
+  });
 }
 
 function renderCollectionList(entries) {
@@ -944,20 +988,20 @@ function renderCollectionList(entries) {
   };
 
   if (!grouped) {
-    listEl.innerHTML = sorted.map(renderRow).join("");
+    updateListRows(sorted.map(renderRow));
     return;
   }
 
-  let html = "";
+  const rows = [];
   let first = true;
   for (const kind of KIND_ORDER) {
     const group = sorted.filter((e) => e.kind === kind);
     if (group.length === 0) continue;
-    html += `<div class="list-group-heading${first ? " first" : ""}">${escapeHtml(KIND_META[kind].plural)}</div>`;
-    html += group.map(renderRow).join("");
+    rows.push(`<div class="list-group-heading${first ? " first" : ""}">${escapeHtml(KIND_META[kind].plural)}</div>`);
+    for (const entry of group) rows.push(renderRow(entry));
     first = false;
   }
-  listEl.innerHTML = html;
+  updateListRows(rows);
 }
 
 /* ---------- Reader & Neighbors ---------- */
@@ -1004,25 +1048,20 @@ function inferArrivalSide(oldId, newId) {
 }
 
 function cancelPageTurn() {
-  clearTimeout(state.pageTurnTimer);
-  state.pageTurnTimer = null;
+  if (state.pageTurn) {
+    for (const animation of state.pageTurn) animation.cancel();
+    state.pageTurn = null;
+  }
   clearTimeout(state.springTimer);
   state.springTimer = null;
 
-  const outgoing = $("reader-outgoing");
-  const outgoingArticle = $("reader-outgoing-article");
-  outgoing.hidden = true;
-  outgoing.classList.remove("is-animating");
-  outgoing.style.transform = "";
-  outgoing.style.opacity = "";
-  outgoingArticle.replaceChildren();
-
+  $("reader-outgoing").hidden = true;
+  $("reader-outgoing-article").replaceChildren();
   for (const el of [$("reader-scroll"), $("pdf-container")]) {
     el.classList.remove(
       "is-pulling",
       "is-springing",
       "is-committing",
-      "is-page-turning",
       "is-page-from-below",
       "is-page-from-above"
     );
@@ -1044,22 +1083,52 @@ function springBackReaderScroll() {
   }, 240);
 }
 
-function runIncomingPageTurn(incomingSurface, arrival) {
-  const stage = $("reader-stage");
-  const outgoing = $("reader-outgoing");
-  const inStart = arrival === "above" ? "-100%" : "100%";
-  const outEnd = arrival === "above" ? "100%" : "-100%";
-  incomingSurface.classList.add(
-    arrival === "above" ? "is-page-from-above" : "is-page-from-below"
-  );
-  incomingSurface.style.transform = `translate3d(0, ${inStart}, 0)`;
-  void stage.offsetHeight;
-  outgoing.classList.add("is-animating");
-  outgoing.style.transform = `translate3d(0, ${outEnd}, 0) scale(0.985)`;
-  outgoing.style.opacity = "0.35";
-  incomingSurface.classList.add("is-page-turning");
-  incomingSurface.style.transform = "translate3d(0, 0, 0)";
-  state.pageTurnTimer = setTimeout(cancelPageTurn, 360);
+// Keep the rendered document, its images and scroll offset in place. Only
+// the empty surface needs to lay out a new document during a page turn.
+function prepareOutgoingPage(prevWasPdf) {
+  const spare = $("reader-outgoing");
+  const spareArticle = $("reader-outgoing-article");
+  if (prevWasPdf) {
+    spareArticle.innerHTML = `<header class="article-header"><div class="article-crumb">PDF</div><h1 class="article-title">${escapeHtml(state.prevReaderTitle || "Document")}</h1></header>`;
+    spare.hidden = false;
+    spare.scrollTop = 0;
+    return;
+  }
+
+  const current = $("reader-scroll");
+  const article = $("reader-article");
+  $("doc-body")?.removeAttribute("id");
+  current.inert = true;
+  spare.inert = false;
+  [current.id, spare.id] = [spare.id, current.id];
+  [article.id, spareArticle.id] = [spareArticle.id, article.id];
+}
+
+function runIncomingPageTurn(surface, arrival, offset) {
+  const phone = state.tier === "narrowest";
+  const direction = arrival === "above" ? -1 : 1;
+  const timing = {
+    duration: phone ? 260 : 340,
+    easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    fill: "both",
+  };
+  // Start the incoming edge exactly where the drag left the outgoing edge.
+  // Explicit keyframes avoid a synchronous layout to start a CSS transition.
+  const start = `calc(${direction * 100}% + ${offset}px)`;
+  const end = `translate3d(0, ${-direction * 100}%, 0)`;
+  if (!phone) surface.classList.add(`is-page-from-${arrival}`);
+  const outgoing = $("reader-outgoing").animate([
+    { transform: `translate3d(0, ${offset}px, 0)` },
+    phone ? { transform: end } : { transform: end + " scale(0.985)", opacity: 0.35 },
+  ], timing);
+  const incoming = surface.animate([
+    { transform: `translate3d(0, ${start}, 0)` },
+    { transform: "translate3d(0, 0, 0)" },
+  ], timing);
+  state.pageTurn = [outgoing, incoming];
+  incoming.onfinish = () => {
+    if (state.pageTurn?.[1] === incoming) cancelPageTurn();
+  };
 }
 
 function syncReaderStatusButtons() {
@@ -1480,7 +1549,7 @@ function renderReader(opts = {}) {
   if (!b) {
     cancelPageTurn();
     $("reader-empty").hidden = false;
-    $("reader-article").hidden = true;
+    $("reader-scroll").hidden = true;
     $("reader-actions").hidden = true;
     $("pdf-container").hidden = true;
     $("pdf-mode-switch").hidden = true;
@@ -1492,63 +1561,25 @@ function renderReader(opts = {}) {
     return;
   }
 
-  const preserveScrollTop = opts.preserveScroll ? $("reader-scroll").scrollTop : null;
-
+  const previous = $("reader-scroll");
+  const preserveScrollTop = opts.preserveScroll ? previous.scrollTop : null;
   const arrival = state.nextArrival;
   state.nextArrival = null;
-  const reduceMotion = Boolean(
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-  );
-  const scroller = $("reader-scroll");
-  const articleEl = $("reader-article");
   const pdfContainer = $("pdf-container");
   const prevWasPdf = !pdfContainer.hidden;
-  const hadOutgoingContent =
-    prevWasPdf ||
-    (!scroller.hidden && !articleEl.hidden && articleEl.childNodes.length > 0);
-  const shouldTurnPage = Boolean(
+  const shouldTurnPage =
     (arrival === "below" || arrival === "above") &&
-      hadOutgoingContent &&
-      !reduceMotion
-  );
-
-  if (shouldTurnPage) {
-    const stage = $("reader-stage");
-    const stageRect = stage.getBoundingClientRect();
-    const prevSurface = prevWasPdf ? pdfContainer : scroller;
-    const liveOffsetY =
-      stageRect.height > 0
-        ? Math.max(
-            -stageRect.height,
-            Math.min(
-              stageRect.height,
-              prevSurface.getBoundingClientRect().top - stageRect.top
-            )
-          )
-        : 0;
-    const prevScrollTop = prevWasPdf ? 0 : scroller.scrollTop;
-    const prevReadingMode = scroller.dataset.readingMode || "original";
-
-    cancelPageTurn();
-
-    const outgoing = $("reader-outgoing");
-    const outgoingArticle = $("reader-outgoing-article");
-    if (!prevWasPdf) {
-      for (const el of articleEl.querySelectorAll("[id]")) {
-        el.removeAttribute("id");
-      }
-      outgoingArticle.replaceChildren(...articleEl.childNodes);
-    } else {
-      outgoingArticle.innerHTML = `<header class="article-header"><div class="article-crumb">PDF</div><h1 class="article-title">${escapeHtml(state.prevReaderTitle || "Document")}</h1></header>`;
-    }
-    outgoing.dataset.readingMode = prevReadingMode;
-    outgoing.hidden = false;
-    outgoing.scrollTop = prevScrollTop;
-    outgoing.style.transform = `translate3d(0, ${liveOffsetY.toFixed(1)}px, 0)`;
-    outgoing.style.opacity = "1";
-  } else {
-    cancelPageTurn();
+    (prevWasPdf || !previous.hidden) &&
+    !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let offset = 0;
+  if (shouldTurnPage && previous.classList.contains("is-committing")) {
+    // The release glide may still be in flight when the request completes.
+    offset = previous.getBoundingClientRect().top - $("reader-stage").getBoundingClientRect().top;
   }
+  cancelPageTurn();
+  if (shouldTurnPage) prepareOutgoingPage(prevWasPdf);
+  const scroller = $("reader-scroll");
+  const articleEl = $("reader-article");
 
   $("reader-empty").hidden = true;
   $("reader-actions").hidden = false;
@@ -1643,14 +1674,13 @@ function renderReader(opts = {}) {
       $("pdf-frame").setAttribute("src", targetSrc);
     }
     if (shouldTurnPage) {
-      runIncomingPageTurn(pdfContainer, arrival);
+      runIncomingPageTurn(pdfContainer, arrival, offset);
     }
     return;
   }
 
   pdfContainer.hidden = true;
   scroller.hidden = false;
-  articleEl.hidden = false;
 
   const metaParts = [];
   if (item.author) metaParts.push(item.author);
@@ -1728,7 +1758,7 @@ function renderReader(opts = {}) {
   }
 
   if (shouldTurnPage) {
-    runIncomingPageTurn(scroller, arrival);
+    runIncomingPageTurn(scroller, arrival, offset);
   }
 }
 
@@ -1792,14 +1822,7 @@ function measureCurrentReadingPosition() {
   const atEnd =
     scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
 
-  let topBlock = blocks[0];
-  for (const el of blocks) {
-    const r = el.getBoundingClientRect();
-    if (r.bottom > sRect.top + 12) {
-      topBlock = el;
-      break;
-    }
-  }
+  const topBlock = firstVisibleBlock(blocks, sRect.top + 12);
   const blockId = topBlock.dataset.blockId;
   let offset = 0;
 
@@ -1890,7 +1913,11 @@ async function markItemState(id, mark, opts = {}) {
   };
   apply(state.reader?.item);
   for (const it of state.items) apply(it);
-  renderItemList();
+  if (opts.silent && mark === "read") {
+    $("item-list").querySelector(`[data-item-id="${CSS.escape(id)}"]`)?.classList.add("read");
+  } else if (state.searchQuery || !isCollectionSelection()) {
+    renderItemList();
+  }
   if (state.reader?.item.id === id) syncReaderStatusButtons();
   loadNavigation().catch(() => {});
 }
@@ -1960,12 +1987,9 @@ async function setTagOnActive(name, on) {
 /* ---------- Edge Pull Visual Feedback ---------- */
 
 function showEdgePull(direction, progress, armed) {
-  const neighbors = getReaderNeighbors();
-  if (!neighbors) return;
-  if (state.pageTurnTimer || state.springTimer) {
+  if (state.pageTurn || state.springTimer) {
     cancelPageTurn();
   }
-  const target = direction === "previous" ? neighbors.prev : neighbors.next;
   const scroller = $("reader-scroll");
   const ind = $("edge-indicator");
   const fill = $("edge-indicator-fill");
@@ -1974,10 +1998,21 @@ function showEdgePull(direction, progress, armed) {
   const travel = edgePullTravel(progress);
   const shift = direction === "next" ? -travel : travel;
   state.edgePullShift = shift;
-  scroller.classList.remove("is-springing", "is-committing");
-  scroller.classList.add("is-pulling");
   scroller.style.transform = `translate3d(0, ${shift.toFixed(1)}px, 0)`;
 
+  // Only the two transforms need to change on every drag frame.
+  fill.style.transform = `scaleX(${Math.min(1, progress)})`;
+  if (
+    !ind.hidden &&
+    ind.classList.contains("is-top") === (direction === "previous") &&
+    (fill.hidden || ind.classList.contains("is-armed") === armed)
+  ) return;
+
+  const neighbors = getReaderNeighbors();
+  if (!neighbors) return;
+  const target = direction === "previous" ? neighbors.prev : neighbors.next;
+  scroller.classList.remove("is-springing", "is-committing");
+  scroller.classList.add("is-pulling");
   ind.hidden = false;
   ind.classList.toggle("is-top", direction === "previous");
   ind.classList.toggle("is-bottom", direction === "next");
@@ -1985,14 +2020,12 @@ function showEdgePull(direction, progress, armed) {
   $("edge-icon-up").hidden = direction !== "previous";
   $("edge-icon-down").hidden = direction !== "next";
 
+  fill.hidden = !target;
   if (target) {
-    const pct = Math.min(100, Math.max(0, progress * 100));
-    fill.style.width = `${pct.toFixed(1)}%`;
     label.textContent = armed
       ? `Release to open: ${target.title}`
       : `${direction === "previous" ? "Previous" : "Next"}: ${target.title}`;
   } else {
-    fill.style.width = "0%";
     label.textContent =
       direction === "previous" ? neighbors.prevEndLabel : neighbors.nextEndLabel;
   }
@@ -2152,14 +2185,17 @@ function setupGestures() {
 
   // Mobile / iPad single-finger touch gestures
   let touch = null;
+  let pullFrame = null;
 
   ws.addEventListener(
     "touchstart",
     (e) => {
-      if (hasModalOpen() || e.touches.length !== 1) return;
+      if (hasModalOpen() || e.touches.length !== 1) {
+        finishTouch(true);
+        return;
+      }
       const t = e.touches[0];
       const now = performance.now();
-      const vw = window.innerWidth || 390;
       const scroller = $("reader-scroll");
       const inReader =
         Boolean(state.reader) &&
@@ -2175,7 +2211,6 @@ function setupGestures() {
         distance: 0,
         maxDistance: 0,
         retracted: false,
-        canHorizontalTouch: t.clientX >= 22 && t.clientX <= vw - 22,
         canEdgePull: now - state.lastScrollTopChangeAt >= 150,
         inReader,
         atTop: inReader && scroller.scrollTop <= 1,
@@ -2199,16 +2234,16 @@ function setupGestures() {
       if (touch.mode === "undecided") {
         if (Math.hypot(dx, dy) < 10) return;
         if (Math.abs(dx) > 1.45 * Math.abs(dy)) {
-          if (!touch.canHorizontalTouch || canScrollHorizontallyAt(touch.el, -dx)) {
+          if (canScrollHorizontallyAt(touch.el, -dx)) {
             touch.mode = "scroll";
             return;
           }
           const fingers = dx > 0 ? "right" : "left";
-          const target = resolveSwipeTarget(layoutParams(), fingers, touch.startX);
+          const target = resolveTouchSwipeTarget(layoutParams(), fingers, touch.startX);
           if (target) {
             touch.mode = "swipe";
             touch.fingers = fingers;
-            touch.target = { ...target, commit: TOUCH_SWIPE_COMMIT };
+            touch.target = target;
           } else {
             touch.mode = "scroll";
             return;
@@ -2244,8 +2279,13 @@ function setupGestures() {
         } else if (touch.maxDistance - dist >= 12) {
           touch.retracted = true;
         }
-        const progress = dist / TOUCH_PULL_THRESHOLD;
-        showEdgePull(touch.direction, progress, progress >= 1 && !touch.retracted);
+        if (pullFrame === null) {
+          pullFrame = requestAnimationFrame(() => {
+            pullFrame = null;
+            const progress = touch.distance / TOUCH_PULL_THRESHOLD;
+            showEdgePull(touch.direction, progress, progress >= 1 && !touch.retracted);
+          });
+        }
       }
     },
     { passive: false }
@@ -2266,6 +2306,8 @@ function setupGestures() {
         applyLayout();
       }
     } else if (touch.mode === "pull") {
+      cancelAnimationFrame(pullFrame);
+      pullFrame = null;
       const committed =
         !cancelled &&
         !touch.retracted &&
@@ -4140,7 +4182,28 @@ function setupLongPressContextMenus() {
 
 /* ---------- Event Wiring ---------- */
 
+// Reuse the same controls and listeners when crossing the mobile breakpoint.
+function setupPhoneToolbars() {
+  const mobile = window.matchMedia("(max-width: 700px)");
+  const settings = $("btn-settings");
+  const filter = $("list-filter-switch");
+  const clear = $("btn-clear-search");
+  function arrange() {
+    if (mobile.matches) {
+      document.querySelector(".sidebar-strip").append(settings);
+      document.querySelector(".list-strip .strip-right").before(filter, clear);
+    } else {
+      $("sidebar-mode-bar").append(settings);
+      $("list-filter-bar").append(filter);
+      $("list-title").after(clear);
+    }
+  }
+  if (mobile.matches) arrange();
+  mobile.addEventListener("change", arrange);
+}
+
 function wireEvents() {
+  setupPhoneToolbars();
   window.addEventListener("resize", () => {
     closeContextMenu();
     handleViewportResize();
@@ -4181,7 +4244,6 @@ function wireEvents() {
       return;
     }
     if (state.tier === "narrowest" && state.place === "reader") {
-      flushProgress(true).catch(() => {});
       go("list", { fromPopState: true });
     } else if (state.tier === "narrowest" && state.place === "sidebar") {
       go("list", { fromPopState: true });
@@ -4261,7 +4323,7 @@ function wireEvents() {
     activateContextItem("sub", Number(btn.dataset.ctxIdx), btn);
   });
 
-  for (const scrollerId of ["sidebar-scroll", "list-scroll", "reader-scroll", "toc-list"]) {
+  for (const scrollerId of ["sidebar-scroll", "list-scroll", "reader-scroll", "reader-outgoing", "toc-list"]) {
     $(scrollerId).addEventListener(
       "scroll",
       () => {
@@ -4296,10 +4358,7 @@ function wireEvents() {
   $("btn-sidebar-toggle").addEventListener("click", toggleSidebarAction);
   $("btn-list-sidebar").addEventListener("click", toggleSidebarAction);
   $("btn-reader-sidebar").addEventListener("click", toggleSidebarAction);
-  $("btn-reader-back").addEventListener("click", () => {
-    flushProgress(true).catch(() => {});
-    go("list");
-  });
+  $("btn-reader-back").addEventListener("click", () => go("list"));
   $("btn-reader-close").addEventListener("click", () => {
     if (state.tier === "wide" || state.tier === "medium") {
       closeActiveItem();
@@ -4827,7 +4886,8 @@ function wireEvents() {
   });
 
   // Reader article interactions
-  $("reader-article").addEventListener("click", async (e) => {
+  $("reader-stage").addEventListener("click", async (e) => {
+    if (!e.target.closest("#reader-article")) return;
     const langBtn = e.target.closest("[data-pick-code-lang]");
     if (langBtn && state.reader?.item?.id) {
       e.stopPropagation();
@@ -4901,17 +4961,18 @@ function wireEvents() {
   });
 
   // Scroll progress tracking & edge-settle timestamp
-  $("reader-scroll").addEventListener(
+  $("reader-stage").addEventListener(
     "scroll",
-    () => {
-      const top = $("reader-scroll").scrollTop;
+    (e) => {
+      if (e.target.id !== "reader-scroll") return;
+      const top = e.target.scrollTop;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
       }
       scheduleProgressReport();
     },
-    { passive: true }
+    { passive: true, capture: true }
   );
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {

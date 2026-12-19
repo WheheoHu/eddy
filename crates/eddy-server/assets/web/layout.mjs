@@ -446,6 +446,29 @@ export function resolveSwipeTarget(params, fingers, pointerX = 0) {
   return null;
 }
 
+// The list has no earlier history entry on a phone. Its left edge belongs
+// to the sidebar. Leave the other edges available to browser navigation.
+export function resolveTouchSwipeTarget(params, fingers, startX) {
+  const fromList = params.tier === "narrowest" && params.place === "list";
+  if (startX < 22 && !(fromList && fingers === "right")) return null;
+  if (startX > params.viewportWidth - 22) return null;
+  const target = resolveSwipeTarget(params, fingers, startX);
+  return target && { ...target, commit: TOUCH_SWIPE_COMMIT };
+}
+
+// Reader blocks are laid out in document order. Saving progress on a page
+// turn at the end of a long article shouldn't measure every preceding block.
+export function firstVisibleBlock(blocks, top) {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (blocks[mid].getBoundingClientRect().bottom > top) hi = mid;
+    else lo = mid + 1;
+  }
+  return blocks[lo];
+}
+
 /**
  * Rubber-band displacement for top/bottom edge pull in the reader
  * (ported from GestureContainer.travel in ReaderGestures.swift).
