@@ -135,9 +135,8 @@ pub(crate) struct Inner {
     /// One request per AI cache key at a time; whoever waits finds it cached.
     pub ai_requests:
         parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Items whose full text was fetched or tried in the background this
-    /// session; opening them doesn't try again.
-    pub full_text_tried: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Background refresh and readers can await the same extraction.
+    pub full_text_requests: crate::fulltext::FullTextRequests,
     pub search: Option<eddy_search::SearchIndex>,
     /// The engine itself, for background tasks started from `&self`.
     pub me: std::sync::Weak<Inner>,
@@ -227,7 +226,7 @@ impl Engine {
             )),
             summary_gate: parking_lot::Mutex::new((1, Arc::new(tokio::sync::Semaphore::new(1)))),
             ai_requests: parking_lot::Mutex::new(Default::default()),
-            full_text_tried: parking_lot::Mutex::new(Default::default()),
+            full_text_requests: Default::default(),
             search: eddy_search::SearchIndex::open(&data_dir.join("index")).ok(),
             live: parking_lot::Mutex::new(None),
             hub_down_since: parking_lot::Mutex::new(None),

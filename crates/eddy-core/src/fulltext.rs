@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use tokio::sync::OnceCell;
 
 use eddy_doc::{ConvertOptions, SCHEMA_VERSION, html_to_document};
 use eddy_extract::{extract, is_truncated, truncation_hint};
@@ -22,6 +24,9 @@ const AUTO_FETCH_CAP: usize = 30;
 const AUTO_FETCH_CONCURRENCY: usize = 3;
 /// Setting holding the ordered full-text rules; it syncs.
 const RULES_KEY: &str = "full_text_rules";
+
+type FullTextRequest = OnceCell<std::result::Result<(), String>>;
+pub(crate) type FullTextRequests = parking_lot::Mutex<HashMap<String, Weak<FullTextRequest>>>;
 
 impl Inner {
     pub(crate) fn full_text_rules(&self) -> Result<Vec<FullTextRule>> {
@@ -189,10 +194,20 @@ impl Inner {
                 title: extracted.title.as_deref(),
             },
         );
-        if document.text_len() < feed_len / 2 {
+        if document.blocks.is_empty() || document.text_len() < feed_len / 2 {
             return Err(EngineError::Invalid(
                 "抓到的正文比订阅里的还短，已保留订阅内容。".into(),
             ));
+        }
+        // A slow response must not undo a newer version choice or a rule
+        // changed to Never while the request was in flight.
+        if background {
+            let latest = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
+            if latest.item.current_version != row.item.current_version
+                || !self.wants_full_text(&latest, &self.full_text_rules()?)
+            {
+                return self.current_document(item_id)?.ok_or(EngineError::NotFound);
+            }
         }
         let pin = row.item.kind != ItemKind::Feed;
         let ingested = self.store_page_document(
@@ -238,9 +253,25 @@ impl Inner {
             }
             return Err(EngineError::Invalid("这篇文章没有订阅里的版本。".into()));
         };
-        let document = self
+        let Some(document) = self
             .load_version(version, Some(&row.item.title))?
-            .ok_or_else(|| EngineError::Invalid("这个版本的内容已不在本机。".into()))?;
+            .filter(|doc| !on || !doc.blocks.is_empty())
+        else {
+            if on {
+                return self.fetch_full_text(item_id, false).await;
+            }
+            return Err(EngineError::Invalid("这个版本的内容已不在本机。".into()));
+        };
+        self.use_version(&row, version, document)
+    }
+
+    fn use_version(
+        &self,
+        row: &ItemRow,
+        version: &ContentVersion,
+        document: eddy_model::Document,
+    ) -> Result<LoadedDocument> {
+        let item_id = &row.item.id;
         if row.item.current_version.as_deref() != Some(version.hash.as_str()) {
             let ingested = Ingested {
                 version: version.clone(),
@@ -502,7 +533,7 @@ impl Inner {
                         .current_document(&row.item.id)
                         .ok()
                         .flatten()
-                        .is_some_and(|d| truncation_hint(&d.document))
+                        .map_or(row.item.text_len == 0, |d| truncation_hint(&d.document))
             }
         };
         // Media links have no article to fetch; the Gallery resolves them.
@@ -532,9 +563,6 @@ impl Inner {
         if candidates.is_empty() {
             return candidates;
         }
-        self.full_text_tried
-            .lock()
-            .extend(candidates.iter().cloned());
         let inner = self.clone();
         let scheduled = candidates.clone();
         tokio::spawn(async move {
@@ -543,11 +571,7 @@ impl Inner {
                 .for_each_concurrent(AUTO_FETCH_CONCURRENCY, |id| {
                     let inner = inner.clone();
                     async move {
-                        if let Err(e) = inner.fetch_full_text(&id, true).await {
-                            inner
-                                .platform
-                                .log(LogLevel::Info, &format!("auto full text skipped: {e}"));
-                        }
+                        let _ = inner.ensure_rule_text(&id).await;
                         inner.auto_ai(vec![id]);
                     }
                 })
@@ -556,59 +580,127 @@ impl Inner {
         scheduled
     }
 
-    /// Whether opening the item fetches its full text: the rules want it
-    /// and it never had one (switched back to the feed's version, it stays
-    /// there), and it wasn't tried this session.
+    /// Preserve a reader's choice to show a readable feed version. An
+    /// empty feed or missing cache cannot stand in for a readable article.
     pub(crate) fn full_text_on_open(&self, item_id: &str) -> Result<bool> {
-        if self.options.server_role || self.full_text_tried.lock().contains(item_id) {
+        if self.options.server_role {
             return Ok(false);
         }
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
-        Ok(row.item.kind == ItemKind::Feed
-            && !self
-                .store
-                .content_versions(item_id)?
+        if row.item.kind != ItemKind::Feed {
+            return Ok(false);
+        }
+        let versions = self.store.content_versions(item_id)?;
+        if versions
+            .iter()
+            .any(|v| v.origin == ContentOrigin::Extracted)
+            && let Some(current) = versions
                 .iter()
-                .any(|v| v.origin == ContentOrigin::Extracted)
-            && self.wants_full_text(&row, &self.full_text_rules()?))
+                .find(|v| Some(&v.hash) == row.item.current_version.as_ref())
+            && self.version_has_content(current, &row.item.title)?
+        {
+            return Ok(false);
+        }
+        Ok(self.wants_full_text(&row, &self.full_text_rules()?))
+    }
+
+    fn version_has_content(&self, version: &ContentVersion, title: &str) -> Result<bool> {
+        // Avoid decoding complete cached articles for a synchronous UI
+        // hint. Zero text length may still be a readable picture post.
+        if version.text_len > 0
+            && version.doc_schema == Some(SCHEMA_VERSION)
+            && let Some(blob) = version.doc_blob.as_deref()
+            && self.store.has_blob(blob)?
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .load_version(version, Some(title))?
+            .is_some_and(|doc| !doc.blocks.is_empty()))
+    }
+
+    /// Register only work that is actually running. A reader can start a
+    /// queued item immediately. The last waiter drops the result, including
+    /// failures, so a later visit after connectivity returns can retry.
+    async fn ensure_rule_text(&self, id: &str) -> std::result::Result<(), String> {
+        let request = {
+            let mut requests = self.full_text_requests.lock();
+            requests.retain(|_, task| task.strong_count() > 0);
+            let slot = requests.entry(id.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let task = Arc::new(OnceCell::new());
+                *slot = Arc::downgrade(&task);
+                task
+            })
+        };
+        request
+            .get_or_init(|| async {
+                self.resolve_rule_text(id).await.map_err(|e| {
+                    self.platform
+                        .log(LogLevel::Info, &format!("auto full text skipped: {e}"));
+                    e.to_string()
+                })
+            })
+            .await
+            .clone()
+    }
+
+    async fn resolve_rule_text(&self, id: &str) -> Result<()> {
+        // Both the rules and current version can change while queued.
+        if !self.full_text_on_open(id)? {
+            return Ok(());
+        }
+        let row = self.store.item(id)?.ok_or(EngineError::NotFound)?;
+        for version in self.store.content_versions(id)?.iter().rev() {
+            if version.origin == ContentOrigin::Extracted
+                && let Some(doc) = self.load_version(version, Some(&row.item.title))?
+                && !doc.blocks.is_empty()
+            {
+                self.use_version(&row, version, doc)?;
+                return Ok(());
+            }
+        }
+        self.fetch_full_text(id, true).await?;
+        Ok(())
     }
 
     /// The rules as they are now, applied to an item being opened, which
     /// may have arrived before them: the full text first, then the
     /// automatic AI rules on what is current. The fetch and the background
     /// AI work go on if the caller stops waiting.
-    pub(crate) async fn apply_rules(self: &Arc<Self>, item_id: &str) -> Result<RulesOnOpen> {
+    pub(crate) async fn apply_reader_rules(
+        self: &Arc<Self>,
+        item_id: &str,
+        shown: Option<String>,
+    ) -> Result<RulesOnOpen> {
         if self.options.server_role {
             return Ok(RulesOnOpen::default());
         }
-        let fetch = self.full_text_on_open(item_id)?
-            && self.full_text_tried.lock().insert(item_id.to_string());
         let inner = self.clone();
         let id = item_id.to_string();
         let work = tokio::spawn(async move {
             let mut applied = RulesOnOpen::default();
-            if fetch {
-                match inner.fetch_full_text(&id, true).await {
-                    Ok(doc) => applied.document = Some(doc),
-                    Err(e) => {
-                        inner
-                            .platform
-                            .log(LogLevel::Info, &format!("full text on open skipped: {e}"));
-                        applied.full_text_error = Some(e.to_string());
-                    }
-                }
+            if let Err(message) = inner.ensure_rule_text(&id).await {
+                applied.full_text_error = Some(message);
+            }
+            // A refresh can finish between document() and apply_rules().
+            // Compare to the reader's version, not the one at task start.
+            let row = inner.store.item(&id)?.ok_or(EngineError::NotFound)?;
+            if row.item.kind == ItemKind::Feed && row.item.current_version != shown {
+                applied.document = inner.current_document(&id)?;
             }
             (applied.summarize, applied.translate) = inner.auto_ai_on_open(&id);
-            applied
+            Ok(applied)
         });
-        work.await.map_err(|e| EngineError::Invalid(e.to_string()))
+        work.await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?
     }
 }
 
 /// What the rules did and ask for as an item is opened.
 #[derive(Clone, Debug, Default)]
 pub struct RulesOnOpen {
-    /// The full text, fetched for them.
+    /// The current document, if it differs from the reader's copy.
     pub document: Option<LoadedDocument>,
     /// Why the full text they wanted wasn't fetched.
     pub full_text_error: Option<String>,
@@ -720,9 +812,6 @@ impl Engine {
 
     /// Replaces the rules; they sync like other settings.
     pub fn set_full_text_rules(&self, rules: Vec<FullTextRule>) -> Result<()> {
-        // Items tried under earlier rules (e.g. skipped under Automatic) can be
-        // fetched again under the new rules.
-        self.inner.full_text_tried.lock().clear();
         self.inner.record(
             Entity::Setting,
             RULES_KEY,
@@ -777,10 +866,42 @@ impl Engine {
         self.inner.set_full_text(item_id, on).await
     }
 
+    /// Whether switching back from the extracted article would show content.
+    /// Check the same feed version as set_full_text without selecting it.
+    pub fn has_feed_content(&self, item_id: &str) -> Result<bool> {
+        let versions = self.inner.store.content_versions(item_id)?;
+        let Some(feed) = versions
+            .iter()
+            .rev()
+            .find(|v| v.origin == ContentOrigin::Feed)
+        else {
+            return Ok(false);
+        };
+        let row = self
+            .inner
+            .store
+            .item(item_id)?
+            .ok_or(EngineError::NotFound)?;
+        self.inner.version_has_content(feed, &row.item.title)
+    }
+
     /// Applies the full-text and automatic AI rules to an item as it is
     /// opened, so they reach items that arrived before them.
     pub async fn apply_rules(&self, item_id: &str) -> Result<RulesOnOpen> {
-        self.inner.apply_rules(item_id).await
+        let shown = self
+            .inner
+            .current_document(item_id)?
+            .map(|doc| doc.version.hash);
+        self.apply_reader_rules(item_id, shown).await
+    }
+
+    /// Also reconcile a version already on screen with background downloads.
+    pub async fn apply_reader_rules(
+        &self,
+        item_id: &str,
+        shown: Option<String>,
+    ) -> Result<RulesOnOpen> {
+        self.inner.apply_reader_rules(item_id, shown).await
     }
 
     /// Whether `apply_rules` is about to fetch the item's full text.

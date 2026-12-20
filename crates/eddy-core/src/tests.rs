@@ -491,6 +491,7 @@ async fn full_text_switches_off_and_back_without_refetching_and_stays() {
     // On the first time fetches the page.
     let full = engine.set_full_text(&id, true).await.unwrap();
     assert_eq!(full.version.origin, ContentOrigin::Extracted);
+    assert!(engine.has_feed_content(&id).unwrap());
     let fetched = page_requests().await;
     assert!(fetched > 0);
 
@@ -3807,6 +3808,58 @@ async fn inline_svg_data_uri_image_decodes_without_network() {
     assert_eq!(bytes, svg.as_bytes());
 }
 
+/// Import the actual feed bodies before enabling a source rule, so only the
+/// test starts the page fetch. Returns the posts linking to /2 and /1.
+async fn posts_for_full_text_rule(
+    engine: &Engine,
+    pages: &MockServer,
+    body: &str,
+    mode: eddy_model::FullTextMode,
+) -> (eddy_model::Item, eddy_model::Item) {
+    use eddy_model::{FullTextMode, FullTextRule, FullTextScope};
+    let server = mock_freshrss_linking(&pages.uri()).await;
+    let post = |n, title, read| {
+        let mut item = item_at(&pages.uri(), n, title, read);
+        item["summary"]["content"] = json!(body);
+        item
+    };
+    Mock::given(method("GET"))
+        .and(path_regex(
+            "^/api/greader.php/reader/api/0/stream/contents/.*",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [post(1, "Old post", true), post(2, "New post", false)]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    engine
+        .set_full_text_rules(vec![FullTextRule {
+            scope: FullTextScope::All,
+            mode: FullTextMode::Never,
+        }])
+        .unwrap();
+    engine
+        .configure_freshrss(&server.uri(), "me", "secret")
+        .await
+        .unwrap();
+    engine.refresh().await.unwrap();
+    let items = engine.items(&ItemQuery::default()).unwrap();
+    let find = |title: &str| {
+        items
+            .iter()
+            .find(|r| r.item.title == title)
+            .unwrap()
+            .item
+            .clone()
+    };
+    let new = find("New post");
+    engine
+        .set_source_full_text_rule(new.source_id.as_deref().unwrap(), Some(mode))
+        .unwrap();
+    (new, find("Old post"))
+}
+
 #[tokio::test]
 async fn always_full_text_fetches_even_when_not_truncated_and_after_earlier_skip() {
     use eddy_model::{ContentOrigin, FullTextMode as M};
@@ -3839,56 +3892,24 @@ async fn always_full_text_fetches_even_when_not_truncated_and_after_earlier_skip
         .mount(&pages)
         .await;
 
-    let server = mock_freshrss_linking(&pages.uri()).await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
+    let feed_html = format!(
+        "<p>{} Read more</p>",
+        "Body of New post with details. ".repeat(18)
+    );
+    let (new_item, old_item) = posts_for_full_text_rule(&engine, &pages, &feed_html, M::Auto).await;
+
+    // The trailing marker prompts a real fetch under Auto, but the original
+    // page doesn't add enough text to replace the feed's ~600 characters.
+    assert!(engine.full_text_on_open(&new_item.id).unwrap());
+    let skipped = engine.apply_rules(&new_item.id).await.unwrap();
+    assert!(skipped.document.is_none() && skipped.full_text_error.is_some());
+    assert_eq!(pages.received_requests().await.unwrap().len(), 1);
+
+    // Always accepts the same page.
     engine
-        .configure_freshrss(&server.uri(), "me", "secret")
-        .await
-        .unwrap();
-    engine.refresh().await.unwrap();
-
-    // Replace item 2's feed body with a medium body (~600 chars) that isn't
-    // 1.5x+200 shorter than `similar_page`, and simulate an earlier attempt
-    // leaving its ID in `full_text_tried`.
-    let items = engine.items(&ItemQuery::default()).unwrap();
-    let new_item = items
-        .iter()
-        .find(|r| r.item.title == "New post")
-        .unwrap()
-        .item
-        .clone();
-    let old_item = items
-        .iter()
-        .find(|r| r.item.title == "Old post")
-        .unwrap()
-        .item
-        .clone();
-    let source_id = new_item.source_id.clone().unwrap();
-
-    // Update feed versions to medium bodies so `similar_page` is not 1.5x+200
-    // longer and `too_short_page` is < feed_len / 2.
-    let feed_html = format!("<p>{}</p>", "Body of New post with details. ".repeat(18));
-    for id in [&new_item.id, &old_item.id] {
-        let ingested = engine
-            .inner
-            .ingest_html(id, &feed_html, ContentOrigin::Feed, None, None, false)
-            .unwrap();
-        engine.inner.switch_version(id, &ingested).unwrap();
-    }
-
-    // Under Auto, simulate item 2 already having been tried this session.
-    engine
-        .inner
-        .full_text_tried
-        .lock()
-        .insert(new_item.id.clone());
-    assert!(!engine.full_text_on_open(&new_item.id).unwrap());
-
-    // Switching the source to Always clears `full_text_tried` and lets open
-    // fetch succeed even when the page isn't 1.5x+200 longer than the feed.
-    engine
-        .set_source_full_text_rule(&source_id, Some(M::Always))
+        .set_source_full_text_rule(new_item.source_id.as_deref().unwrap(), Some(M::Always))
         .unwrap();
     assert!(engine.full_text_on_open(&new_item.id).unwrap());
     let applied = engine.apply_rules(&new_item.id).await.unwrap();
@@ -3896,6 +3917,7 @@ async fn always_full_text_fetches_even_when_not_truncated_and_after_earlier_skip
         .document
         .expect("Always rule should fetch full text");
     assert_eq!(full.version.origin, ContentOrigin::Extracted);
+    assert_eq!(pages.received_requests().await.unwrap().len(), 2);
 
     // A rejected `< feed_len / 2` extraction must not persist a stray Extracted
     // content_version row.
@@ -3911,6 +3933,190 @@ async fn always_full_text_fetches_even_when_not_truncated_and_after_earlier_skip
             .iter()
             .any(|v| v.origin == ContentOrigin::Extracted)
     );
+}
+
+#[tokio::test]
+async fn opening_joins_the_background_fetch_and_matches_translation_on_the_full_text() {
+    use eddy_model::{ContentOrigin, FullTextMode};
+    use std::time::Duration;
+
+    let pages = MockServer::start().await;
+    let fetch = Mock::given(method("GET"))
+        .and(path("/2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(article_html("Full 2", 30))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(1)
+        .mount_as_scoped(&pages)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (post, _) = posts_for_full_text_rule(&engine, &pages, "", FullTextMode::Always).await;
+    assert_eq!(post.text_len, 0);
+    let llm = mock_llm().await;
+    configure_ai(
+        &engine,
+        &llm,
+        vec![AutoRule {
+            scope: RuleScope::Source {
+                id: post.source_id.unwrap(),
+            },
+            action: AutoAction::Translate,
+            min_chars: 1000,
+            only_foreign: true,
+        }],
+    );
+    assert!(!engine.inner.auto_ai_on_open(&post.id).1);
+    let ids = std::slice::from_ref(&post.id);
+    assert_eq!(engine.inner.auto_full_text(ids), ids);
+    tokio::time::timeout(Duration::from_secs(5), fetch.wait_until_satisfied())
+        .await
+        .expect("background page request");
+    assert!(engine.full_text_on_open(&post.id).unwrap());
+    let applied = engine.apply_rules(&post.id).await.unwrap();
+    let full = applied.document.unwrap();
+    assert_eq!(full.version.origin, ContentOrigin::Extracted);
+    assert!(full.document.text_len() >= 1000);
+    assert!(applied.translate);
+    assert!(!engine.full_text_on_open(&post.id).unwrap());
+
+    // A second reader loaded the same empty feed before the fetch, but
+    // applies its rules only after the full text became current.
+    let late = engine
+        .apply_reader_rules(&post.id, post.current_version)
+        .await
+        .unwrap();
+    assert_eq!(late.document.unwrap().version.hash, full.version.hash);
+    assert!(late.translate);
+}
+
+#[tokio::test]
+async fn changing_to_never_during_a_download_keeps_the_feed_version() {
+    use eddy_model::FullTextMode;
+    use std::time::Duration;
+    let pages = MockServer::start().await;
+    let fetch = Mock::given(method("GET"))
+        .and(path("/2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(article_html("Full 2", 30))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(1)
+        .mount_as_scoped(&pages)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (post, _) =
+        posts_for_full_text_rule(&engine, &pages, "<p>Excerpt</p>", FullTextMode::Always).await;
+    let change_rule = async {
+        tokio::time::timeout(Duration::from_secs(5), fetch.wait_until_satisfied())
+            .await
+            .expect("page request");
+        engine
+            .set_source_full_text_rule(
+                post.source_id.as_deref().unwrap(),
+                Some(FullTextMode::Never),
+            )
+            .unwrap();
+    };
+    let (applied, ()) = tokio::join!(engine.apply_rules(&post.id), change_rule);
+    let applied = applied.unwrap();
+    assert!(applied.document.is_none() && applied.full_text_error.is_none());
+    assert_eq!(
+        engine
+            .inner
+            .store
+            .item(&post.id)
+            .unwrap()
+            .unwrap()
+            .item
+            .current_version,
+        post.current_version
+    );
+}
+
+#[tokio::test]
+async fn always_full_text_retries_a_failed_open_in_the_same_session() {
+    use eddy_model::{ContentOrigin, FullTextMode};
+    let pages = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&pages)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (post, _) = posts_for_full_text_rule(&engine, &pages, "", FullTextMode::Always).await;
+    let failed = engine.apply_rules(&post.id).await.unwrap();
+    assert!(failed.document.is_none() && failed.full_text_error.is_some());
+    pages.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(article_html("Full 2", 30)),
+        )
+        .mount(&pages)
+        .await;
+
+    assert!(engine.full_text_on_open(&post.id).unwrap());
+    let retried = engine.apply_rules(&post.id).await.unwrap();
+    assert_eq!(retried.full_text_error, None);
+    assert_eq!(
+        retried.document.unwrap().version.origin,
+        ContentOrigin::Extracted
+    );
+    assert!(!engine.full_text_on_open(&post.id).unwrap());
+}
+
+#[tokio::test]
+async fn always_recovers_a_link_only_feed_from_cache_then_refetches_after_eviction() {
+    use eddy_model::{ContentOrigin, FullTextMode};
+    let pages = mock_pages().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (post, _) = posts_for_full_text_rule(&engine, &pages, "", FullTextMode::Always).await;
+    let id = &post.id;
+    let full = engine.set_full_text(id, true).await.unwrap();
+    assert!(!engine.has_feed_content(id).unwrap());
+    assert_eq!(
+        engine
+            .inner
+            .current_document(id)
+            .unwrap()
+            .unwrap()
+            .version
+            .hash,
+        full.version.hash
+    );
+    let empty = engine.set_full_text(id, false).await.unwrap();
+    assert!(empty.document.blocks.is_empty());
+    assert!(engine.full_text_on_open(id).unwrap());
+    let restored = engine.apply_rules(id).await.unwrap().document.unwrap();
+    assert_eq!(restored.version.hash, full.version.hash);
+    assert_eq!(pages.received_requests().await.unwrap().len(), 1);
+    assert!(!engine.full_text_on_open(id).unwrap());
+
+    // A read item may retain the version metadata after losing both blobs.
+    engine.mark_read(std::slice::from_ref(id)).unwrap();
+    engine.inner.store.evict(0).unwrap();
+    assert!(engine.inner.current_document(id).unwrap().is_none());
+    assert!(engine.full_text_on_open(id).unwrap());
+    let fetched = engine
+        .apply_reader_rules(id, None)
+        .await
+        .unwrap()
+        .document
+        .unwrap();
+    assert_eq!(fetched.version.origin, ContentOrigin::Extracted);
+    assert_eq!(pages.received_requests().await.unwrap().len(), 2);
+    assert!(engine.inner.current_document(id).unwrap().is_some());
 }
 
 #[tokio::test]
