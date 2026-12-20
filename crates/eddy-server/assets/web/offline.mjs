@@ -167,6 +167,13 @@ export function applyOpToBundle(bundle, op) {
   return next;
 }
 
+// Older offline copies predate content_hash. An excerpt's block IDs do
+// not address the extracted article, even when the local position is newer.
+export function sameReaderVersion(a, b) {
+  if (!a || !b || a.item?.id !== b.item?.id || a.origin !== b.origin) return false;
+  return !a.content_hash || !b.content_hash || a.content_hash === b.content_hash;
+}
+
 export function mergeResumePoints(serverResume, localResume) {
   if (!serverResume) return localResume || null;
   if (!localResume) return serverResume;

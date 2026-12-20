@@ -242,7 +242,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/session", get(session))
         .route("/api/refresh", post(refresh))
         .route("/api/rpc", post(rpc))
-        .route("/api/reader/{id}", get(reader))
+        .route("/api/reader/{id}", get(reader).post(open_reader))
         .route(
             "/api/ai/settings",
             get(get_ai_settings).post(save_ai_settings),
@@ -549,6 +549,9 @@ struct ReaderBundle {
     item: ItemDto,
     document: Option<Document>,
     origin: Option<String>,
+    content_hash: Option<String>,
+    full_text_on_open: bool,
+    full_text_failed: bool,
     has_feed_version: bool,
     has_extracted_version: bool,
     has_raw_file: bool,
@@ -712,6 +715,12 @@ async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle,
 
     Ok(ReaderBundle {
         item,
+        content_hash: loaded.as_ref().map(|doc| doc.version.hash.clone()),
+        full_text_on_open: s
+            .engine
+            .web_full_text_on_open(id)
+            .map_err(map_engine_error)?,
+        full_text_failed: false,
         document: loaded.map(|l| l.document),
         origin,
         has_feed_version,
@@ -730,6 +739,25 @@ async fn reader(
     Path(id): Path<String>,
 ) -> Result<Json<ReaderBundle>, ApiError> {
     Ok(Json(load_reader_bundle(&s, &id).await?))
+}
+
+/// Only an authenticated reader visit may switch versions. Background
+/// cache fills use GET and never apply rules or fetch the original URL.
+async fn open_reader(
+    State(s): State<Arc<AppState>>,
+    _d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    let before = s.engine.server_cursor().unwrap_or(0);
+    let failed = s.engine.apply_web_full_text_rule(&id).await.is_err();
+    if s.engine.server_cursor().unwrap_or(0) > before {
+        s.announce();
+    }
+    // Keep the subscription text usable after a failed extraction. Never
+    // return upstream errors (which can contain private URLs) to the page.
+    let mut bundle = load_reader_bundle(&s, &id).await?;
+    bundle.full_text_failed = failed;
+    Ok(Json(bundle))
 }
 
 fn default_true() -> bool {

@@ -71,6 +71,12 @@ impl WebBrowser {
             .unwrap()
     }
 
+    async fn post_json(&self, path: &str, body: Value) -> Value {
+        let response = self.post(path, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "POST {path}");
+        response.json().await.unwrap()
+    }
+
     async fn rpc(&self, cmd: &str, args: Option<Value>) -> Value {
         let payload = match args {
             Some(a) => json!({ "cmd": cmd, "args": a }),
@@ -492,6 +498,132 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     );
 
     server2.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_full_text_rules_apply_to_reader_opens_only() {
+    let (fresh, state) = stateful_freshrss().await;
+    let site = MockServer::start().await;
+    state.lock().unwrap().articles.extend([
+        (
+            2,
+            (
+                format!("{}/article", site.uri()),
+                "<p>Feed excerpt.</p>".into(),
+            ),
+        ),
+        (3, (format!("{}/link", site.uri()), String::new())),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let engine = &server.state.engine;
+    engine
+        .configure_freshrss(&fresh.uri(), "me", "pw")
+        .await
+        .unwrap();
+    engine.refresh().await.unwrap();
+    let post = find(engine, "New post").item;
+    let link = find(engine, "Unread elsewhere").item;
+    let rule = format!("feeds/{}/full-text", post.source_id.unwrap());
+    let reader = format!("reader/{}", post.id);
+    let mut web = WebBrowser::new(&server);
+    assert_eq!(
+        web.post(&reader, json!({})).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        web.pair(&server.code(), "Web Reader").await.status(),
+        StatusCode::OK
+    );
+    let no_header = web
+        .http
+        .post(format!("{}/api/{reader}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_header.status(), StatusCode::FORBIDDEN);
+
+    let never = web.post_json(&rule, json!({ "mode": "never" })).await;
+    assert_eq!(never["effective"], "never");
+    let feed = web.post_json(&reader, json!({})).await;
+    assert_eq!(feed["origin"], "feed");
+    assert_eq!(feed["full_text_on_open"], false);
+    assert_ne!(feed["full_text_failed"], true);
+
+    // Changing the rule and prefetching a reader bundle must not fetch the page.
+    let always = web.post_json(&rule, json!({ "mode": "always" })).await;
+    assert_eq!(always["effective"], "always");
+    let prefetched: Value = web.get(&reader).await.json().await.unwrap();
+    assert_eq!(prefetched["document"], feed["document"]);
+    assert_eq!(prefetched["full_text_on_open"], true);
+    assert!(site.received_requests().await.unwrap().is_empty());
+
+    // An outage keeps the excerpt readable and does not blacklist the item.
+    Mock::given(method("GET"))
+        .and(path("/article"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&site)
+        .await;
+    let failed = web.post_json(&reader, json!({})).await;
+    assert_eq!(failed["full_text_failed"], true);
+    assert_eq!(failed["document"], feed["document"]);
+    site.reset().await;
+
+    let html = format!(
+        "<html><body><article><p>{}</p></article></body></html>",
+        "Full article with the complete discussion of light transport. ".repeat(20)
+    );
+    for url in ["/article", "/link"] {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_string(&html)
+                    .set_delay(std::time::Duration::from_millis(100)),
+            )
+            .expect(1)
+            .mount(&site)
+            .await;
+    }
+    // Two tabs reopening the item share one extraction. Both bundles include
+    // the new version and the change reaches the sync notification channel.
+    let before = engine.server_cursor().unwrap();
+    let mut changes = server.state.changes.subscribe();
+    let (a, b) = tokio::join!(
+        web.post_json(&reader, json!({})),
+        web.post_json(&reader, json!({}))
+    );
+    for full in [a, b] {
+        assert_eq!(full["origin"], "extracted");
+        assert_eq!(full["full_text_on_open"], false);
+        assert_ne!(full["content_hash"], feed["content_hash"]);
+        assert_eq!(full["has_extracted_version"], true);
+        assert_eq!(full["has_feed_version"], true);
+        assert!(full["item"]["text_len"].as_u64().unwrap() > 1000);
+        assert_ne!(full["full_text_failed"], true);
+    }
+    assert!(changes.try_recv().unwrap() > before);
+
+    // A deliberate switch back to a readable feed version sticks.
+    let toggle = format!("items/{}/full-text", post.id);
+    let original = web.post_json(&toggle, json!({ "on": false })).await;
+    assert_eq!(original["document"], feed["document"]);
+    let reopened = web.post_json(&reader, json!({})).await;
+    assert_eq!(reopened["origin"], "feed");
+
+    // Link-only subscriptions still go through the rule when opened.
+    assert_eq!(link.text_len, 0);
+    let opened = web
+        .post_json(&format!("reader/{}", link.id), json!({}))
+        .await;
+    assert_eq!(opened["origin"], "extracted");
+    assert!(
+        opened["document"]["blocks"]
+            .as_array()
+            .is_some_and(|b| !b.is_empty())
+    );
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

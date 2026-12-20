@@ -68,6 +68,11 @@ export function getReader(id, options = {}) {
   return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
+// Only an explicit visit may apply a rule. Offline cache fills use getReader.
+export function applyFullTextRule(id) {
+  return request("POST", "reader/" + encodeURIComponent(id));
+}
+
 export function setFullText(id, on) {
   return request("POST", "items/" + encodeURIComponent(id) + "/full-text", { on });
 }

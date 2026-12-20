@@ -1,6 +1,7 @@
 import {
   LiveSocket,
   UnauthorizedError,
+  applyFullTextRule,
   cancelItemTranslation,
   convertItemToSeries,
   epubExportUrl,
@@ -86,6 +87,7 @@ import {
   loadReaderCache,
   loadSessionCache,
   mergeResumePoints,
+  sameReaderVersion,
   replaceOfflineQueue,
   resolveRestoredSeriesChapter,
   saveAiCache,
@@ -158,6 +160,8 @@ const state = {
   activeItemId: null,
   activeEntryId: null,
   reader: null,
+  readerRequest: 0,
+  fullTextRequest: null,
   pdfMode: "pdf", // "pdf" | "text"
   showSummary: false,
   readingMode: localStorage.getItem("eddy.web.readingMode") || "bilingual",
@@ -644,7 +648,8 @@ async function prefetchSingleItem(id, { pinned = false, includePdf = false, sign
   if (!bundle || pinned) {
     bundle = await getReader(id, { signal });
     if (signal?.aborted) return null;
-    if (existing?.bundle?.resume) {
+    if (state.reader?.item.id === id) bundle = state.reader;
+    if (existing?.bundle?.resume && sameReaderVersion(bundle, existing.bundle)) {
       bundle.resume = mergeResumePoints(bundle.resume, existing.bundle.resume);
     }
     let hasPdf = existing?.hasPdf || false;
@@ -1185,7 +1190,7 @@ async function loadNavigation() {
       rpc("tags.list"),
       rpc("collection", {}),
       rpc("items.list", { scope: "continue", unread: false, limit: 1, offset: 0 }),
-      getFeedsFullText().catch(() => ({})),
+      getFeedsFullText().catch(() => null),
     ]);
     if (request !== state.navigationRequest) return;
     const added = newArticleCount(state.feeds, feedsRes.feeds || [], state.session?.loading_history);
@@ -1194,7 +1199,13 @@ async function loadNavigation() {
       toast(`${count} new ${count === 1 ? "article" : "articles"}`, 6000, count);
     }
     state.feeds = feedsRes.feeds || [];
-    state.feedFullText = feedFtRes && typeof feedFtRes === "object" ? feedFtRes : {};
+    const activeFeed = state.reader?.item.feed_id;
+    const priorMode = state.feedFullText[activeFeed]?.effective;
+    if (feedFtRes) state.feedFullText = feedFtRes;
+    const currentMode = state.feedFullText[activeFeed]?.effective;
+    if (activeFeed && priorMode && currentMode && priorMode !== currentMode) {
+      applyActiveFeedRule(activeFeed);
+    }
     state.folders = foldersRes.folders || [];
     state.tags = tagsRes.tags || [];
     state.collection = collRes.entries || [];
@@ -1900,6 +1911,8 @@ function syncReaderStatusButtons() {
 }
 
 function closeActiveItem() {
+  state.readerRequest++;
+  state.fullTextRequest = null;
   flushProgress(true).catch(() => {});
   cancelActiveTranslation({ quiet: true });
   state.translationStopped = false;
@@ -1921,6 +1934,8 @@ function closeActiveItem() {
 
 async function openItem(id, opts = {}) {
   if (!id) return;
+  const request = ++state.readerRequest;
+  state.fullTextRequest = null;
   flushProgress(true).catch(() => {});
   const prevId = state.activeItemId;
   if (state.translatingItemId && state.translatingItemId !== id) {
@@ -1948,6 +1963,7 @@ async function openItem(id, opts = {}) {
   }
 
   const cachedRow = await loadReaderCache(id);
+  if (state.readerRequest !== request) return;
   let bundle = null;
   let fromCache = false;
 
@@ -1956,8 +1972,8 @@ async function openItem(id, opts = {}) {
       throw Object.assign(new Error("Offline"), { isNetworkError: true });
     }
     bundle = await getReader(id);
-    if (state.activeItemId !== id) return;
-    if (cachedRow?.bundle?.resume) {
+    if (state.readerRequest !== request || state.activeItemId !== id) return;
+    if (cachedRow?.bundle?.resume && sameReaderVersion(bundle, cachedRow.bundle)) {
       bundle.resume = mergeResumePoints(bundle.resume, cachedRow.bundle.resume);
     }
     saveReaderCache(id, bundle).catch(() => {});
@@ -1968,7 +1984,7 @@ async function openItem(id, opts = {}) {
       cacheMediaUrls(imgUrls, { concurrency: 3 }).catch(() => {});
     }
   } catch (err) {
-    if (state.activeItemId !== id) return;
+    if (state.readerRequest !== request || state.activeItemId !== id) return;
     if (isNetworkError(err)) {
       setOfflineState(true);
       if (cachedRow?.bundle) {
@@ -2024,6 +2040,7 @@ async function openItem(id, opts = {}) {
   } else {
     state.pdfMode = wantPdf ? "pdf" : "text";
   }
+  if (state.readerRequest !== request) return;
   if (!bundle.summary) state.showSummary = false;
   renderReader();
   applyLayout();
@@ -2032,18 +2049,23 @@ async function openItem(id, opts = {}) {
     loadMoreItems();
   }
 
-  // Auto-mark feed articles read on open (retaining row in unread filter via readHere)
-  if (!opts.restoring && bundle.item.kind === "feed" && !bundle.item.read) {
-    const existingRow = state.items.find((i) => i.id === id);
-    if (existingRow) {
-      state.readHere.set(id, { ...existingRow, read: true });
-    }
-    await markItemState(id, "read", { silent: true });
-  }
+  // Keep the feed text readable while a slow site responds.
+  if (!fromCache && bundle.full_text_on_open) await updateFullText(true);
+  if (request !== state.readerRequest || state.activeItemId !== id) return;
+  if (!opts.restoring) await markOpenedFeed();
 
   if (!fromCache && bundle.series) {
     scheduleAutoPrefetch(1500);
   }
+}
+
+async function markOpenedFeed() {
+  const b = state.reader;
+  if (!b || b.item.kind !== "feed" || b.item.read || !b.document?.blocks?.length) return;
+  const id = b.item.id;
+  const existingRow = state.items.find((i) => i.id === id);
+  if (existingRow) state.readHere.set(id, { ...existingRow, read: true });
+  await markItemState(id, "read", { silent: true });
 }
 
 function renderActiveSelection() {
@@ -2448,6 +2470,7 @@ function renderReader(opts = {}) {
 
   const canFullText = item.kind === "feed" && Boolean(item.url);
   $("btn-fulltext").hidden = !canFullText;
+  $("btn-fulltext").disabled = state.fullTextRequest !== null;
   $("btn-fulltext").classList.toggle("on", b.origin === "extracted");
 
   syncReaderStatusButtons();
@@ -2739,7 +2762,7 @@ async function flushProgress(force = false, keepalive = false) {
       { ...pos, force },
       keepalive
     );
-    if (updated && state.reader?.item.id === b.item.id) {
+    if (updated && sameReaderVersion(state.reader, b)) {
       state.reader.item.progress = updated.progress;
       state.reader.item.finished = updated.finished;
       state.reader.item.read = updated.read;
@@ -2832,23 +2855,54 @@ async function markItemState(id, mark, opts = {}) {
   }
 }
 
-async function toggleFullText() {
+function applyActiveFeedRule(feedId) {
+  if (state.reader?.item.feed_id !== feedId || state.feedFullText[feedId]?.effective === "never") return;
+  updateFullText(true, true).catch(handleError);
+}
+
+function toggleFullText() {
+  return updateFullText(false, true);
+}
+
+async function updateFullText(automatic, markIfRecovered = false) {
   const b = state.reader;
-  if (!b) return;
+  if (!b || state.activeItemId !== b.item.id || state.fullTextRequest !== null) return;
+  const request = state.readerRequest;
+  state.fullTextRequest = request;
   const btn = $("btn-fulltext");
   const nextOn = b.origin !== "extracted";
   btn.disabled = true;
+  const empty = $("doc-body")?.querySelector(".empty-state div");
+  if (empty) empty.textContent = "Loading full text…";
   try {
-    const updated = await setFullText(b.item.id, nextOn);
-    if (state.activeItemId === b.item.id) {
+    const updated = automatic
+      ? await applyFullTextRule(b.item.id)
+      : await setFullText(b.item.id, nextOn);
+    if (state.readerRequest !== request || state.activeItemId !== b.item.id) return;
+    if (!sameReaderVersion(updated, b) || (!b.document?.blocks?.length && updated.document?.blocks?.length)) {
+      if (state.translatingItemId === b.item.id) cancelActiveTranslation({ quiet: true });
+      state.translationStopped = false;
+      if (!updated.summary) state.showSummary = false;
       state.reader = updated;
+      saveReaderCache(b.item.id, updated).catch(() => {});
+      state.cachedReaderIds.add(b.item.id);
+      const images = extractBundleImageUrls(updated);
+      if (images.length) cacheMediaUrls(images, { concurrency: 3 }).catch(() => {});
       renderReader();
+      if (markIfRecovered && !b.document?.blocks?.length) await markOpenedFeed();
     }
-    toast(nextOn ? "Loaded full text." : "Switched to feed version.");
+    if (!automatic) toast(nextOn ? "Loaded full text." : "Switched to feed version.");
+    else if (updated.full_text_failed && state.feedFullText[b.item.feed_id]?.effective === "always") {
+      toast("Couldn’t load the full article. Use Full Text to retry.");
+    }
   } catch (err) {
-    handleError(err);
+    if (state.readerRequest === request) handleError(err);
   } finally {
-    btn.disabled = false;
+    if (state.fullTextRequest === request) {
+      state.fullTextRequest = null;
+      btn.disabled = false;
+      if (empty?.isConnected) empty.textContent = "No article text available. Use Full Text to retry.";
+    }
   }
 }
 
@@ -4562,6 +4616,7 @@ function buildFeedFullTextSubmenu(feed) {
   const pick = async (mode) => {
     const updated = await setFeedFullText(feed.id, mode);
     state.feedFullText[feed.id] = updated;
+    applyActiveFeedRule(feed.id);
     toast(
       mode
         ? `Full Text for ${feed.title}: ${fullTextModeTitle(mode)}.`
@@ -4785,7 +4840,9 @@ function resolveContextMenu(target) {
             if (isActive) {
               await toggleFullText();
             } else {
-              await setFullText(item.id, true);
+              const updated = await setFullText(item.id, true);
+              await saveReaderCache(item.id, updated);
+              state.cachedReaderIds.add(item.id);
               toast("Loaded full text.");
             }
           },
