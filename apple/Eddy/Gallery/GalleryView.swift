@@ -550,6 +550,7 @@ struct GalleryView: View {
         } else {
             Button("Mark as Read") { model.markRead([item.id]) }
         }
+        ArticleSubscriptionMenu(item: item)
         if let url = item.url.flatMap(URL.init(string:)) {
             Button("Open in Browser") { NSWorkspace.shared.open(url) }
             Button("Copy Link") {
@@ -778,6 +779,7 @@ private struct GallerySidebar: View {
                             } else if let folder = feed.category {
                                 Button("Remove Folder “\(folder)” from Gallery") { model.setGallery(folder: folder, false) }
                             }
+                            SubscriptionRulesMenu(feed: feed)
                         }
                 }
             }

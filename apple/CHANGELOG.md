@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- On Mac, right-click a subscription or periodical and choose Translate Rules to set a minimum article length or translate only foreign-language articles. For an RSS article, choose Subscription → Translate Rules. The editor also lists rules inherited from folders and the library.
 - iPhone and iPad development preview with Feeds, Library and Gallery, shared reading positions and stars, EPUB and PDF import, web saving, FreshRSS, optional Eddy server pairing and server video jobs.
 - On iPhone and iPad, a glass control grows as you pull past an article or chapter and expands to show when to release or when you've reached the start or end.
 - In Gallery on iPhone and iPad, swipe right from the left edge to shrink the current post back into its thumbnail. A short swipe springs back to the same full-screen photo.
@@ -128,6 +129,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The Mac reader now shows Full Text even when the download finishes as an article opens. Link-only feeds offer a retry if the download fails. Automatic translation uses the final article and responds to rule changes while you read.
 - On iPhone and iPad, Full Text stays in the reader toolbar after automatic extraction. Tap it to refresh a link-only article or switch back to the original feed text when available.
 
 - On iPhone and iPad, the reader picks up Full Text even when the background download finishes while opening an article. Changes to translation rules also take effect on the article in view.

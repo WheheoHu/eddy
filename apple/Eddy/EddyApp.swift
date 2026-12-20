@@ -254,6 +254,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $model.savingURL) { SavePageSheet() }
         .sheet(item: $model.addingFeed) { request in AddFeedSheet(request: request) }
+        .sheet(item: $model.translationRuleSource) { feed in SubscriptionTranslationRules(feed: feed) }
         .sheet(item: $model.pendingVideoConvert) { req in
             VideoConvertSheet(request: req)
         }
