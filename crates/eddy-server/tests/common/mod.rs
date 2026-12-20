@@ -3,7 +3,7 @@
 //! stopped and started again on the same address.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,8 @@ pub struct FreshState {
     pub listed: Vec<u64>,
     pub unread: HashSet<u64>,
     pub starred: HashSet<u64>,
+    /// Per-item (original URL, feed HTML) for tests serving real pages locally.
+    pub articles: HashMap<u64, (String, String)>,
     /// Feeds subscribed to through the API, after `feed/1`: the address
     /// asked for and the folder each was filed in.
     pub added: Vec<(String, Option<String>)>,
@@ -51,6 +53,12 @@ pub async fn stateful_freshrss() -> (MockServer, Arc<Mutex<FreshState>>) {
 
     let item = move |st: &FreshState, n: u64| {
         let title = titles.iter().find(|(i, _)| *i == n).unwrap().1;
+        let (url, html) = st.articles.get(&n).cloned().unwrap_or_else(|| {
+            (
+                format!("https://blog.example/{n}"),
+                format!("<p>Body of {title} about path tracing and radiance.</p>"),
+            )
+        });
         let mut cats = vec!["user/-/state/com.google/reading-list".to_string()];
         if !st.unread.contains(&n) {
             cats.push(READ.into());
@@ -60,8 +68,8 @@ pub async fn stateful_freshrss() -> (MockServer, Arc<Mutex<FreshState>>) {
         }
         json!({
             "id": format!("tag:google.com,2005:reader/item/{n:016x}"), "title": title, "published": 1_700_000_000 + n,
-            "categories": cats, "alternate": [{"href": format!("https://blog.example/{n}")}],
-            "summary": {"content": format!("<p>Body of {title} about path tracing and radiance.</p>")},
+            "categories": cats, "alternate": [{"href": url}],
+            "summary": {"content": html},
             "origin": {"streamId": "feed/1", "title": "Graphics Blog"}
         })
     };

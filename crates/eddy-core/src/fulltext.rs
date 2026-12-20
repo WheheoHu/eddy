@@ -586,6 +586,10 @@ impl Inner {
         if self.options.server_role {
             return Ok(false);
         }
+        self.should_fetch_rule_text(item_id)
+    }
+
+    fn should_fetch_rule_text(&self, item_id: &str) -> Result<bool> {
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
         if row.item.kind != ItemKind::Feed {
             return Ok(false);
@@ -647,7 +651,7 @@ impl Inner {
 
     async fn resolve_rule_text(&self, id: &str) -> Result<()> {
         // Both the rules and current version can change while queued.
-        if !self.full_text_on_open(id)? {
+        if !self.should_fetch_rule_text(id)? {
             return Ok(());
         }
         let row = self.store.item(id)?.ok_or(EngineError::NotFound)?;
@@ -907,6 +911,18 @@ impl Engine {
     /// Whether `apply_rules` is about to fetch the item's full text.
     pub fn full_text_on_open(&self, item_id: &str) -> Result<bool> {
         self.inner.full_text_on_open(item_id)
+    }
+
+    /// Read-only hint for the web reader. Prefetching an offline copy
+    /// must not itself trigger extraction or change the current version.
+    pub fn web_full_text_on_open(&self, item_id: &str) -> Result<bool> {
+        self.inner.should_fetch_rule_text(item_id)
+    }
+
+    /// Apply only the Full Text rule for one explicit web reader visit.
+    /// Server refreshes still skip automatic processing and AI jobs.
+    pub async fn apply_web_full_text_rule(&self, item_id: &str) -> std::result::Result<(), String> {
+        self.inner.ensure_rule_text(item_id).await
     }
 
     /// Saves a web page for later reading.

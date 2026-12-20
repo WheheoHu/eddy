@@ -44,6 +44,7 @@ import {
   formatBytes,
   isNetworkError,
   mergeResumePoints,
+  sameReaderVersion,
   parseReadingState,
   resolveRestoredSeriesChapter,
   searchCachedItems,
@@ -761,6 +762,13 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   assertEq(updatedBundle.resume.block_id, "p3", "bundle resume block updated");
   assertEq(updatedBundle.resume.offset, 42, "bundle resume offset updated");
   assertEq(updatedBundle.resume.updated_at, 9000, "bundle resume timestamp updated");
+
+  const feed = { item: { id: "article" }, origin: "feed", content_hash: "version-1" };
+  assert(sameReaderVersion(feed, { ...feed }), "same article version keeps its local position");
+  assert(!sameReaderVersion(feed, { ...feed, origin: "extracted", content_hash: undefined }),
+    "an older offline excerpt cannot move the extracted article");
+  assert(!sameReaderVersion(feed, { ...feed, content_hash: "version-2" }),
+    "a new version of the same article has its own position");
 
   // mergeResumePoints prefers newer timestamp
   assertEq(
