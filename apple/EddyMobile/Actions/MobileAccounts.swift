@@ -23,7 +23,7 @@ struct MobileAccounts: View {
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
-    @AppStorage("reader.appearance") private var readerAppearance = MobileAppearance.system
+    @AppStorage("reader.appearance") private var readerAppearance = ReaderAppearance.auto
     @State private var providers: [AiRoleView: String] = [:]
     @State private var latest: StatusView?
     @State private var server: ServerStatusView?
@@ -37,21 +37,34 @@ struct MobileAccounts: View {
                 Section("Appearance") {
                     link("App Appearance", icon: "circle.lefthalf.filled", color: .indigo,
                          detail: appAppearance.rawValue.capitalized) {
-                        AppearanceChoices(selection: $appAppearance, reader: false)
+                        List {
+                            Section {
+                                AppearanceChoices(selection: $appAppearance) { $0.rawValue.capitalized }
+                            } footer: {
+                                Text("System follows the appearance of this device.")
+                            }
+                        }
+                        .listStyle(.insetGrouped)
                     }
                 }
                 Section("Reading") {
                     link("Reader Appearance", icon: "book.fill", color: .orange,
-                         detail: readerAppearance == .system ? "Auto" : readerAppearance.rawValue.capitalized) {
-                        AppearanceChoices(selection: $readerAppearance, reader: true)
+                         detail: readerAppearance.title) {
+                        ReaderAppearancePage(selection: $readerAppearance)
                     }
                     link("Typography", icon: "textformat.size", color: .blue) {
                         TypographySettings()
+                    }
+                    link("Full Text Rules", icon: "doc.text.magnifyingglass", color: .teal) {
+                        MobileRulesPage(kind: .fullText)
                     }
                 }
                 Section("AI") {
                     link("Translation", icon: "translate", color: .blue, detail: providers[.translation] ?? "Set Up") {
                         MobileAIPage(id: .translation, pushed: true)
+                    }
+                    link("Translation Rules", icon: "list.bullet.rectangle", color: .indigo) {
+                        MobileRulesPage(kind: .translation)
                     }
                     link("Summaries", icon: "sparkles", color: .purple, detail: providers[.summary] ?? "Set Up") {
                         MobileAIPage(id: .summary, pushed: true)
@@ -145,36 +158,49 @@ private struct SettingsSizing: PresentationSizing {
     }
 }
 
-private struct AppearanceChoices: View {
-    @Binding var selection: MobileAppearance
-    let reader: Bool
+private struct ReaderAppearancePage: View {
+    @Binding var selection: ReaderAppearance
+    private var preferences = ReaderTypographyPreferences()
 
     var body: some View {
         List {
+            Section("Preview") {
+                TypographySample(style: preferences.style, appearance: selection)
+                    .frame(height: 164)
+                    .listRowInsets(EdgeInsets())
+            }
             Section {
-                ForEach(MobileAppearance.allCases, id: \.self) { mode in
-                    let title = mode == .system && reader ? "Auto" : mode.rawValue.capitalized
-                    Button {
-                        selection = mode
-                    } label: {
-                        HStack {
-                            Text(title).foregroundStyle(Theme.text1)
-                            Spacer()
-                            if mode == selection {
-                                Image(systemName: "checkmark").fontWeight(.semibold)
-                            }
-                        }
-                        .frame(minHeight: 30)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(title)
-                    .accessibilityAddTraits(mode == selection ? .isSelected : [])
-                }
+                AppearanceChoices(selection: $selection) { $0.title }
             } footer: {
-                Text(reader ? "Auto follows the app’s appearance." : "System follows the appearance of this device.")
+                Text("Auto follows the app’s appearance. Comfort pairs reddish-brown text with a pale yellow-green page.")
             }
         }
         .listStyle(.insetGrouped)
+    }
+}
+
+private struct AppearanceChoices<Mode: CaseIterable & Hashable>: View {
+    @Binding var selection: Mode
+    let title: (Mode) -> String
+
+    var body: some View {
+        ForEach(Array(Mode.allCases), id: \.self) { mode in
+            Button {
+                selection = mode
+            } label: {
+                HStack {
+                    Text(title(mode)).foregroundStyle(Theme.text1)
+                    Spacer()
+                    if mode == selection {
+                        Image(systemName: "checkmark").fontWeight(.semibold)
+                    }
+                }
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(title(mode))
+            .accessibilityAddTraits(mode == selection ? .isSelected : [])
+        }
     }
 }
 

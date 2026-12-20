@@ -495,10 +495,28 @@ impl EddyEngine {
         Ok(self.engine.set_full_text(&item_id, on).await?.into())
     }
 
+    pub fn has_feed_content(&self, item_id: String) -> R<bool> {
+        Ok(self.engine.has_feed_content(&item_id)?)
+    }
+
     /// Applies the full-text and automatic AI rules to an item being
     /// opened: the full text they fetched, and what they ask to show.
     pub async fn apply_rules(&self, item_id: String) -> R<RulesOnOpenView> {
         Ok(self.engine.apply_rules(&item_id).await?.into())
+    }
+
+    /// Return the current document if another task replaced the requested
+    /// version before this reader had a chance to apply its rules.
+    pub async fn apply_reader_rules(
+        &self,
+        item_id: String,
+        shown: Option<String>,
+    ) -> R<RulesOnOpenView> {
+        Ok(self
+            .engine
+            .apply_reader_rules(&item_id, shown)
+            .await?
+            .into())
     }
 
     /// Whether opening the item is about to fetch its full text.

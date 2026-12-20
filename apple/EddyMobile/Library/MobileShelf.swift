@@ -8,6 +8,7 @@ struct MobileShelf: View {
     let covers: Bool
     let selectedID: String?
     let open: (MobileVolume) -> Void
+    let translationRules: (SourceView) -> Void
     @State private var images = MobileImageCache()
 
     var body: some View {
@@ -55,7 +56,7 @@ struct MobileShelf: View {
             .accessibilityAddTraits(chosen ? .isSelected : [])
             .contextMenu {
                 if let feed = volume.source {
-                    MobileFullTextMenu(feed: feed)
+                    MobileSubscriptionMenu(feed: feed, translationRules: translationRules)
                 }
             }
             if !covers, volume.id != volumes.last?.id {

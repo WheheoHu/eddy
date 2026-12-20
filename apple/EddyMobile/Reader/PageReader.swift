@@ -19,7 +19,6 @@ struct PageReader: UIViewRepresentable {
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
-        view.backgroundColor = Theme.uiPage
         view.document = document
         let coordinator = context.coordinator
         let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tap))
@@ -32,6 +31,9 @@ struct PageReader: UIViewRepresentable {
 
     func updateUIView(_ view: PDFView, context: Context) {
         view.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        // The paper around a fixed-layout PDF can change. Its artwork stays untouched.
+        let page = context.environment.readerPalette.page
+        if view.backgroundColor != page { view.backgroundColor = page }
         let coordinator = context.coordinator
         coordinator.owner = self
         if view.document !== document { view.document = document }

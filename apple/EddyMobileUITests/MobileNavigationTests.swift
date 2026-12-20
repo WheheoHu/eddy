@@ -10,6 +10,16 @@ final class MobileNavigationTests: XCTestCase {
         let segments = app.segmentedControls.buttons
         let phone = app.frame.width < 700
         XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 15))
+        let listAddFrame = app.buttons["Add"].frame
+        let mark = app.buttons["List.markAllRead"]
+        XCTAssertTrue(mark.isHittable)
+        XCTAssertEqual(mark.frame.midY, listAddFrame.midY, accuracy: 1)
+        if phone {
+            let open = app.buttons["Sidebar"]
+            XCTAssertTrue(open.isHittable)
+            XCTAssertLessThan(open.frame.midY, app.frame.height * 0.25)
+            XCTAssertEqual(open.frame.midX, mark.frame.midX, accuracy: 4)
+        }
         app.buttons["Add"].tap()
         XCTAssertTrue(app.buttons["Web URL"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Video2Book Jobs"].exists)
@@ -20,7 +30,23 @@ final class MobileNavigationTests: XCTestCase {
             app.swipeRight()
         }
         XCTAssertTrue(segments["Library"].waitForExistence(timeout: 5))
+        let sidebarAdd = app.buttons[phone ? "Add" : "Add from Sidebar"]
+        XCTAssertTrue(sidebarAdd.waitForExistence(timeout: 5))
+        if phone {
+            XCTAssertEqual(sidebarAdd.frame.midX, listAddFrame.midX, accuracy: 1)
+            XCTAssertEqual(sidebarAdd.frame.midY, listAddFrame.midY, accuracy: 1)
+        } else {
+            XCTAssertLessThan(sidebarAdd.frame.maxX, listAddFrame.minX)
+        }
+        sidebarAdd.tap()
+        XCTAssertTrue(app.buttons["RSS Feed"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Import EPUB or PDF"].exists)
+        app.buttons["RSS Feed"].tap()
+        XCTAssertTrue(app.textFields["Feed URL"].waitForExistence(timeout: 5))
+        app.buttons["Close"].tap()
+        XCTAssertTrue(segments["Library"].waitForExistence(timeout: 5))
         segments["Library"].tap()
+        XCTAssertTrue(sidebarAdd.isHittable)
         XCTAssertTrue(app.buttons["All Subscriptions"].waitForExistence(timeout: 5))
         app.buttons["All Subscriptions"].tap()
         XCTAssertTrue(segments["Covers"].waitForExistence(timeout: 5))
@@ -31,6 +57,16 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["All Media"].waitForExistence(timeout: 5))
         app.buttons["Saved Media"].tap()
         XCTAssertTrue(app.buttons["Thumbnail Size"].waitForExistence(timeout: 5))
+        XCTAssertFalse(mark.exists)
+        XCTAssertTrue(app.buttons["Add"].isHittable)
+        XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxX, app.buttons["Add"].frame.minX)
+        app.buttons["Thumbnail Size"].tap()
+        XCTAssertTrue(app.buttons["Small"].waitForExistence(timeout: 5))
+        app.buttons["Small"].tap()
+        app.buttons["Add"].tap()
+        app.buttons["Video"].tap()
+        XCTAssertTrue(app.textFields["Video URL"].waitForExistence(timeout: 5))
+        app.buttons["Close"].tap()
         if phone { app.swipeRight() }
         segments["Feeds"].tap()
         XCTAssertTrue(app.buttons["All Articles"].waitForExistence(timeout: 5))
@@ -70,10 +106,46 @@ final class MobileNavigationTests: XCTestCase {
             XCTAssertTrue(app.buttons[automatic].exists)
             XCTAssertTrue(app.buttons["Light"].exists)
             XCTAssertTrue(app.buttons["Dark"].exists)
+            XCTAssertEqual(app.buttons["Comfort"].exists, page == "Reader Appearance")
             back()
         }
         open("Typography")
         XCTAssertTrue(app.sliders["Text size"].waitForExistence(timeout: 5))
+        let family = app.buttons["Typography.chinese"]
+        XCTAssertTrue(family.isHittable)
+        let original = family.value as? String
+        family.tap()
+        XCTAssertTrue(app.buttons["LXGW WenKai"].waitForExistence(timeout: 5))
+        app.buttons["Source Han Serif"].tap()
+        XCTAssertEqual(family.value as? String, "Source Han Serif")
+        if let original, original != "Source Han Serif" {
+            family.tap()
+            app.buttons[original].tap()
+            XCTAssertEqual(family.value as? String, original)
+        }
+        back()
+
+        open("Full Text Rules")
+        app.buttons["Add Rule"].tap()
+        XCTAssertTrue(app.navigationBars["Add Rule"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
+        back()
+        open("Translation Rules")
+        app.buttons["Add Rule"].tap()
+        let minimum = app.textFields["Rule.minimum"]
+        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
+        XCTAssertEqual(minimum.value as? String, "2000")
+        app.switches["Foreign Only"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+        app.buttons["Save"].tap()
+        XCTAssertTrue(minimum.waitForNonExistence(timeout: 5))
+        back()
+        open("Translation Rules")
+        let rule = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Foreign only'")).firstMatch
+        XCTAssertTrue(rule.waitForExistence(timeout: 5))
+        rule.tap()
+        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["Foreign Only"].firstMatch.value as? String, "1")
+        app.buttons["Cancel"].tap()
         back()
 
         for (role, field) in [("Translation", "Translate into"), ("Summaries", "Summarize in")] {

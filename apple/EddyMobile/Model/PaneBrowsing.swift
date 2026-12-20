@@ -111,6 +111,24 @@ struct PaneBrowsing {
         set { layouts[library] = newValue }
     }
 
+    enum ReadList: Equatable {
+        case articles(ItemFilterView)
+        case starredFeed(String)
+        case starredFolder(String)
+    }
+
+    func markAllReadFilter(starred: Bool) -> ReadList? {
+        switch (mode, scope) {
+        case (.feeds, .all): .articles(starred ? .starred : .all)
+        case (.feeds, .unread), (.library, .subscriptions): .articles(.all)
+        case (.feeds, .starred): .articles(.starred)
+        case (.feeds, .feed(let id)): starred ? .starredFeed(id) : .articles(.source(id: id))
+        case (.feeds, .folder(let name)) where starred: .starredFolder(name)
+        case (.feeds, .folder(let name)), (.library, .folder(let name)): .articles(.category(name: name))
+        default: nil
+        }
+    }
+
     mutating func switchMode(_ newMode: PaneMode) {
         mode = newMode
     }

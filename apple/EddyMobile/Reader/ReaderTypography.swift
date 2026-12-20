@@ -6,29 +6,69 @@ enum ReaderWeight: String, CaseIterable {
     case light = "Light"
     case regular = "Regular"
     case medium = "Medium"
+    case bold = "Bold"
 
     var system: UIFont.Weight {
         switch self {
         case .light: .light
         case .regular: .regular
         case .medium: .medium
+        case .bold: .bold
         }
     }
 
-    var postScriptName: String { "LXGWWenKaiLite-\(rawValue)" }
+    var axisValue: Int {
+        switch self {
+        case .light: 300
+        case .regular: 400
+        case .medium: 500
+        case .bold: 700
+        }
+    }
+}
 
-    /// Register the original faces for this process only, on first use.
+enum ReaderChineseFont: String, CaseIterable {
+    case wenKai, sourceHanSerif, system
+
+    var title: String {
+        switch self {
+        case .wenKai: "LXGW WenKai"
+        case .sourceHanSerif: "Source Han Serif"
+        case .system: "System"
+        }
+    }
+
+    // Load only the family in use and register it for this process.
     private static let registerWenKai: Void = {
-        for weight in allCases {
-            if let url = Bundle.main.url(forResource: weight.postScriptName, withExtension: "ttf") {
+        for weight in [ReaderWeight.light, .regular, .medium] {
+            if let url = Bundle.main.url(forResource: "LXGWWenKaiLite-\(weight.rawValue)", withExtension: "ttf") {
                 CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
             }
         }
     }()
 
-    func chineseFont(size: CGFloat) -> UIFont? {
-        _ = Self.registerWenKai
-        return UIFont(name: postScriptName, size: size)
+    private static let sourceHanDescriptor: UIFontDescriptor? = {
+        guard let url = Bundle.main.url(forResource: "SourceHanSerifCN-VF", withExtension: "otf") else { return nil }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        return UIFont(name: "SourceHanSerifCNVF-ExtraLight", size: 17)?.fontDescriptor
+    }()
+
+    func font(size: CGFloat, weight: ReaderWeight) -> UIFont? {
+        switch self {
+        case .system:
+            return nil
+        case .wenKai:
+            _ = Self.registerWenKai
+            let face = weight == .bold ? ReaderWeight.medium : weight
+            return UIFont(name: "LXGWWenKaiLite-\(face.rawValue)", size: size)
+        case .sourceHanSerif:
+            guard let base = Self.sourceHanDescriptor else { return nil }
+            let axis: NSNumber = 0x77676874 // OpenType wght
+            let descriptor = base.addingAttributes([
+                UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [axis: weight.axisValue]
+            ])
+            return UIFont(descriptor: descriptor, size: size)
+        }
     }
 }
 
@@ -36,7 +76,7 @@ struct ReaderTypography: Equatable {
     var size: CGFloat = 17
     var lineHeight: CGFloat = 1.38
     var serif = true
-    var wenKai = true
+    var chinese = ReaderChineseFont.wenKai
     var weight = ReaderWeight.regular
     var tracking: CGFloat = 0
     var paragraphSpacing: CGFloat = 0.8
@@ -66,15 +106,20 @@ struct ReaderTypography: Equatable {
             guard range.length > 0, NSMaxRange(range) <= text.length else { continue }
             switch span.kind {
             case .cjk:
-                guard wenKai else { continue }
+                guard chinese != .system else { continue }
                 text.enumerateAttribute(.font, in: range, options: .longestEffectiveRangeNotRequired) { value, sub, _ in
                     guard let font = value as? UIFont else { return }
                     let traits = font.fontDescriptor.symbolicTraits
                     guard !traits.contains(.traitMonoSpace) else { return }
-                    let face = traits.contains(.traitBold) ? ReaderWeight.medium : weight
-                    guard let chinese = faces[font] ?? face.chineseFont(size: font.pointSize) else { return }
-                    faces[font] = chinese
-                    text.addAttribute(.font, value: chinese, range: sub)
+                    let face = traits.contains(.traitBold) ? ReaderWeight.bold : weight
+                    guard let replacement = faces[font] ?? chinese.font(size: font.pointSize, weight: face) else { return }
+                    faces[font] = replacement
+                    text.addAttribute(.font, value: replacement, range: sub)
+                    if chinese == .wenKai && face == .bold {
+                        // WenKai Lite ends at Medium. A negative stroke percentage
+                        // keeps the fill and adds weight without changing advances.
+                        text.addAttribute(.strokeWidth, value: -1.8, range: sub)
+                    }
                     if traits.contains(.traitItalic) { text.addAttribute(.obliqueness, value: 0.14, range: sub) }
                 }
             case .squeeze, .gap:

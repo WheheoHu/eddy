@@ -73,27 +73,105 @@ struct PaneColumnBars: ViewModifier {
     @Environment(\.paneInsets) private var insets
     let title: String
     let visible: Bool
-    var compact = false
+    var isList = false
+    var onSidebar: (() -> Void)?
 
     func body(content: Content) -> some View {
         content
-            .paneBar(edge: .top) {
-                Text(title)
-                    .font(.system(size: compact ? 19 : 28, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .accessibilityHidden(!visible)
-                    .padding(.top, insets.top + 6)
-                    .padding(.bottom, 4)
+            .paneBar(edge: .top, pinnedTitle: isList) {
+                HStack(spacing: 12) {
+                    if let onSidebar {
+                        Button("Sidebar", systemImage: "sidebar.left", action: onSidebar)
+                            .labelStyle(.iconOnly)
+                            .paneButton(scale: 0.92)
+                    }
+                    Text(title)
+                        .font(.system(size: isList ? 32 : 28, weight: isList ? .semibold : .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, minHeight: isList ? 46 : 40, alignment: .leading)
+                }
+                .padding(.leading, onSidebar == nil ? 20 : 12)
+                .padding(.trailing, 16)
+                .accessibilityHidden(!visible)
+                .padding(.top, insets.top + 6)
+                .padding(.bottom, isList ? 12 : 4)
             }
             // Reserve the same scroll clearance with a shared or per-column dock.
             .paneBar(edge: .bottom) {
                 Color.clear.frame(height: insets.bottom + Theme.paneControlSize + 12)
                     .allowsHitTesting(false)
             }
+    }
+}
+
+/// The dismissal area spans all panes, including the adjacent columns on
+/// iPad. Only the confirmation capsule itself receives taps through it.
+private struct ReadConfirmationKey: PreferenceKey {
+    struct Target {
+        let bounds: Anchor<CGRect>
+        let cancel: () -> Void
+    }
+
+    static var defaultValue: Target? { nil }
+
+    static func reduce(value: inout Target?, nextValue: () -> Target?) {
+        value = value ?? nextValue()
+    }
+}
+
+extension View {
+    func dismissReadConfirmationOnOutsideTap() -> some View {
+        overlayPreferenceValue(ReadConfirmationKey.self) { target in
+            if let target {
+                GeometryReader { proxy in
+                    let outside = Path { path in
+                        path.addRect(CGRect(origin: .zero, size: proxy.size))
+                        path.addPath(Capsule().path(in: proxy[target.bounds]))
+                    }
+                    Color.clear
+                        .contentShape(outside, eoFill: true)
+                        .onTapGesture(perform: target.cancel)
+                        .accessibilityHidden(true)
+                }
+                .transition(.identity)
+            }
+        }
+    }
+}
+
+struct ReadConfirmation: View {
+    let title: LocalizedStringKey
+    var count: UInt32?
+    let confirm: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        Button(action: confirm) {
+            HStack(spacing: 6) {
+                Text(title).font(.headline)
+                if let count {
+                    Text(count.formatted())
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 22, minHeight: 22)
+                        .background(Theme.track, in: Capsule())
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.72)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(count.map { $0.formatted() } ?? "")
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(named: "Cancel", cancel)
+        .accessibilityAction(.escape, cancel)
+        .anchorPreference(key: ReadConfirmationKey.self, value: .bounds) { .init(bounds: $0, cancel: cancel) }
     }
 }
 

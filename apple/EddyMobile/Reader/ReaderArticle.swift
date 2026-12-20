@@ -5,6 +5,7 @@ struct MobileTextStyle: Equatable {
     let typography: ReaderTypography
     let language: ReadingLanguage
     let translationRevision: Int
+    var palette: ReaderPalette = .standard
 }
 
 /// Locations refer to the original block in UTF-16. Rendered list markers,
@@ -45,6 +46,7 @@ struct MobileArticleBuilder {
     private let illustrations: MobileImageCache
     private let output = NSMutableAttributedString()
     private var size: CGFloat { style.typography.size }
+    private var palette: ReaderPalette { style.palette }
 
     init(engine: EddyEngine, item: ItemView, style: MobileTextStyle, translation: TranslationView?,
          illustrations: MobileImageCache) {
@@ -58,12 +60,12 @@ struct MobileArticleBuilder {
     func build(_ doc: DocumentView) -> ReaderArticle {
         let source = item.mobileSource
         let meta = [source, item.author].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "   ·   ")
-        line(meta, .systemFont(ofSize: 13, weight: .semibold), Theme.uiText2, spacing: 8)
+        line(meta, .systemFont(ofSize: 13, weight: .semibold), palette.secondary, spacing: 8)
         let translatedTitle = translations["title"]
         let title = style.language == .translation ? translatedTitle ?? item.title : item.title
-        line(title, style.typography.font(size: size * 1.57, bold: true), Theme.uiText1, spacing: 16)
+        line(title, style.typography.font(size: size * 1.57, bold: true), palette.ink, spacing: 16)
         if style.language == .bilingual, let translatedTitle, translatedTitle != title {
-            line(translatedTitle, style.typography.font(size: size * 1.2, bold: true), Theme.uiText2)
+            line(translatedTitle, style.typography.font(size: size * 1.2, bold: true), palette.secondary)
         }
 
         var ranges: [ReaderArticle.Block] = []
@@ -86,26 +88,26 @@ struct MobileArticleBuilder {
                 paragraph.paragraphSpacing *= 0.5
                 paragraph.headIndent += CGFloat(min(depth, 5)) * 14 + 22
                 paragraph.firstLineHeadIndent = paragraph.headIndent - (marker ? 22 : 0)
-                if marker { append(ordered ? "\(index). " : "•  ", bodyFont, paragraph, Theme.uiText2) }
+                if marker { append(ordered ? "\(index). " : "•  ", bodyFont, paragraph, palette.secondary) }
                 range = prose(block.id, runs, bodyFont, paragraph)
             case let .code(_, text, highlights):
                 let mono = UIFont.monospacedSystemFont(ofSize: size * 0.84, weight: .regular)
-                append(text, mono, paragraph, Theme.uiText1)
-                output.addAttribute(.backgroundColor, value: Theme.uiCodeBg, range: NSRange(location: start, length: output.length - start))
+                append(text, mono, paragraph, palette.ink)
+                output.addAttribute(.backgroundColor, value: palette.codeBackground, range: NSRange(location: start, length: output.length - start))
                 for token in highlights where token.end > token.start && Int(token.end) <= output.length - start {
                     let color: UIColor
                     switch token.class {
-                    case .keyword, .type, .tag: color = .systemPurple
-                    case .string, .number, .constant: color = .systemOrange
-                    case .comment: color = Theme.uiText3
+                    case .keyword, .type, .tag: color = palette.keyword
+                    case .string, .number, .constant: color = palette.literal
+                    case .comment: color = palette.muted
                     default: continue
                     }
                     output.addAttribute(.foregroundColor, value: color, range: NSRange(location: start + Int(token.start), length: Int(token.end - token.start)))
                 }
-                append("\n", mono, paragraph, Theme.uiText1)
+                append("\n", mono, paragraph, palette.ink)
             case let .math(tex):
                 paragraph.alignment = .center
-                append(tex + "\n", .monospacedSystemFont(ofSize: size * 0.95, weight: .regular), paragraph, Theme.uiText1)
+                append(tex + "\n", .monospacedSystemFont(ofSize: size * 0.95, weight: .regular), paragraph, palette.ink)
             case let .image(src, alt, width, height, caption):
                 picture(src, label: alt, width: width, height: height, paragraph: paragraph)
                 if !caption.isEmpty {
@@ -117,7 +119,7 @@ struct MobileArticleBuilder {
                     let fields = row.cells.map { $0.runs.map(\.text).joined() }
                     let header = row.cells.contains { $0.header }
                     line(fields.joined(separator: "   │   "), style.typography.font(size: size * 0.87, bold: header),
-                         header ? Theme.uiText1 : Theme.uiText2, spacing: 6)
+                         header ? palette.ink : palette.secondary, spacing: 6)
                     for cell in row.cells {
                         for image in cell.images {
                             picture(image.src, label: image.alt, width: image.width, height: image.height, paragraph: paragraph)
@@ -127,12 +129,12 @@ struct MobileArticleBuilder {
             case let .media(kind, source, poster, title):
                 if let poster { picture(poster, label: title ?? "", paragraph: paragraph) }
                 let label = title ?? (kind == .audio ? "Open audio" : "Open video")
-                append(label + " ↗\n", bodyFont, paragraph, Theme.uiAccent, link: source)
+                append(label + " ↗\n", bodyFont, paragraph, palette.accent, link: source)
             case .commentHeader:
-                line(block.kind.plainText, .systemFont(ofSize: size * 0.83, weight: .semibold), Theme.uiText2, spacing: 4)
+                line(block.kind.plainText, .systemFont(ofSize: size * 0.83, weight: .semibold), palette.secondary, spacing: 4)
             case .rule:
                 paragraph.alignment = .center
-                append("·   ·   ·\n", bodyFont, paragraph, Theme.uiText3)
+                append("·   ·   ·\n", bodyFont, paragraph, palette.muted)
             }
             if output.length > start {
                 ranges.append(.init(id: block.id, range: range ?? NSRange(location: start, length: output.length - start)))
@@ -157,7 +159,7 @@ struct MobileArticleBuilder {
         var face = font
         if flags & 4 != 0 {
             face = .monospacedSystemFont(ofSize: font.pointSize * 0.9, weight: .regular)
-            attrs[.backgroundColor] = Theme.uiCodeBg
+            attrs[.backgroundColor] = palette.codeBackground
         }
         var traits = face.fontDescriptor.symbolicTraits
         if flags & 1 != 0 { traits.insert(.traitBold) }
@@ -172,7 +174,7 @@ struct MobileArticleBuilder {
             face = face.withSize(face.pointSize * 0.7)
         }
         if flags & 128 != 0 { face = face.withSize(face.pointSize * 0.85) }
-        if flags & 256 != 0 { attrs[.backgroundColor] = UIColor.systemYellow.withAlphaComponent(0.28) }
+        if flags & 256 != 0 { attrs[.backgroundColor] = palette.highlight }
         if let link, let url = URL(string: link), let scheme = url.scheme?.lowercased(), ["http", "https", "epub", "mailto"].contains(scheme) {
             attrs[.link] = url
         }
@@ -198,17 +200,18 @@ struct MobileArticleBuilder {
             }
             append("\n", font, p, color)
         }
-        if showOriginal { render(runs, color: muted ? Theme.uiText2 : Theme.uiText1) }
+        if showOriginal { render(runs, color: muted ? palette.secondary : palette.ink) }
         let end = output.length
         if let translation {
-            render(engine.translatedRuns(text: translation), color: showOriginal ? Theme.uiText2 : Theme.uiText1)
+            render(engine.translatedRuns(text: translation), color: showOriginal ? palette.secondary : palette.ink)
         }
         return NSRange(location: start, length: max(0, (showOriginal ? end : output.length) - start - 1))
     }
 
     private func picture(_ src: String, label: String, width: UInt32? = nil, height: UInt32? = nil,
                          paragraph: NSParagraphStyle, inline: Bool = false) {
-        let attachment = ReaderIllustration(engine: engine, cache: illustrations, source: src, page: item.url, label: label)
+        let attachment = ReaderIllustration(engine: engine, cache: illustrations, source: src, page: item.url,
+                                            label: label, placeholderTint: palette.muted)
         let layout = NSMutableParagraphStyle()
         layout.setParagraphStyle(paragraph)
         if inline {
@@ -222,7 +225,7 @@ struct MobileArticleBuilder {
             }
         }
         output.append(NSAttributedString(attachment: attachment, attributes: [.paragraphStyle: layout]))
-        if !inline { append("\n", bodyFont, layout, Theme.uiText2) }
+        if !inline { append("\n", bodyFont, layout, palette.secondary) }
     }
 }
 
@@ -233,17 +236,20 @@ final class ReaderIllustration: NSTextAttachment {
     private let cache: MobileImageCache
     private let source: String
     private let page: String?
+    private let placeholderTint: UIColor
     private var task: Task<Void, Never>?
     // Only the bounded cache retains bitmaps as the reader passes them.
     private weak var bitmap: UIImage?
     var inlineSize: CGFloat?
     var ratio: CGFloat = 0.625
 
-    init(engine: EddyEngine, cache: MobileImageCache, source: String, page: String?, label: String) {
+    init(engine: EddyEngine, cache: MobileImageCache, source: String, page: String?, label: String,
+         placeholderTint: UIColor = Theme.uiText3) {
         self.engine = engine
         self.cache = cache
         self.source = source
         self.page = page
+        self.placeholderTint = placeholderTint
         super.init(data: nil, ofType: nil)
         accessibilityLabel = label.isEmpty ? "Image" : label
     }
@@ -269,7 +275,7 @@ final class ReaderIllustration: NSTextAttachment {
                 self.bitmap = result
                 self.ratio = result.size.height / result.size.width
             } else {
-                self.image = UIImage(systemName: "photo")?.withTintColor(Theme.uiText3, renderingMode: .alwaysOriginal)
+                self.image = UIImage(systemName: "photo")?.withTintColor(self.placeholderTint, renderingMode: .alwaysOriginal)
             }
             storage.edited(.editedAttributes, range: NSRange(location: index, length: 1), changeInLength: 0)
         }

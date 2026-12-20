@@ -45,6 +45,8 @@ final class ReadingSession {
     private var fullTextRequest: Task<RulesOnOpenView?, Never>?
     var switching: Bool { manualSwitch || fullTextRequest != nil }
     private(set) var failure: String?
+    private(set) var canRecoverFullText = false
+    private(set) var emptyFeedVersion = false
     private(set) var savingStar = false
     private(set) var savingRead = false
     var starred: Bool
@@ -73,8 +75,21 @@ final class ReadingSession {
         return url
     }
 
+    enum FullTextAction: String {
+        case showFullText = "Show Full Text"
+        case showFeed = "Show Feed Text"
+        case refresh = "Refresh Full Text"
+    }
+
+    var fullTextAction: FullTextAction? {
+        guard isFeed, !isPDF, sourceURL != nil, hasText else { return nil }
+        guard document?.origin == .extracted else { return .showFullText }
+        return emptyFeedVersion ? .refresh : .showFeed
+    }
+
     private let itemURL: URL?
     private let isPDF: Bool
+    private let isFeed: Bool
     @ObservationIgnored private var active = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var translationTask: Task<Void, Never>?
@@ -93,6 +108,7 @@ final class ReadingSession {
         self.itemID = item.id
         self.itemURL = item.url.flatMap(URL.init(string:))
         self.isPDF = item.format == .pdf
+        self.isFeed = item.kind == .feed
         self.starred = item.starred
         self.read = item.read
         self.progress = item.progress
@@ -106,6 +122,7 @@ final class ReadingSession {
         if document == nil && pdf == nil {
             loading = true
             failure = nil
+            canRecoverFullText = false
             var file: PDFDocument?
             if isPDF, let path = try? await engine.contentFile(itemId: itemID) {
                 guard current(visit) else { return }
@@ -116,28 +133,36 @@ final class ReadingSession {
             var body: DocumentView?
             do {
                 body = try await engine.document(itemId: itemID)
+                guard current(visit) else { return }
+                canRecoverFullText = isFeed && !isPDF && sourceURL != nil && body?.blocks.isEmpty != false
             } catch let EddyError.UpgradeRequired(reason) {
                 guard current(visit) else { return }
                 failure = reason
             } catch {
                 guard current(visit) else { return }
+                canRecoverFullText = isFeed && !isPDF && sourceURL != nil
                 failure = "The document could not be loaded. Check your connection and try again."
             }
-            guard current(visit) else { return }
             loading = false
             pdf = file
-            install(body)
-            guard hasText || file != nil else {
-                document = nil
-                if failure == nil { failure = "This item has no readable content on this device yet." }
+            guard body?.blocks.isEmpty == false || file != nil else {
+                // A link-only feed still has a valid version. Run its rules
+                // before deciding there's nothing to read, even on older items.
+                if canRecoverFullText {
+                    emptyFeedVersion = body?.origin == .feed
+                    await applyRules()
+                } else if failure == nil {
+                    failure = "This item has no readable content on this device yet."
+                }
                 return
             }
+            install(body)
         } else {
             // A feed can have acquired a new version while the list was
             // covering it. Keep the exact viewport when the hash still matches.
             if fullTextRequest == nil, document?.origin == .feed || document?.origin == .extracted,
                let latest = try? await engine.document(itemId: itemID),
-               latest.contentHash != document?.contentHash {
+               !latest.blocks.isEmpty, latest.contentHash != document?.contentHash {
                 guard current(visit) else { return }
                 install(latest)
             } else {
@@ -150,17 +175,16 @@ final class ReadingSession {
         await applyRules()
     }
 
-    func applyRules(onlyFullText: Bool = false) async {
-        guard active, !isPDF, hasText, !manualSwitch else { return }
-        let fetch = fullTextRequest == nil && (try? engine.fullTextOnOpen(itemId: itemID)) == true
-        if onlyFullText && !fetch { return }
+    func applyRules() async {
+        guard active, !isPDF, hasText || canRecoverFullText, !manualSwitch else { return }
         let visit = generation
         let hash = document?.contentHash
-        // The core finishes a fetch even after SwiftUI cancels the visit.
-        // Keep a single result for the next visit instead of requesting a
-        // second fetch or translating an excerpt that's about to be replaced.
-        if fetch {
-            fullTextRequest = Task { [engine, itemID] in try? await engine.applyRules(itemId: itemID) }
+        // This hint only controls the spinner. A background fetch could
+        // already have finished between reading the document and checking it.
+        if fullTextRequest == nil, !hasText || (try? engine.fullTextOnOpen(itemId: itemID)) == true {
+            fullTextRequest = Task { [engine, itemID] in
+                try? await engine.applyReaderRules(itemId: itemID, shown: hash)
+            }
         }
         let applied: RulesOnOpenView?
         if let fullTextRequest {
@@ -168,14 +192,23 @@ final class ReadingSession {
             guard current(visit) else { return }
             self.fullTextRequest = nil
         } else {
-            applied = try? await engine.applyRules(itemId: itemID)
+            applied = try? await engine.applyReaderRules(itemId: itemID, shown: hash)
         }
-        guard let rules = applied, current(visit), !switching, document?.contentHash == hash else { return }
-        if let full = rules.document, full.contentHash != hash {
+        guard current(visit), !switching, document?.contentHash == hash else { return }
+        guard let rules = applied else {
+            if !hasText { failure = Self.fetchFailed }
+            return
+        }
+        if let full = rules.document, !full.blocks.isEmpty, full.contentHash != hash {
+            let firstBody = !hasText
             install(full)
             changed()
+            if firstBody && !read { await setRead(true) }
+        } else if !hasText {
+            if rules.fullTextError != nil { failure = Self.fetchFailed }
+            return
         }
-        guard !onlyFullText else { return }
+        guard current(visit) else { return }
         if rules.translate, canTranslate, language == .original { choose(.bilingual) }
         if rules.summarize, canSummarize, summary == nil { summarize() }
     }
@@ -202,7 +235,16 @@ final class ReadingSession {
         lastBlock = nil
         pull = nil
         atTextEnd = false
+        canRecoverFullText = false
+        failure = nil
         document = body
+        if body?.origin == .feed {
+            emptyFeedVersion = body?.blocks.isEmpty == true
+        } else if isFeed, body?.origin == .extracted {
+            // On reopen or after sync we may never have seen the feed version.
+            // Never offer to replace a readable article with an empty one.
+            emptyFeedVersion = (try? engine.hasFeedContent(itemId: itemID)) != true
+        }
         let resume = try? engine.resumePoint(itemId: itemID)
         if let pdf {
             page = min(pdf.pageCount - 1, Int(resume?.page ?? 0))
@@ -241,19 +283,70 @@ final class ReadingSession {
         if translation?.segments.isEmpty != false { language = .original }
     }
 
-    func switchVersion() async {
-        guard active, !switching else { return }
+    private static let fetchFailed = "Couldn’t load the full article. Try again or open the original page."
+
+    /// Explicitly retry even if the automatic attempt already ran this
+    /// session. Prefer a previous extraction when returning from feed text.
+    func loadFullText() async {
+        guard active, canRecoverFullText, !switching, !loading else { return }
         manualSwitch = true
-        defer { manualSwitch = false }
+        let visit = generation
+        let body: DocumentView?
+        if emptyFeedVersion && failure == nil {
+            body = try? await engine.setFullText(itemId: itemID, on: true)
+        } else {
+            body = try? await engine.fetchFullText(itemId: itemID)
+        }
+        manualSwitch = false
+        guard current(visit) else { return }
+        guard let body, !body.blocks.isEmpty else {
+            failure = Self.fetchFailed
+            return
+        }
+        install(body)
+        changed()
+        if !read { await setRead(true) }
+        if current(visit) { await applyRules() }
+    }
+
+    func switchVersion() async {
+        guard active, !switching, let action = fullTextAction else { return }
+        manualSwitch = true
         let visit = generation
         flush()
         do {
-            let next = try await engine.setFullText(itemId: itemID, on: document?.origin != .extracted)
+            let next: DocumentView
+            if action == .refresh {
+                next = try await engine.fetchFullText(itemId: itemID)
+            } else {
+                next = try await engine.setFullText(itemId: itemID, on: action == .showFullText)
+            }
+            manualSwitch = false
             guard current(visit) else { return }
-            install(next)
+            // Keep the viewport and any running translation on an unchanged refresh.
+            if action == .refresh {
+                guard !next.blocks.isEmpty else {
+                    message = Self.fetchFailed
+                    return
+                }
+                if next.contentHash == document?.contentHash { return }
+            }
+            if next.blocks.isEmpty {
+                // The feed may have changed since the article was installed.
+                emptyFeedVersion = next.origin == .feed
+                install(nil)
+                canRecoverFullText = sourceURL != nil && isFeed
+            } else {
+                install(next)
+            }
             changed()
+            if next.origin == .extracted { await applyRules() }
         } catch {
-            if current(visit) { message = "Could not switch the article version. The current text is still available." }
+            manualSwitch = false
+            guard current(visit) else { return }
+            message = action == .refresh
+                ? "Could not refresh the full text. The current article is still available."
+                : "Could not switch the article version. The current text is still available."
         }
     }
 
@@ -282,6 +375,21 @@ final class ReadingSession {
             changed()
         } catch {
             if active { message = "Could not update the read status." }
+        }
+    }
+
+    /// Opening already sets the subscription read flag. Explicit completion
+    /// also finishes the chapter or article, keeping its exact resume position.
+    func markRead() -> Bool {
+        guard active, !savingRead else { return false }
+        do {
+            try engine.markRead(itemIds: [itemID])
+            read = true
+            changed()
+            return true
+        } catch {
+            message = "Could not mark this item as read."
+            return false
         }
     }
 

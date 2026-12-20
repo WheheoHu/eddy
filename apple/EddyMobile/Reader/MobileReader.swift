@@ -13,11 +13,12 @@ struct MobileReader: View {
     let navigate: (String) -> Void
     let changed: () -> Void
     @State private var motion = ReaderMotion()
-    @AppStorage("reader.appearance") private var appearance = MobileAppearance.system
+    @AppStorage("reader.appearance") private var appearance = ReaderAppearance.auto
     @Environment(\.colorScheme) private var appScheme
 
     var body: some View {
         OpenReader(input: self, motion: motion)
+            .environment(\.readerPalette, appearance.palette)
             .environment(\.colorScheme, appearance.scheme ?? appScheme)
             .id(item.id)
             .id(ObjectIdentifier(engine))
@@ -63,11 +64,14 @@ private struct OpenReader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(MobileModel.self) private var store
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.readerPalette) private var palette
     private var typographyPreferences = ReaderTypographyPreferences()
 
     @State private var session: ReadingSession
     @State private var arrived = false
     @State private var expanded = true
+    private enum Completion { case idle, confirming, checked }
+    @State private var completion = Completion.idle
     @State private var sheet: ReaderSheet?
     @State private var setup: MobileAIPage?
     @State private var summarySettings = false
@@ -88,11 +92,29 @@ private struct OpenReader: View {
     private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.26) }
 
     private func setExpanded(_ show: Bool) {
+        if completion != .idle { completion = .idle }
         if !voiceOver && expanded != show { withAnimation(animation) { expanded = show } }
     }
 
     private func toggleControls() {
+        if completion == .confirming {
+            completion = .idle
+            return
+        }
         withAnimation(animation) { expanded.toggle() }
+    }
+
+    private func askToFinish() {
+        guard input.visible, input.cover == 0, !session.loading, !session.savingRead else { return }
+        Haptics.medium()
+        completion = .confirming
+    }
+
+    private func finishReading() {
+        guard completion == .confirming, input.visible, input.cover == 0 else { return }
+        guard session.markRead() else { completion = .idle; return }
+        Haptics.success()
+        completion = .checked
     }
 
     private var turn: ReaderMotion.Turn? {
@@ -104,6 +126,7 @@ private struct OpenReader: View {
         guard input.visible, turn == nil || arrived,
               let from = input.contents.firstIndex(where: { $0.id == input.item.id }),
               let to = input.contents.firstIndex(where: { $0.id == id }), from != to else { return }
+        completion = .idle
         motion.turn = ReaderMotion.Turn(target: id, next: to > from, expanded: expanded,
                                         snapshot: motion.viewport?.snapshotView(afterScreenUpdates: false))
         input.navigate(id)
@@ -148,10 +171,10 @@ private struct OpenReader: View {
         .allowsHitTesting(!waiting)
     }
 
-    var body: some View {
+    private var readingSurface: some View {
         GeometryReader { geo in
             ZStack {
-                Theme.page
+                Color(uiColor: palette.page)
                 pages(size: geo.size)
                 if input.visible && session.hasText && !session.showsPDF {
                     ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
@@ -159,6 +182,8 @@ private struct OpenReader: View {
                         .allowsHitTesting(false)
                 }
                 controls(width: geo.size.width)
+                    .foregroundStyle(palette.text)
+                    .tint(palette.tint)
                     .allowsHitTesting(input.visible)
                     .accessibilityHidden(!input.visible)
             }
@@ -170,6 +195,22 @@ private struct OpenReader: View {
             try? await Task.sleep(for: .milliseconds(300))
             if !Task.isCancelled { arrive() }
         }
+        // Show the check before using the same turn as a pull at the end.
+        // The item owns this task, so a new selection cannot turn the old list.
+        .task(id: completion) {
+            guard completion == .checked, let next else { return }
+            try? await Task.sleep(for: .milliseconds(reduceMotion ? 320 : 620))
+            if !Task.isCancelled, completion == .checked { navigate(next.id) }
+        }
+        .onChange(of: input.cover > 0 || !input.visible) {
+            if input.cover > 0 || !input.visible { completion = .idle }
+        }
+        .onChange(of: sheet) { completion = .idle }
+        .onChange(of: session.read) { if !session.read { completion = .idle } }
+    }
+
+    var body: some View {
+        readingSurface
         .task(id: input.visible ? reload : nil) {
             guard !Task.isCancelled else { return }
             // An iPad list selection can supersede a turn while its item loads.
@@ -183,14 +224,25 @@ private struct OpenReader: View {
             }
         }
         .onDisappear { session.close() }
-        .onChange(of: phase) { _, phase in if phase != .active { session.flush() } }
+        .onChange(of: phase) { _, phase in
+            if phase != .active {
+                completion = .idle
+                session.flush()
+            }
+        }
         .onChange(of: input.item.starred) { _, value in session.starred = value }
         .onChange(of: input.item.read) { _, value in session.read = value }
         .onChange(of: store.aiSettingsChange) { _, change in
-            if input.visible, !session.loading { session.refreshAI(role: change?.role) }
+            guard input.visible, !session.loading else { return }
+            session.refreshAI(role: change?.role)
+            if change?.role == .translation { Task { await session.applyRules() } }
         }
-        .onChange(of: input.item.sourceId.flatMap { store.sourcesByID[$0]?.fullText }) {
-            if input.visible { Task { await session.applyRules(onlyFullText: true) } }
+        .onChange(of: store.readingRules(for: input.item.sourceId)) { old, new in
+            guard input.visible, !session.loading else { return }
+            if old.targetLanguage != new.targetLanguage || old.provider != new.provider {
+                session.refreshAI(role: .translation)
+            }
+            Task { await session.applyRules() }
         }
         .sheet(item: $setup) { $0.preferredColorScheme(scheme) }
         .sheet(item: $sheet) { panel in
@@ -211,8 +263,8 @@ private struct OpenReader: View {
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
         let top = insets.top + Theme.paneControlSize + 10
         let bottom = insets.bottom + ReaderDockLayout.clearance
-        if session.loading {
-            ProgressView("Loading…")
+        if session.loading || (!session.hasText && session.switching) {
+            ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
             PageReader(document: pdf, target: session.pageTarget, visible: input.visible,
                        top: top, bottom: bottom, onPage: { session.report(page: $0) },
@@ -220,13 +272,25 @@ private struct OpenReader: View {
         } else if let doc = session.document, !doc.blocks.isEmpty {
             let edge = max(20, (width - 680) / 2)
             let clearance: CGFloat = next == nil ? 48 : 0
-            let style = MobileTextStyle(typography: typographyPreferences.style,
-                                        language: session.language, translationRevision: session.translationRevision)
+            let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
+                                        translationRevision: session.translationRevision, palette: palette)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
                             target: session.textTarget, visible: input.visible,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
+        } else if session.canRecoverFullText {
+            ContentUnavailableView {
+                Label(input.item.title, systemImage: "doc.text")
+            } description: {
+                Text(session.failure ?? (session.emptyFeedVersion
+                    ? "This subscription includes a link without the article text."
+                    : "The article text isn’t available on this device."))
+            } actions: {
+                Button("Load Full Text") { Task { await session.loadFullText() } }
+                    .paneAction(prominent: true)
+                if let url = session.sourceURL { Link("Open in Browser", destination: url) }
+            }
         } else {
             ContentUnavailableView {
                 Label("Unable to open this item", systemImage: "doc.text")
@@ -252,7 +316,7 @@ private struct OpenReader: View {
 
     private func controls(width: CGFloat) -> some View {
         let layout = ReaderDockLayout(width: width, hasContents: hasContents, hasText: session.hasText,
-                                      fullText: input.item.kind == .feed && session.sourceURL != nil && session.document != nil,
+                                      fullText: session.fullTextAction != nil,
                                       hasSummary: session.summary != nil)
         return ZStack(alignment: .topTrailing) {
             if expanded {
@@ -282,8 +346,8 @@ private struct OpenReader: View {
                             }
                         }
                         if let url = session.sourceURL {
-                            if layout.overflowFullText {
-                                Button(versionTitle, systemImage: "text.page", action: switchVersion)
+                            if layout.overflowFullText, let action = session.fullTextAction {
+                                Button(action.rawValue, systemImage: "text.page", action: switchVersion)
                                     .disabled(session.switching)
                             }
                             Link(destination: url) { Label("Open in Browser", systemImage: "safari") }
@@ -318,46 +382,43 @@ private struct OpenReader: View {
         .padding(.horizontal, ReaderDockLayout.margin)
     }
 
-    private var versionTitle: String {
-        session.document?.origin == .extracted ? "Show Feed Text" : "Show Full Text"
-    }
-
     private func switchVersion() {
         Task { await session.switchVersion() }
     }
 
     private func readerDock(_ layout: ReaderDockLayout) -> some View {
         let step = layout.step
-        let end = expanded ? step : ReaderDockLayout.height
+        let confirming = completion == .confirming
+        let showTools = expanded && !confirming
+        let end = showTools ? step : ReaderDockLayout.height
+        let leftWidth = confirming ? min(154, max(0, layout.available - end - 12)) : end
         return HStack(spacing: 0) {
-            if hasContents {
-                Button { sheet = .contents } label: {
-                    ReaderSymbol(contentsTitle, "list.bullet", width: end)
+            ZStack(alignment: .leading) {
+                ReadingProgress(session: session, expanded: showTools, width: end,
+                                checked: completion == .checked, confirming: confirming,
+                                toggle: toggleControls, hold: askToFinish)
+                    .opacity(confirming ? 0 : 1)
+                    .allowsHitTesting(!confirming)
+                    .accessibilityHidden(confirming)
+                if confirming {
+                    ReadConfirmation(title: "Mark as Read", confirm: finishReading, cancel: { completion = .idle })
+                        .transition(.opacity)
                 }
             }
-            Button { Task { await session.toggleStar() } } label: {
-                ReaderSymbol(session.starred ? "Unstar" : "Star", session.starred ? "star.fill" : "star", width: step)
-                    .foregroundStyle(session.starred ? Theme.star : Theme.text1)
-            }
-            .disabled(session.savingStar)
-            .modifier(ReaderExtras(expanded: expanded, width: step, alignment: .leading))
-
-            Spacer(minLength: 0)
-
+            .frame(width: leftWidth, alignment: .leading)
             HStack(spacing: 0) {
-                if layout.fullText {
-                    Button(action: switchVersion) {
-                        ReaderSymbol(versionTitle, "text.page", width: step)
-                            .foregroundStyle(session.document?.origin == .extracted ? Theme.accent : Theme.text1)
+                if layout.summary {
+                    Button(action: showSummaryPanel) {
+                        ReaderSymbol("Summary", "sparkles", width: step)
+                            .foregroundStyle(session.summary == nil ? palette.text : palette.tint)
                     }
-                    .accessibilityIdentifier("Reader.fullText")
                     .disabled(session.switching)
                 }
                 if layout.translate {
                     if session.canTranslate {
                         Menu { languageMenu } label: {
                             ReaderSymbol("Translate", "translate", width: step)
-                                .foregroundStyle(session.language == .original || session.showsPDF ? Theme.text1 : Theme.accent)
+                                .foregroundStyle(session.language == .original || session.showsPDF ? palette.text : palette.tint)
                         }
                         .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
                         .disabled(session.switching)
@@ -367,25 +428,40 @@ private struct OpenReader: View {
                         }
                     }
                 }
-                if layout.summary {
-                    Button(action: showSummaryPanel) {
-                        ReaderSymbol("Summary", "sparkles", width: step)
-                            .foregroundStyle(session.summary == nil ? Theme.text1 : Theme.accent)
+                if layout.fullText, let action = session.fullTextAction {
+                    Button(action: switchVersion) {
+                        ReaderSymbol(action.rawValue, "text.page", width: step)
+                            .foregroundStyle(session.document?.origin == .extracted ? palette.tint : palette.text)
                     }
+                    .accessibilityIdentifier("Reader.fullText")
                     .disabled(session.switching)
                 }
             }
-            .modifier(ReaderExtras(expanded: expanded, width: layout.toolsWidth, alignment: .trailing))
-            ReadingProgress(session: session, expanded: expanded, width: end, toggle: toggleControls)
+            .modifier(ReaderExtras(expanded: showTools, width: layout.toolsWidth, alignment: .leading))
+
+            Spacer(minLength: 0)
+
+            Button { Task { await session.toggleStar() } } label: {
+                ReaderSymbol(session.starred ? "Unstar" : "Star", session.starred ? "star.fill" : "star", width: step)
+                    .foregroundStyle(session.starred ? Theme.star : palette.text)
+            }
+            .disabled(session.savingStar)
+            .modifier(ReaderExtras(expanded: showTools, width: step, alignment: .trailing))
+            if hasContents {
+                Button { sheet = .contents } label: {
+                    ReaderSymbol(contentsTitle, "list.bullet", width: end)
+                }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .contain)
-        .padding(.horizontal, expanded ? ReaderDockLayout.padding : 0)
-        .frame(width: expanded ? layout.expandedWidth : layout.available, height: ReaderDockLayout.height)
+        .padding(.horizontal, showTools ? ReaderDockLayout.padding : 0)
+        .frame(width: showTools ? layout.expandedWidth : layout.available, height: ReaderDockLayout.height)
         .background {
-            ReaderGlass(layout: layout, expanded: expanded, hasContents: hasContents)
+            ReaderGlass(layout: layout, expanded: showTools, hasContents: hasContents, leftWidth: leftWidth)
                 .allowsHitTesting(false)
         }
+        .animation(animation, value: confirming)
     }
 
     @ViewBuilder private var languageMenu: some View {
@@ -533,6 +609,7 @@ private struct OpenReader: View {
 /// Only this overlay observes the continuous pull. TextKit keeps its layout,
 /// and the reading-position ring stays independent of the turn gesture.
 private struct ReadingFeedback: View {
+    @Environment(\.readerPalette) private var palette
     let session: ReadingSession
     let reading: MobileReading
     let previous: ItemView?
@@ -548,7 +625,7 @@ private struct ReadingFeedback: View {
             } else if next == nil && session.atTextEnd {
                 Text(reading.boundary(next: true))
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(Theme.text2)
+                    .foregroundStyle(palette.detail)
                     .accessibilityIdentifier("Reader.boundary")
                     .padding(.bottom, insets.bottom + ReaderDockLayout.clearance + 10)
                     .frame(maxHeight: .infinity, alignment: .bottom)
@@ -578,18 +655,18 @@ private struct ReadingFeedback: View {
         return HStack(spacing: 0) {
             Image(systemName: pull.armed ? "checkmark.circle.fill" : (target == nil ? stop : arrow))
                 .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(target == nil ? Theme.text2 : Theme.accent)
+                .foregroundStyle(target == nil ? palette.detail : palette.tint)
                 .scaleEffect(size / 52)
                 .frame(width: size, height: size)
             if pull.reachedThreshold {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(pull.armed ? cue : boundary)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.text1)
+                        .foregroundStyle(palette.text)
                     if let target {
                         Text(target.title)
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.text2)
+                            .foregroundStyle(palette.detail)
                             .lineLimit(1)
                     }
                 }
@@ -692,42 +769,47 @@ private struct ReaderGlass: View {
     let layout: ReaderDockLayout
     let expanded: Bool
     let hasContents: Bool
+    let leftWidth: CGFloat
 
     var body: some View {
         let diameter = ReaderDockLayout.height
         if #available(iOS 26, *) {
             // Overlap the two inner caps in the expanded position. The system
             // joins their glass and separates it as the controls move apart.
-            let left = layout.step * 2 + ReaderDockLayout.padding
+            let right = layout.step * 2 + ReaderDockLayout.padding
             GlassEffectContainer(spacing: 26) {
                 ZStack {
-                    if hasContents {
-                        Color.clear.frame(width: expanded ? left + diameter / 2 : diameter)
-                            .paneGlass()
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    Color.clear.frame(width: expanded ? layout.expandedWidth - (hasContents ? left - diameter / 2 : 0) : diameter)
+                    Color.clear.frame(width: expanded ? layout.expandedWidth - (hasContents ? right - diameter / 2 : 0) : leftWidth)
                         .paneGlass()
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if hasContents {
+                        Color.clear.frame(width: expanded ? right + diameter / 2 : diameter)
+                            .paneGlass()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                 }
             }
         } else if expanded {
             Color.clear.paneGlass()
         } else {
-            HStack {
-                if hasContents { Color.clear.frame(width: diameter).paneGlass() }
+            HStack(spacing: 0) {
+                Color.clear.frame(width: leftWidth).paneGlass()
                 Spacer()
-                Color.clear.frame(width: diameter).paneGlass()
+                if hasContents { Color.clear.frame(width: diameter).paneGlass() }
             }
         }
     }
 }
 
 private struct ReadingProgress: View {
+    @Environment(\.readerPalette) private var palette
     let session: ReadingSession
     let expanded: Bool
     let width: CGFloat
+    let checked: Bool
+    let confirming: Bool
     let toggle: () -> Void
+    let hold: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Tick: Shape {
@@ -741,13 +823,15 @@ private struct ReadingProgress: View {
     }
 
     var body: some View {
-        let done = session.finished
-        let progress = min(1, max(0, session.progress))
-        Button(action: toggle) {
+        let done = !confirming && (checked || session.finished)
+        let progress = checked ? 1 : min(1, max(0, session.progress))
+        // A release after a hold cannot toggle the dock or confirm the action.
+        let press = LongPressGesture(minimumDuration: 0.45).exclusively(before: TapGesture())
+        Group {
             ZStack {
-                Circle().stroke(Theme.text3.opacity(0.36), lineWidth: 4)
+                Circle().stroke(Color(uiColor: palette.muted).opacity(0.36), lineWidth: 4)
                 Circle().trim(from: 0, to: progress)
-                    .stroke(done ? Theme.ok : Theme.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .stroke(done ? Theme.ok : palette.tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Circle().fill(Theme.ok)
                     .scaleEffect(done || reduceMotion ? 1 : 0.45)
@@ -765,6 +849,16 @@ private struct ReadingProgress: View {
             .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
             .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
         }
+        .gesture(press.onEnded { result in
+            switch result {
+            case .first: hold()
+            case .second: toggle()
+            }
+        })
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, toggle)
+        .accessibilityAction(named: "Mark as Read", hold)
+        .accessibilityHint("Touch and hold to mark as read.")
         .accessibilityIdentifier("Reader.progress")
     }
 }

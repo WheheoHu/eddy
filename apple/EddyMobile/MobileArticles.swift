@@ -9,6 +9,7 @@ struct MobileArticles: View {
     let keep: Set<String>
     let selectedID: String?
     let open: (MobileReading) -> Void
+    let translationRules: (SourceView) -> Void
     let settings: () -> Void
     let importFile: () -> Void
     @State private var rows: [ItemView] = []
@@ -53,7 +54,7 @@ struct MobileArticles: View {
                         }
                         if item.kind == .feed, let sourceID = item.sourceId, let feed = model.sourcesByID[sourceID] {
                             Divider()
-                            MobileFullTextMenu(feed: feed)
+                            MobileSubscriptionMenu(feed: feed, translationRules: translationRules)
                         }
                     }
                     Hairline().padding(.leading, 36)
@@ -118,11 +119,12 @@ struct MobileArticles: View {
     }
 }
 
-/// The override belongs to the whole subscription, including when the menu
-/// was opened on an individual article in a mixed list.
-struct MobileFullTextMenu: View {
+/// Both actions apply to the subscription, even when opened on a single
+/// article in a mixed list.
+struct MobileSubscriptionMenu: View {
     @Environment(MobileModel.self) private var model
     let feed: SourceView
+    let translationRules: (SourceView) -> Void
 
     var body: some View {
         Menu("Full Text", systemImage: "doc.text.magnifyingglass") {
@@ -141,6 +143,8 @@ struct MobileFullTextMenu: View {
             .pickerStyle(.inline)
             .labelsHidden()
         }
+        Button("Translate", systemImage: "translate") { translationRules(feed) }
+            .accessibilityIdentifier("Subscription.translate")
     }
 
     private func title(_ mode: FullTextModeView) -> LocalizedStringKey {
@@ -183,13 +187,7 @@ private struct ArticleRow: View {
                     }
                 }
                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.text2)
-                Text(item.title)
-                    .font(.callout.weight(item.read ? .semibold : .bold))
-                    .foregroundStyle(item.read ? Theme.text2 : Theme.text1)
-                    .lineLimit(2)
-                if let excerpt = item.excerpt, !excerpt.isEmpty {
-                    Text(excerpt).font(.footnote.weight(.medium)).foregroundStyle(Theme.text2).lineLimit(2)
-                }
+                ArticlePreview(title: item.title, excerpt: item.excerpt, read: item.read)
                 if started {
                     Text("\(Int(item.progress * 100))% read").font(.caption).foregroundStyle(Theme.accent)
                 }
@@ -199,5 +197,53 @@ private struct ArticleRow: View {
         .padding(12)
         .background(selected ? Theme.track : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.row))
         .contentShape(Rectangle())
+    }
+}
+
+struct ArticlePreview: View {
+    let title: String
+    let excerpt: String?
+    let read: Bool
+    @ScaledMetric(relativeTo: .body) private var titleSize: CGFloat = 18
+
+    var body: some View {
+        let headline = Text(title)
+            .font(.system(size: titleSize, weight: read ? .medium : .semibold))
+            .foregroundStyle(read ? Theme.text2 : Theme.text1)
+        if let excerpt, !excerpt.isEmpty {
+            ArticlePreviewLayout {
+                headline.lineLimit(2)
+                Text(excerpt)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1...2)
+            }
+        } else {
+            headline.lineLimit(3)
+        }
+    }
+}
+
+/// Let the title and excerpt share three lines. Use the actual baselines so
+/// wrapping follows the column width, script and Dynamic Type in one layout pass.
+private struct ArticlePreviewLayout: Layout {
+    private let spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let column = ProposedViewSize(width: proposal.width, height: nil)
+        let title = subviews[0].dimensions(in: column)
+        let excerpt = subviews[1].dimensions(in: column)
+        let wraps = title[.lastTextBaseline] > title[.firstTextBaseline]
+        let extraLine = wraps ? excerpt[.lastTextBaseline] - excerpt[.firstTextBaseline] : 0
+        return CGSize(width: max(title.width, excerpt.width),
+                      height: title.height + spacing + excerpt.height - extraLine)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let column = ProposedViewSize(width: bounds.width, height: nil)
+        let offset = subviews[0].sizeThatFits(column).height + spacing
+        subviews[0].place(at: bounds.origin, proposal: column)
+        subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + offset),
+                          proposal: ProposedViewSize(width: bounds.width, height: max(0, bounds.height - offset)))
     }
 }

@@ -91,13 +91,25 @@ Choose the EddyMobile scheme and a simulator, then press Run. For a connected de
 
 The app targets iOS and iPadOS 18 or later. Glass controls use system APIs on version 26 and later. The preview has its own empty library. Use + to import an EPUB or PDF, or open the sidebar settings to pair a server or connect FreshRSS. Video conversion requires a configured Eddy server.
 
-In Feeds, tap the arrow beside a subscription folder to collapse it. Long-press a source, article or Library periodical and choose **Full Text** to set the policy for that subscription. **Use Rules** removes the source override. To switch just the open article between feed text and full text, tap the page icon in the bottom bar. Scroll down to keep only Contents and the progress ring visible. Scroll back up or tap the article to bring the controls back.
+In Feeds, tap the sidebar button at the top left to see subscriptions. Tap the arrow beside a folder to collapse it. Tap the checkmark under the article list to see how many articles will be marked read. Tap **Mark All Read** to confirm. Articles that arrive after the first tap stay unread.
 
-Open **Settings** at the lower left of the sidebar. **App Appearance** can follow the system or stay light or dark. **Reader Appearance** follows the app on Auto and can be set independently. **Typography** previews mixed Chinese and English text as you adjust it.
+Long-press a subscription, article or Library periodical and choose **Full Text** to set the policy for that subscription. **Use Rules** removes its override. In **Settings → Full Text Rules**, add rules for all subscriptions, a folder or one source. The first matching rule wins. Use **Edit** to reorder rules.
+
+When a subscription supplies only a link, Automatic can fetch the article as you open it. If automatic fetching is off or fails, tap **Load Full Text** or **Open in Browser**. The item stays unread until the reader has content. Tap the page icon in the bottom bar to refresh a link-only article. When both versions are available, the same button switches between them.
+
+Scroll down to keep the progress ring on the left and Contents on the right. Scroll back up or tap the article to bring the controls back. Hold the ring and tap **Mark as Read** to finish the current article or chapter and move to the next one. At the end of the list, the reader stays on the current page.
+
+For either read confirmation, tap outside the button to cancel. This tap only dismisses the confirmation, even when you tap an article or another control.
+
+Open **Settings** at the lower left of the sidebar. **App Appearance** can follow the system or stay light or dark. **Reader Appearance** follows the app on Auto, or you can choose Light, Dark or Comfort. Comfort uses reddish-brown text on a pale yellow-green page for articles, EPUBs and reflowed PDFs. **Reader Appearance** and **Typography** both preview Chinese and English in your current fonts.
 
 Configure **Translation** and **Summaries** separately in Settings. Each provider needs an API URL, model ID and a key stored in the device keychain. The reader’s **Translate** and **Summary** buttons can also open setup. Generating a new result sends text to the configured provider. Saved translations and summaries can be read offline.
 
-The first build downloads and verifies the three original weights of [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530). The app bundles the fonts for offline reading and includes their [SIL Open Font License](apple/EddyMobile/Fonts/OFL.txt). Open More → Typography → Font License in the reader to see the copyright notices and license.
+Under **Settings → Translation Rules**, choose a scope, minimum character count and whether to translate only articles detected in another language. Any matching rule can start a translation. Set the daily automatic request limit to zero to pause it. Long-press a subscription, article or Library periodical and choose **Translate** to edit that subscription’s rules and see which folder and global rules also apply.
+
+Under **Typography**, choose LXGW WenKai, Source Han Serif or System for Chinese text. Light, Regular, Medium and Bold apply to the preview and reader. Source Han Serif uses its variable weight axis. WenKai Lite has three original weights, so Bold adds a small stroke to Medium when drawing text.
+
+The first build downloads and verifies [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530) and the Simplified Chinese variable font from [Source Han Serif 2.003](https://github.com/adobe-fonts/source-han-serif/releases/tag/2.003R). Both are bundled for offline reading under the SIL Open Font License 1.1. Open **More → Typography → Font License** for the [WenKai](apple/EddyMobile/Fonts/OFL.txt) and [Source Han Serif](apple/EddyMobile/Fonts/SourceHanSerif-OFL.txt) notices.
 
 The build script generates both arm64 slices and builds for the simulator by default. Use `scripts/build-ios-app.sh debug device` to compile an unsigned device build. Run the script again after changing the Rust interface, adding source files or building for Mac in the same checkout. Each platform’s script regenerates the shared EddyKit binary for its own destinations.
 

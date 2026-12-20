@@ -86,10 +86,8 @@ struct ArticleTextView: UIViewRepresentable {
         view.isEditable = false
         view.isSelectable = true
         view.alwaysBounceVertical = true
-        view.backgroundColor = Theme.uiPage
         view.textContainer.lineFragmentPadding = 0
         view.contentInsetAdjustmentBehavior = .never
-        view.linkTextAttributes = [.foregroundColor: Theme.uiAccent, .underlineStyle: NSUnderlineStyle.single.rawValue]
         if #available(iOS 26, *) {
             view.topEdgeEffect.style = .soft
             view.bottomEdgeEffect.style = .soft
@@ -110,6 +108,11 @@ struct ArticleTextView: UIViewRepresentable {
         let coordinator = context.coordinator
         let old = coordinator.owner
         coordinator.owner = self
+        if coordinator.article == nil || old.style.palette != style.palette {
+            text.backgroundColor = style.palette.page
+            text.linkTextAttributes = [.foregroundColor: style.palette.accent, .underlineStyle: NSUnderlineStyle.single.rawValue]
+            text.tintColor = style.palette.accent
+        }
         let rebuild = coordinator.article == nil || old.document.contentHash != document.contentHash || old.style != style
         let jump = coordinator.lastTarget != target?.token
         let resize = text.textContainerInset != insets

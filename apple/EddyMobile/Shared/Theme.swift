@@ -47,15 +47,14 @@ enum Theme {
     static func uiColor(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> UIColor {
         UIColor { traits in
             let isDark = traits.userInterfaceStyle == .dark
-            let hex = isDark ? dark : light
-            let alpha = isDark ? darkAlpha : lightAlpha
-            return UIColor(
-                red: CGFloat((hex >> 16) & 0xFF) / 255,
-                green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255,
-                alpha: alpha
-            )
+            return uiColor(isDark ? dark : light, alpha: isDark ? darkAlpha : lightAlpha)
         }
+    }
+
+    static func uiColor(_ hex: UInt32, alpha: CGFloat = 1) -> UIColor {
+        UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
     }
 
     static let uiPage = uiColor(light: 0xFFFFFF, dark: 0x1C1C1E)
@@ -146,28 +145,35 @@ enum Haptics {
 // Keep the scrollable surfaces flat. Only the controls above them use glass.
 extension EnvironmentValues {
     @Entry var paneInsets = EdgeInsets()
+    @Entry var readerPalette = ReaderPalette.standard
 }
 
 extension View {
     @ViewBuilder
-    func paneBar<Bar: View>(edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
+    func paneBar<Bar: View>(edge: VerticalEdge, pinnedTitle: Bool = false, @ViewBuilder content: () -> Bar) -> some View {
         if #available(iOS 26, *) {
+            // The list's large title stays pinned. Use the uniform system
+            // blur across its full height so a bold row can't show through it.
             safeAreaBar(edge: edge, spacing: 0, content: content)
-                .scrollEdgeEffectStyle(.soft, for: edge == .top ? .top : .bottom)
+                .scrollEdgeEffectStyle(pinnedTitle ? .hard : .soft, for: edge == .top ? .top : .bottom)
         } else {
             safeAreaInset(edge: edge, spacing: 0) {
-                content().background(Theme.list)
+                if pinnedTitle {
+                    content().background(.bar)
+                } else {
+                    content().background(Theme.list)
+                }
             }
         }
     }
 
     @ViewBuilder
-    func paneGlass(interactive: Bool = false) -> some View {
+    func paneGlass(interactive: Bool = false, visible: Bool = true) -> some View {
         if #available(iOS 26, *) {
-            glassEffect(.regular.interactive(interactive), in: Capsule())
+            glassEffect(visible ? .regular.interactive(interactive) : .identity, in: Capsule())
         } else {
-            background(Theme.card, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.outline))
+            background(visible ? Theme.card : .clear, in: Capsule())
+                .overlay(Capsule().strokeBorder(visible ? Theme.outline : .clear))
         }
     }
 
@@ -269,6 +275,48 @@ enum MobileAppearance: String, CaseIterable {
         case .dark: .dark
         }
     }
+}
+
+enum ReaderAppearance: String, CaseIterable {
+    // Auto already uses "system" in the saved reader preference.
+    case auto = "system", light, dark, comfort
+
+    var title: String { self == .auto ? "Auto" : rawValue.capitalized }
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .auto: nil
+        case .light, .comfort: .light
+        case .dark: .dark
+        }
+    }
+
+    var palette: ReaderPalette { self == .comfort ? .comfort : .standard }
+}
+
+/// Shared by TextKit, the paper behind the page, and both Settings previews.
+/// Standard colors resolve against the reader's own light or dark traits.
+struct ReaderPalette: Equatable {
+    let page, ink, secondary, muted, accent: UIColor
+    let codeBackground, keyword, literal, highlight: UIColor
+
+    var text: Color { Color(uiColor: ink) }
+    var detail: Color { Color(uiColor: secondary) }
+    var tint: Color { Color(uiColor: accent) }
+
+    static let standard = Self(
+        page: Theme.uiPage, ink: Theme.uiText1, secondary: Theme.uiText2, muted: Theme.uiText3,
+        accent: Theme.uiAccent, codeBackground: Theme.uiCodeBg, keyword: .systemPurple,
+        literal: .systemOrange, highlight: UIColor.systemYellow.withAlphaComponent(0.28)
+    )
+
+    static let comfort = Self(
+        page: Theme.uiColor(0xEFF0D6), ink: Theme.uiColor(0x623B30),
+        secondary: Theme.uiColor(0x725348), muted: Theme.uiColor(0x775D4D),
+        accent: Theme.uiColor(0x44614C), codeBackground: Theme.uiColor(0xE5E6CB),
+        keyword: Theme.uiColor(0x6B446A), literal: Theme.uiColor(0x804627),
+        highlight: Theme.uiColor(0xEADDAA)
+    )
 }
 
 /// A full-screen reader's status-bar preference also affects its window

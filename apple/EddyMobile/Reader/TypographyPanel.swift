@@ -6,23 +6,25 @@ struct ReaderTypographyPreferences: DynamicProperty {
     @AppStorage("reader.fontSize") private var fontSize = 17.0
     @AppStorage("reader.lineHeight") private var lineHeight = 1.38
     @AppStorage("reader.serif") private var serif = true
-    @AppStorage("reader.wenKai") private var wenKai = true
+    @AppStorage("reader.wenKai") private var usedWenKai = true
+    @AppStorage("reader.chineseFont") private var chineseFont: String?
     @AppStorage("reader.weight") private var weight = ReaderWeight.regular
     @AppStorage("reader.tracking") private var tracking = 0.0
     @AppStorage("reader.paragraphSpacing") private var paragraphSpacing = 0.8
     @AppStorage("reader.cjkLatinSpacing") private var mixedSpacing = true
 
     var style: ReaderTypography {
-        ReaderTypography(size: fontSize, lineHeight: lineHeight, serif: serif, wenKai: wenKai,
-                         weight: weight, tracking: tracking, paragraphSpacing: paragraphSpacing,
-                         mixedSpacing: mixedSpacing)
+        let chinese = chineseFont.flatMap(ReaderChineseFont.init(rawValue:)) ?? (usedWenKai ? .wenKai : .system)
+        return ReaderTypography(size: fontSize, lineHeight: lineHeight, serif: serif, chinese: chinese,
+                                weight: weight, tracking: tracking, paragraphSpacing: paragraphSpacing,
+                                mixedSpacing: mixedSpacing)
     }
 
     func apply(_ style: ReaderTypography) {
         fontSize = style.size
         lineHeight = style.lineHeight
         serif = style.serif
-        wenKai = style.wenKai
+        chineseFont = style.chinese.rawValue
         weight = style.weight
         tracking = style.tracking
         paragraphSpacing = style.paragraphSpacing
@@ -43,8 +45,7 @@ struct TypographyPanel: View {
     let apply: (ReaderTypography) -> Void
     @State private var dragging = false
     @State private var license = false
-    @AppStorage("reader.appearance") private var appearance = MobileAppearance.system
-    @Environment(\.colorScheme) private var scheme
+    @AppStorage("reader.appearance") private var appearance = ReaderAppearance.auto
 
     var body: some View {
         // Keep the sliders still as the preview reflows. On short screens
@@ -53,12 +54,11 @@ struct TypographyPanel: View {
             let wide = geo.size.width >= 600 && geo.size.height < 450
             let layout = wide ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 12))
             layout {
-                TypographySample(style: style)
+                TypographySample(style: style, appearance: appearance)
                     .frame(width: wide ? geo.size.width * 0.42 : nil,
                            height: wide ? nil : min(geo.size.height * 0.35, geo.size.width > 480 ? 146 : 176))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                     .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.outline))
-                    .environment(\.colorScheme, appearance.scheme ?? scheme)
                 controls
             }
         }
@@ -69,7 +69,7 @@ struct TypographyPanel: View {
         .onChange(of: style) { if !dragging { apply(style) } }
         .onChange(of: dragging) { if !dragging { apply(style) } }
         .onDisappear { if dragging { apply(style) } }
-        .sheet(isPresented: $license) { WenKaiLicense() }
+        .sheet(isPresented: $license) { ReaderFontLicenses() }
     }
 
     private var controls: some View {
@@ -85,12 +85,34 @@ struct TypographyPanel: View {
                     }
                     .frame(minHeight: 44)
                     Hairline()
-                    LabeledContent("Chinese") {
-                        Picker("Chinese", selection: $style.wenKai) {
-                            Text("LXGW WenKai").tag(true)
-                            Text("System").tag(false)
+                    HStack(spacing: 8) {
+                        Text("Chinese").lineLimit(1).minimumScaleFactor(0.75)
+                        Spacer(minLength: 0)
+                        Menu {
+                            Picker("Chinese", selection: $style.chinese) {
+                                ForEach(ReaderChineseFont.allCases, id: \.self) { family in
+                                    Text(family.title).tag(family)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            .labelsHidden()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(style.chinese.title)
+                                    .lineLimit(1)
+                                    .allowsTightening(true)
+                                    .minimumScaleFactor(0.68)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                            }
+                            .padding(.trailing, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .labelsHidden()
+                        .accessibilityLabel("Chinese")
+                        .accessibilityValue(style.chinese.title)
+                        .accessibilityIdentifier("Typography.chinese")
                     }
                     .frame(minHeight: 44)
                     Hairline()
@@ -151,15 +173,15 @@ struct TypographyPanel: View {
     }
 }
 
-private struct TypographySample: UIViewRepresentable {
+struct TypographySample: UIViewRepresentable {
     let style: ReaderTypography
+    let appearance: ReaderAppearance
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: true)
         view.accessibilityIdentifier = "Typography.preview"
         view.isEditable = false
         view.isSelectable = false
-        view.backgroundColor = Theme.uiPage
         view.contentInsetAdjustmentBehavior = .never
         view.textContainer.lineFragmentPadding = 0
         view.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
@@ -167,37 +189,46 @@ private struct TypographySample: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        view.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        let scheme = appearance.scheme ?? context.environment.colorScheme
+        view.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        view.backgroundColor = appearance.palette.page
         let sample = NSMutableAttributedString(string: """
         清晨6点，Bluebird号缓缓驶出港湾。
         The sea was calm. 我在航海日志的第12页画下了远处的灯塔。
         """, attributes: [
             .font: style.font(size: style.size), .kern: style.tracking,
-            .paragraphStyle: style.paragraph(), .foregroundColor: Theme.uiText1
+            .paragraphStyle: style.paragraph(), .foregroundColor: appearance.palette.ink
         ])
         style.typeset(sample)
         view.attributedText = sample
     }
 }
 
-private struct WenKaiLicense: View {
+private struct ReaderFontLicenses: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var sourceHan = false
 
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("LXGW WenKai Lite").font(.title2.bold())
+                Text("Font Licenses").font(.title2.bold())
                 Spacer()
                 Button("Done") { dismiss() }.paneAction()
             }
+            Picker("Font", selection: $sourceHan) {
+                Text("LXGW WenKai Lite").tag(false)
+                Text("Source Han Serif").tag(true)
+            }
+            .pickerStyle(.segmented)
             ScrollView {
-                if let url = Bundle.main.url(forResource: "OFL", withExtension: "txt"),
+                if let url = Bundle.main.url(forResource: sourceHan ? "SourceHanSerif-OFL" : "OFL", withExtension: "txt"),
                    let text = try? String(contentsOf: url, encoding: .utf8) {
                     Text(verbatim: text)
                         .font(.footnote)
                         .textSelection(.enabled)
                 }
             }
+            .id(sourceHan)
         }
         .padding(22)
         .foregroundStyle(Theme.text1)

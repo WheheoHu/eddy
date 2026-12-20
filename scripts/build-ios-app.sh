@@ -18,7 +18,7 @@ case "${2:-simulator}" in
 esac
 
 scripts/fetch-pdfium.sh ios
-scripts/fetch-wenkai.sh
+scripts/fetch-mobile-fonts.sh
 export IPHONEOS_DEPLOYMENT_TARGET=18.0
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 DEVICE=aarch64-apple-ios
