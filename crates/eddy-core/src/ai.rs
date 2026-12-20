@@ -866,6 +866,9 @@ impl Inner {
             let Ok(Some(row)) = self.store.item(&id) else {
                 continue;
             };
+            if row.item.text_len == 0 {
+                continue;
+            }
             let source = row
                 .item
                 .source_id
