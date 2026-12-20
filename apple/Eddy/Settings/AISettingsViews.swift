@@ -15,7 +15,7 @@ struct TranslationSettingsPage: View {
     @State private var glossary = ""
     @State private var syncTranslations = true
     @State private var dailyLimit = 100
-    @State private var rules: [AutoRuleView] = []
+    @State private var rules: [TranslationRuleDraft] = []
     @State private var hasSavedKey = false
 
     @State private var testing = false
@@ -66,24 +66,11 @@ struct TranslationSettingsPage: View {
                     .focused($focus, equals: .glossary)
                 Toggle("Sync translations across devices", isOn: $syncTranslations)
                     .onChange(of: syncTranslations) { _, _ in save() }
-                ForEach(rules.indices, id: \.self) { i in
-                    AIRuleRow(
-                        rule: Binding(get: { rules[i] }, set: { rules[i] = $0; save() }),
-                        feeds: model.feeds,
-                        folders: model.folders
-                    ) {
-                        rules.remove(at: i)
-                        save()
-                    }
-                }
-                Button("Add Translation Rule") {
-                    rules.append(AutoRuleView(scope: .all, action: .translate, minChars: 2000, onlyForeign: false))
-                    save()
-                }
+                TranslationRuleEditor(rules: $rules, save: save)
             } header: {
                 Text("Translation")
             } footer: {
-                Text("Paragraphs already in the target language are left as they are. Rules translate new articles as they arrive; “Foreign only” skips articles already in the target language.")
+                Text("Rules apply when articles arrive or you open them. Set the minimum to 0 for any length. “Foreign only” requires a detected language different from the target language.")
                     .foregroundStyle(.secondary)
             }
 
@@ -146,7 +133,7 @@ struct TranslationSettingsPage: View {
         glossary = s.glossary
         syncTranslations = s.syncTranslations
         dailyLimit = Int(s.translationDailyLimit)
-        rules = s.rules.filter { $0.action == .translate }
+        rules = s.rules.filter { $0.action == .translate }.map(TranslationRuleDraft.init)
         hasSavedKey = engine.hasAiRoleKey(role: .translation)
         loaded = true
     }
@@ -160,7 +147,11 @@ struct TranslationSettingsPage: View {
         } else {
             providerView
         }
-        let otherRules = current.rules.filter { $0.action != .translate }
+        let replacements = rules.compactMap(\.value)
+        guard replacements.count == rules.count else {
+            flash("Enter a whole number of characters, or 0 for any length.", fade: false)
+            return
+        }
         let updated = AiSettingsView(
             translationProvider: newProvider,
             targetLanguage: target,
@@ -171,11 +162,12 @@ struct TranslationSettingsPage: View {
             summaryLanguage: current.summaryLanguage,
             syncSummaries: current.syncSummaries,
             summaryDailyLimit: current.summaryDailyLimit,
-            rules: rules + otherRules
+            rules: current.replacingTranslations(with: replacements)
         )
         if current == updated { return }
         do {
             try engine.setAiSettings(settings: updated)
+            model.reloadSoon()
             if let normalized = try? engine.aiSettings().translationProvider {
                 baseURL = normalized.baseUrl
                 modelID = normalized.model
@@ -199,6 +191,7 @@ struct TranslationSettingsPage: View {
             try engine.setAiRoleKey(role: .translation, key: trimmed)
             key = ""
             hasSavedKey = engine.hasAiRoleKey(role: .translation)
+            if hasSavedKey { model.notifyTranslationRulesChanged() }
             flash("API key saved")
         } catch {
             flash(error.localizedDescription, fade: false)
@@ -373,11 +366,12 @@ struct SummariesSettingsPage: View {
             AIRuleRow(
                 rule: Binding(get: { rules[i] }, set: { rules[i] = $0; save() }),
                 feeds: model.feeds,
-                folders: model.folders
-            ) {
-                rules.remove(at: i)
-                save()
-            }
+                folders: model.folders,
+                remove: {
+                    rules.remove(at: i)
+                    save()
+                }
+            )
         }
         Button(action == .summarize ? "Add Summary Rule" : "Add Tagging Rule") {
             rules.append(AutoRuleView(scope: .all, action: action, minChars: 2000, onlyForeign: false))
@@ -507,6 +501,182 @@ struct SummariesSettingsPage: View {
     }
 }
 
+// MARK: - Subscription translation rules
+
+private extension AiSettingsView {
+    /// Keep the relative order of rules for other sources and AI actions.
+    func replacingTranslations(for sourceID: String? = nil, with replacements: [AutoRuleView]) -> [AutoRuleView] {
+        var pending = replacements[...]
+        var result = rules.compactMap { rule -> AutoRuleView? in
+            guard rule.action == .translate else { return rule }
+            if let sourceID, rule.scope != .source(id: sourceID) { return rule }
+            return pending.popFirst()
+        }
+        result.append(contentsOf: pending)
+        return result
+    }
+}
+
+/// Keep partial numeric input out of the synced settings until committed.
+private struct TranslationRuleDraft: Identifiable {
+    let id = UUID()
+    var rule: AutoRuleView
+    var minimum: String
+
+    init(_ rule: AutoRuleView) {
+        self.rule = rule
+        minimum = String(rule.minChars)
+    }
+
+    var value: AutoRuleView? {
+        guard let characters = UInt32(minimum) else { return nil }
+        return AutoRuleView(scope: rule.scope, action: .translate, minChars: characters, onlyForeign: rule.onlyForeign)
+    }
+}
+
+struct SubscriptionTranslationRules: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let feed: SourceView
+    @State private var original: [AutoRuleView]?
+    @State private var rules: [TranslationRuleDraft] = []
+    @State private var inherited: [AutoRuleView] = []
+    @State private var warning = ""
+    @State private var errorMessage = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Translate Rules").font(Theme.title(20)).padding(.horizontal, 28)
+            Form {
+                Section {
+                    TranslationRuleEditor(rules: $rules, feed: feed) {}
+                } header: {
+                    Text(verbatim: feed.title)
+                } footer: {
+                    Text("Articles are translated when they arrive or you open them. Set the minimum to 0 for any length. “Foreign only” requires a detected language different from the target language.")
+                }
+                if !inherited.isEmpty {
+                    Section {
+                        ForEach(Array(inherited.enumerated()), id: \.offset) { _, rule in
+                            HStack {
+                                if case let .category(name) = rule.scope {
+                                    Text("Folder “\(name)”")
+                                } else {
+                                    Text("All articles")
+                                }
+                                Spacer()
+                                Text("Minimum \(rule.minChars) characters").foregroundStyle(Theme.text2)
+                                if rule.onlyForeign { Text("Foreign only").foregroundStyle(Theme.text2) }
+                            }
+                        }
+                    } header: {
+                        Text("Other Rules That Apply")
+                    } footer: {
+                        Text("Any matching rule can trigger translation, even if you remove all rules for this subscription. Edit these rules in Settings → Translation.")
+                    }
+                }
+            }
+            .disabled(original == nil)
+            if !warning.isEmpty { Text(warning).foregroundStyle(Theme.text2).padding(.horizontal, 28) }
+            if !errorMessage.isEmpty { Text(errorMessage).foregroundStyle(Theme.danger).padding(.horizontal, 28) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(original == nil || rules.contains { $0.value == nil } || original == rules.compactMap(\.value))
+            }
+            .padding(.horizontal, 28)
+        }
+        .padding(.vertical, 22)
+        .settingsPageStyle()
+        .frame(width: 510, height: 400)
+        .background(Theme.list)
+        .onAppear(perform: load)
+    }
+
+    private func belongsToFeed(_ rule: AutoRuleView) -> Bool {
+        rule.action == .translate && rule.scope == .source(id: feed.id)
+    }
+
+    private func load() {
+        guard let engine = model.engine else { return }
+        do {
+            let settings = try engine.aiSettings()
+            let sourceRules = settings.rules.filter(belongsToFeed)
+            original = sourceRules
+            rules = sourceRules.map(TranslationRuleDraft.init)
+            inherited = settings.rules.filter {
+                $0.action == .translate && !belongsToFeed($0) && $0.scope.matches(sourceID: feed.id, category: feed.category)
+            }
+            if settings.translationProvider == nil || !engine.hasAiRoleKey(role: .translation) {
+                warning = String(localized: "Set up a provider and API key in Settings → Translation to run these rules.")
+            } else if settings.translationDailyLimit == 0 {
+                warning = String(localized: "Automatic translation is paused. Increase the daily limit in Settings → Translation.")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func save() {
+        guard let engine = model.engine, let original else { return }
+        let replacements = rules.compactMap(\.value)
+        guard replacements.count == rules.count, original != replacements else { return }
+        do {
+            // A sync may have changed other rules or providers while the
+            // sheet was open. Replace only this subscription's translations.
+            let current = try engine.aiSettings()
+            guard current.rules.filter(belongsToFeed) == original else {
+                errorMessage = String(localized: "These rules changed on another device. Reopen this sheet to see the changes.")
+                return
+            }
+            let updated = AiSettingsView(
+                translationProvider: current.translationProvider, targetLanguage: current.targetLanguage,
+                glossary: current.glossary, syncTranslations: current.syncTranslations,
+                translationDailyLimit: current.translationDailyLimit, summaryProvider: current.summaryProvider,
+                summaryLanguage: current.summaryLanguage, syncSummaries: current.syncSummaries,
+                summaryDailyLimit: current.summaryDailyLimit,
+                rules: current.replacingTranslations(for: feed.id, with: replacements)
+            )
+            try engine.setAiSettings(settings: updated)
+            model.reloadSoon()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct TranslationRuleEditor: View {
+    @Environment(AppModel.self) private var model
+    @Binding var rules: [TranslationRuleDraft]
+    var feed: SourceView? = nil
+    let save: () -> Void
+
+    var body: some View {
+        ForEach($rules) { $draft in
+            let id = draft.id
+            AIRuleRow(
+                rule: $draft.rule,
+                feeds: feed == nil ? model.feeds : [],
+                folders: feed == nil ? model.folders : [],
+                fixedScope: feed != nil,
+                minimum: $draft.minimum,
+                commit: save
+            ) {
+                rules.removeAll { $0.id == id }
+                save()
+            }
+            .onChange(of: draft.rule) { _, _ in save() }
+        }
+        Button("Add Translation Rule") {
+            let scope = feed.map { RuleScopeView.source(id: $0.id) } ?? .all
+            rules.append(TranslationRuleDraft(AutoRuleView(scope: scope, action: .translate, minChars: 2000, onlyForeign: false)))
+            save()
+        }
+    }
+}
+
 // MARK: - Shared Controls
 
 @ViewBuilder
@@ -525,34 +695,65 @@ struct AIRuleRow: View {
     @Binding var rule: AutoRuleView
     let feeds: [SourceView]
     let folders: [String]
+    var fixedScope = false
+    var minimum: Binding<String>? = nil
+    var commit: (() -> Void)? = nil
     let remove: () -> Void
+    @FocusState private var minimumFocused: Bool
 
     var body: some View {
-        HStack {
-            Picker("", selection: Binding(get: { scopeTag }, set: { rule = AutoRuleView(scope: scope(from: $0), action: rule.action, minChars: rule.minChars, onlyForeign: rule.onlyForeign) })) {
-                Text("All articles").tag("all")
-                if !folders.isEmpty {
-                    Divider()
-                    ForEach(folders, id: \.self) { Text("Folder: \($0)").tag("category:\($0)") }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if fixedScope { minimumField } else { scopePicker }
+                Spacer(minLength: 8)
+                if rule.action == .translate {
+                    Toggle("Foreign only", isOn: Binding(get: { rule.onlyForeign }, set: { rule = AutoRuleView(scope: rule.scope, action: rule.action, minChars: rule.minChars, onlyForeign: $0) }))
+                        .toggleStyle(FlatToggleStyle(compact: true))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.text2)
                 }
-                Divider()
-                ForEach(feeds) { Text($0.title).tag("source:\($0.id)") }
-                if case let .source(id) = rule.scope, !feeds.contains(where: { $0.id == id }) {
-                    Text("Removed subscription").tag(scopeTag)
-                }
+                Button(role: .destructive, action: remove) { Image(systemName: "minus") }
+                    .buttonStyle(FlatButtonStyle(size: 26)).help("Remove")
             }
-            .labelsHidden()
-            .flatPopup()
-            Spacer(minLength: 8)
-            if rule.action == .translate {
-                Toggle("Foreign only", isOn: Binding(get: { rule.onlyForeign }, set: { rule = AutoRuleView(scope: rule.scope, action: rule.action, minChars: rule.minChars, onlyForeign: $0) }))
-                    .toggleStyle(FlatToggleStyle(compact: true))
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.text2)
+            if !fixedScope && rule.action == .translate { minimumField }
+            if let minimum, UInt32(minimum.wrappedValue) == nil {
+                Text("Enter a whole number of characters, or 0 for any length.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.danger)
             }
-            Button(role: .destructive, action: remove) { Image(systemName: "minus") }
-                .buttonStyle(FlatButtonStyle(size: 26)).help("Remove")
         }
+    }
+
+    @ViewBuilder private var minimumField: some View {
+        if let minimum {
+            HStack {
+                Text("Minimum characters").font(.system(size: 12)).foregroundStyle(Theme.text2)
+                TextField("Minimum characters", text: minimum)
+                    .labelsHidden()
+                    .flatField(focused: minimumFocused)
+                    .focused($minimumFocused)
+                    .frame(width: 106)
+                    .onChange(of: minimumFocused) { _, focused in
+                        if !focused { commit?() }
+                    }
+            }
+        }
+    }
+
+    private var scopePicker: some View {
+        Picker("", selection: Binding(get: { scopeTag }, set: { rule = AutoRuleView(scope: scope(from: $0), action: rule.action, minChars: rule.minChars, onlyForeign: rule.onlyForeign) })) {
+            Text("All articles").tag("all")
+            if !folders.isEmpty {
+                Divider()
+                ForEach(folders, id: \.self) { Text("Folder: \($0)").tag("category:\($0)") }
+            }
+            Divider()
+            ForEach(feeds) { Text($0.title).tag("source:\($0.id)") }
+            if case let .source(id) = rule.scope, !feeds.contains(where: { $0.id == id }) {
+                Text("Removed subscription").tag(scopeTag)
+            }
+        }
+        .labelsHidden()
+        .flatPopup()
     }
 
     private var scopeTag: String {

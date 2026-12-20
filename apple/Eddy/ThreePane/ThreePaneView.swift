@@ -942,7 +942,7 @@ private struct ThreePaneSidebar: View, Equatable {
                 } else {
                     Button(feed.gallery ? "Remove from Gallery" : "Show in Gallery") { model.setGallery(source: feed, !feed.gallery) }
                 }
-                FullTextMenu(feed: feed)
+                SubscriptionRulesMenu(feed: feed)
                 Divider()
                 Button("Unsubscribe…", role: .destructive) { model.pendingUnsubscribe = feed }
             }
@@ -992,6 +992,7 @@ private struct ThreePaneArticles: View, Equatable {
                 if item.hasBeenRead {
                     Button("Mark as Unread") { model.markUnread([item.id]) }
                 }
+                ArticleSubscriptionMenu(item: item)
                 if model.canExport(item.id, fromReader: false) {
                     Menu("Export") {
                         Button("Export as PDF…") { model.beginExport(targetID: item.id, format: .pdf, fromReader: false) }
@@ -1236,9 +1237,20 @@ struct StatusFooter: View {
     }
 }
 
-/// A subscription's full-text mode, from its context menu. Picking one
-/// adds a rule for it at the top of the full-text rules.
-struct FullTextMenu: View {
+/// Keep subscription-wide changes distinct from actions on this article.
+struct ArticleSubscriptionMenu: View {
+    @Environment(AppModel.self) private var model
+    let item: ItemView
+
+    var body: some View {
+        if item.kind == .feed, let sourceID = item.sourceId,
+           let feed = model.sources.first(where: { $0.id == sourceID }) {
+            Menu("Subscription") { SubscriptionRulesMenu(feed: feed) }
+        }
+    }
+}
+
+struct SubscriptionRulesMenu: View {
     @Environment(AppModel.self) private var model
     let feed: SourceView
 
@@ -1258,6 +1270,7 @@ struct FullTextMenu: View {
             Button("Use Rules") { model.setFullText(source: feed, nil) }.disabled(feed.sourceRule == nil)
             Text("Now: \(Text(feed.fullText.title))")
         }
+        Button("Translate Rules…") { model.translationRuleSource = feed }
     }
 }
 

@@ -289,6 +289,7 @@ private struct FeedContents: View {
                             if item.hasBeenRead {
                                 Button("Mark as Unread") { model.markUnread([item.id]) }
                             }
+                            ArticleSubscriptionMenu(item: item)
                             if model.canExport(item.id, fromReader: false) {
                                 Menu("Export") {
                                     Button("Export as PDF…") { model.beginExport(targetID: item.id, format: .pdf, fromReader: false) }

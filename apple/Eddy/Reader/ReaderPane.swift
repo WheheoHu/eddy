@@ -62,6 +62,7 @@ struct ReaderPane: View {
     @State private var switchingFullText = false
     /// The rules are fetching the full text the item opened without.
     @State private var fetchingFullText = false
+    @State private var rulesRevision = 0
     /// The summary and translation the rules opened for this item; the
     /// next one gets its own.
     @State private var summaryByRule = false
@@ -138,7 +139,7 @@ struct ReaderPane: View {
     /// isn't any of.
     private var showingWeb: Bool {
         guard !showingMedia, rendererID != RendererRegistry.pdf.id, item?.url != nil else { return false }
-        return rendererID == RendererRegistry.web.id || (document == nil && !loading)
+        return rendererID == RendererRegistry.web.id || (document == nil && !loading && item?.kind != .feed && !needsUpgrade)
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -161,7 +162,12 @@ struct ReaderPane: View {
             perform(command.action)
         }
         .onChange(of: model.fullTextRulesVersion) {
-            Task { await applyRules(onlyFullText: true) }
+            guard model.fullTextRulesSourceID == nil || model.fullTextRulesSourceID == item?.sourceId else { return }
+            Task { await applyRules() }
+        }
+        .onChange(of: model.translationRulesVersion) {
+            guard model.translationRulesSourceID == nil || model.translationRulesSourceID == item?.sourceId else { return }
+            Task { await applyRules(refreshTranslation: true) }
         }
         .onChange(of: mode) { _, new in
             if new != .original { lastTranslationMode = new }
@@ -216,7 +222,7 @@ struct ReaderPane: View {
         VStack(spacing: 0) {
             if showSummary {
                 SummaryPanel(
-                    id: itemID,
+                    id: "\(itemID)#\(document?.contentHash ?? "")",
                     maxHeight: paneHeight * 0.4,
                     regenerateToken: summaryRegenerateToken,
                     cached: { (try? model.engine?.cachedSummary(itemId: itemID)) ?? nil },
@@ -263,9 +269,26 @@ struct ReaderPane: View {
                 } else {
                     ContentUnavailableView("PDF Unavailable", systemImage: "doc.richtext", description: Text("The file isn’t on this Mac and couldn’t be downloaded."))
                 }
-            } else if rendererID == RendererRegistry.web.id || (document == nil && !loading), let url = item.url.flatMap(URL.init(string:)) {
+            } else if showingWeb, let url = item.url.flatMap(URL.init(string:)) {
                 WebPageView(url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape, focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance, translator: webTranslator, onLink: openLinksInApp ? openLink : nil)
                     .transition(.push(from: rendererArrival))
+            } else if item.kind == .feed, !hasText, !needsUpgrade {
+                if loading || fetchingFullText || switchingFullText {
+                    LateProgress()
+                } else {
+                    ContentUnavailableView {
+                        Label("Article Text Unavailable", systemImage: "doc.text")
+                    } description: {
+                        Text(loadError ?? "This subscription didn’t include the article text.")
+                    } actions: {
+                        if item.url != nil {
+                            Button("Load Full Text") { setFullText(true) }.buttonStyle(KeyButtonStyle())
+                            Button("Show Web Page") { slide(to: RendererRegistry.web.id) }.buttonStyle(FlatButtonStyle())
+                        } else {
+                            Button("Retry") { Task { await load() } }.buttonStyle(KeyButtonStyle())
+                        }
+                    }
+                }
             } else if let document {
                 let threadKey = "\(opOnly)|\(collapsedComments.sorted().joined(separator: ","))"
                 let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(translationRevision)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)|\(threadKey)"
@@ -627,7 +650,7 @@ struct ReaderPane: View {
                         Label("Full Text", systemImage: "doc.text.magnifyingglass")
                     }
                     .buttonStyle(FlatButtonStyle(on: showingFullText))
-                    .disabled(switchingFullText || document == nil)
+                    .disabled(switchingFullText || fetchingFullText || loading || needsUpgrade)
                     .help(showingFullText ? "Showing the full article from the original page; turn off for the feed’s version" : "Show the full article from the original page")
                 }
             }
@@ -664,7 +687,7 @@ struct ReaderPane: View {
                     Button("Text Style…") { showType = true }
                     if item.kind == .feed {
                         Toggle("Full Text", isOn: Binding(get: { showingFullText }, set: setFullText))
-                            .disabled(switchingFullText || document == nil)
+                            .disabled(switchingFullText || fetchingFullText || loading || needsUpgrade)
                     }
                     if exports {
                         Divider()
@@ -795,6 +818,10 @@ struct ReaderPane: View {
     }
 
     private func load() async {
+        rulesRevision += 1
+        let revision = rulesRevision
+        fetchingFullText = false
+        switchingFullText = false
         loading = true
         loadError = nil
         needsUpgrade = false
@@ -817,16 +844,16 @@ struct ReaderPane: View {
         rendererID = RendererRegistry.preferred(for: item, inGallery: inGallery).id
         webTranslator?.cancel()
         webTranslator = WebTranslator(model: model, itemID: itemID)
-        let cached = model.cachedTranslation(itemID)
-        translations = cached.segments
-        translationComplete = cached.complete
-        translationRevision += 1
+        resetTranslation()
         if item?.format == .pdf {
             if let page = model.resume(itemID)?.page { resumePage = PageTarget(page: Int(page)) }
-            pdfURL = await model.contentFile(itemID)
+            let url = await model.contentFile(itemID)
+            guard !Task.isCancelled, revision == rulesRevision else { return }
+            pdfURL = url
         }
-        await reloadDocument()
-        model.markOpened(itemID)
+        await reloadDocument(revision)
+        guard !Task.isCancelled, revision == rulesRevision, !needsUpgrade else { return }
+        if item?.kind != .feed || hasText || showingMedia { model.markOpened(itemID) }
         if startAtEnd, rendererID == RendererRegistry.article.id, document?.blocks.isEmpty == false {
             scrollTarget = .end
         } else if let resume = model.resume(itemID), let block = resume.blockId {
@@ -835,36 +862,39 @@ struct ReaderPane: View {
                 scrollTarget = ScrollTarget(blockID: block, offset: Int(resume.offset))
             }
         }
-        if mode != .original, !translationComplete { startTranslation() }
         await applyRules()
     }
 
-    /// The full-text and AI rules for the item, whenever it arrived: its
-    /// full text comes in under what is shown (unless the version was
-    /// switched meanwhile), then the summary and translation they ask for
-    /// open, made from it. When `onlyFullText` is true (triggered after rules
-    /// change while an item is open), only full-text fetching runs.
-    private func applyRules(onlyFullText: Bool = false) async {
-        if onlyFullText, !model.fullTextOnOpen(itemID) { return }
+    /// A rule edit can overtake the initial request. Only the latest visit
+    /// can replace the displayed version or start its translation.
+    private func applyRules(refreshTranslation: Bool = false) async {
+        guard !loading, !switchingFullText, !needsUpgrade else { return }
+        rulesRevision += 1
+        let revision = rulesRevision
         let shown = document?.contentHash
         fetchingFullText = model.fullTextOnOpen(itemID)
-        let applied = await model.applyRules(itemID)
+        let result = await model.applyRules(itemID, shown: shown)
+        guard revision == rulesRevision, !Task.isCancelled else { return }
         fetchingFullText = false
-        guard let applied, !Task.isCancelled else { return }
-        if let full = applied.document, !switchingFullText, document?.contentHash == shown {
+        guard document?.contentHash == shown, !switchingFullText else { return }
+        if let full = result?.document, !full.blocks.isEmpty, full.contentHash != shown {
+            if !hasText { model.markOpened(itemID) }
             document = full
-            if mode != .original {
-                cancelTranslation()
-                let cached = model.cachedTranslation(itemID)
-                translations = cached.segments
-                translationComplete = cached.complete
-                translationRevision += 1
-                if !translationComplete { startTranslation() }
-            }
-        } else if let error = applied.fullTextError {
-            model.message = error
+            lastPosition = nil
+            loadError = nil
+            resetTranslation()
+        } else if refreshTranslation {
+            resetTranslation()
         }
-        guard !onlyFullText else { return }
+        if let error = result?.fullTextError {
+            if hasText { model.message = error }
+            else { loadError = "Couldn’t load the full article. Try again or open the web page." }
+        }
+        guard hasText else { return }
+        if mode != .original, !translationComplete, !translating, !showingWeb, !showingMedia {
+            startTranslation()
+        }
+        guard let applied = result else { return }
         if applied.summarize, !showSummary {
             toggleSummary(true)
             summaryByRule = true
@@ -875,10 +905,22 @@ struct ReaderPane: View {
         }
     }
 
-    private func reloadDocument() async {
+    private func resetTranslation() {
+        cancelTranslation()
+        pendingTranslations = [:]
+        translationStopped = false
+        let cached = model.cachedTranslation(itemID, hash: document?.contentHash)
+        translations = cached.segments
+        translationComplete = cached.complete
+        translationRevision += 1
+    }
+
+    private func reloadDocument(_ revision: Int) async {
+        let result = await model.loadDocument(itemID)
+        guard revision == rulesRevision, !Task.isCancelled else { return }
         loadError = nil
         needsUpgrade = false
-        switch await model.loadDocument(itemID) {
+        switch result {
         case let .loaded(doc):
             document = doc
         case .missing:
@@ -891,6 +933,7 @@ struct ReaderPane: View {
             document = nil
             loadError = message
         }
+        resetTranslation()
         loading = false
     }
 
@@ -911,6 +954,7 @@ struct ReaderPane: View {
     }
 
     private func flush() {
+        rulesRevision += 1
         webTranslator?.cancel()
         links.forEach { $0.translator.cancel() }
         if let lastPosition { model.flushProgress(itemID, blockID: lastPosition.block, offset: lastPosition.offset, atEnd: lastPosition.atEnd) }
@@ -979,15 +1023,24 @@ struct ReaderPane: View {
 
     private var hasText: Bool { document?.blocks.isEmpty == false }
 
-    private var showingFullText: Bool { document?.origin == .extracted }
+    private var showingFullText: Bool { hasText && document?.origin == .extracted }
 
     /// The article stays on the version picked here until switched again.
     private func setFullText(_ on: Bool) {
-        guard on != showingFullText, !switchingFullText else { return }
+        guard on != showingFullText, !switchingFullText, !fetchingFullText, !loading, !needsUpgrade else { return }
+        rulesRevision += 1
+        let revision = rulesRevision
+        let wasEmpty = !hasText
         switchingFullText = true
         Task {
-            if await model.setFullText(itemID, on) { await reloadDocument() }
+            let changed = await model.setFullText(itemID, on)
+            if changed { await reloadDocument(revision) }
+            guard revision == rulesRevision else { return }
             switchingFullText = false
+            guard changed, hasText else { return }
+            lastPosition = nil
+            if wasEmpty { model.markOpened(itemID) }
+            await applyRules()
         }
     }
 
@@ -1060,6 +1113,7 @@ struct ReaderPane: View {
     /// `force` is true. A run still finishing its last batch after a cancel
     /// goes first.
     private func startTranslation(force: Bool = false) {
+        guard hasText, !fetchingFullText, !switchingFullText else { return }
         guard model.translationConfigured else {
             model.message = "Add a provider in Settings → Translation to translate."
             mode = .original

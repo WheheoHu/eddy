@@ -287,6 +287,16 @@ struct VideoConvertRequest: Identifiable, Equatable {
     var suggestedTitle: String?
 }
 
+extension RuleScopeView {
+    func matches(sourceID: String?, category: String?) -> Bool {
+        switch self {
+        case .all: true
+        case let .source(id): id == sourceID
+        case let .category(name): name == category
+        }
+    }
+}
+
 /// App-wide state over the engine. Views read lists through it so a single
 /// `revision` bump refreshes everything after a change.
 @Observable
@@ -399,6 +409,7 @@ final class AppModel {
     var savingURL = false
     /// The Add Feed sheet, while it is up.
     var addingFeed: AddFeedRequest?
+    var translationRuleSource: SourceView?
     var importing = false
     var mediaRequest: MediaRequest?
     var pendingVideoConvert: VideoConvertRequest?
@@ -474,6 +485,7 @@ final class AppModel {
     /// What `reload` reads, in one piece so it can be read off the main thread.
     private struct Overview: Sendable {
         var status: StatusView?
+        var aiSettings: AiSettingsView?
         var sources: [SourceView]
         var stats: [String: SourceStatsView]
         var series: [SeriesView]
@@ -489,6 +501,7 @@ final class AppModel {
         if let read = try? engine.overview() {
             return Overview(
                 status: read.status,
+                aiSettings: try? engine.aiSettings(),
                 sources: read.sources,
                 stats: Dictionary(uniqueKeysWithValues: read.stats.map { ($0.sourceId, $0) }),
                 series: read.series,
@@ -502,6 +515,7 @@ final class AppModel {
         let started = ItemQueryView(filter: .continueReading, unreadOnly: false, keep: [], limit: 0, offset: 0)
         return Overview(
             status: try? engine.status(),
+            aiSettings: try? engine.aiSettings(),
             sources: (try? engine.sources()) ?? [],
             stats: Dictionary(uniqueKeysWithValues: ((try? engine.sourceOverview()) ?? []).map { ($0.sourceId, $0) }),
             series: (try? engine.seriesList()) ?? [],
@@ -515,6 +529,7 @@ final class AppModel {
     /// Only what differs is set: a view that reads the tags is not drawn
     /// again because an article was read.
     private func show(_ overview: Overview) {
+        checkReadingRules(overview)
         if status != overview.status { status = overview.status }
         if sources != overview.sources { sources = overview.sources }
         if stats != overview.stats { stats = overview.stats }
@@ -1223,8 +1238,8 @@ final class AppModel {
 
     /// Applies the full-text and AI rules to an item being opened: the full
     /// text they fetched, and what they ask to show.
-    func applyRules(_ id: String) async -> RulesOnOpenView? {
-        guard let applied = try? await engine?.applyRules(itemId: id) else { return nil }
+    func applyRules(_ id: String, shown: String?) async -> RulesOnOpenView? {
+        guard let applied = try? await engine?.applyReaderRules(itemId: id, shown: shown) else { return nil }
         if applied.document != nil {
             leadImages[id] = nil
             reloadSoon()
@@ -1321,20 +1336,69 @@ final class AppModel {
     /// Bumped whenever full-text rules change so an open reader can apply them
     /// right away to the article on screen.
     var fullTextRulesVersion = 0
+    private(set) var fullTextRulesSourceID: String?
+    private(set) var translationRulesVersion = 0
+    private(set) var translationRulesSourceID: String?
+    @ObservationIgnored private var lastAISettings: AiSettingsView?
+
+    /// A sync can change a rule or move the open article's subscription to
+    /// another folder. Ignore ordinary list updates, including unread counts.
+    private func checkReadingRules(_ overview: Overview) {
+        let previous = lastAISettings
+        if let next = overview.aiSettings { lastAISettings = next }
+        guard let itemID = currentItemID else { return }
+        if previous == lastAISettings, sources.elementsEqual(overview.sources, by: {
+            $0.id == $1.id && $0.fullText == $1.fullText && $0.category == $1.category
+        }) { return }
+
+        let sourceID = item(itemID)?.sourceId
+        let oldFeed = sources.first { $0.id == sourceID }
+        let newFeed = overview.sources.first { $0.id == sourceID }
+        if let oldFeed, let newFeed, oldFeed.fullText != newFeed.fullText {
+            fullTextRulesSourceID = sourceID
+            fullTextRulesVersion += 1
+        }
+
+        guard let previous, let next = lastAISettings else { return }
+        func matching(_ settings: AiSettingsView, _ feed: SourceView?) -> Set<AutoRuleView> {
+            Set(settings.rules.filter { $0.action == .translate && $0.scope.matches(sourceID: sourceID, category: feed?.category) })
+        }
+        let oldRules = matching(previous, oldFeed)
+        let newRules = matching(next, newFeed)
+        guard !oldRules.isEmpty || !newRules.isEmpty else { return }
+        if oldRules != newRules || previous.translationProvider != next.translationProvider ||
+            previous.translationDailyLimit != next.translationDailyLimit || previous.targetLanguage != next.targetLanguage {
+            notifyTranslationRulesChanged(sourceID: sourceID)
+        }
+    }
+
+    /// The translation key is device-local, so saving it doesn't change
+    /// the synced settings checked above.
+    func notifyTranslationRulesChanged(sourceID: String? = nil) {
+        translationRulesSourceID = sourceID
+        translationRulesVersion += 1
+    }
 
     /// Gives the subscription its own full-text mode (a rule at the top),
     /// or `nil` to leave it to the other rules.
     func setFullText(source: SourceView, _ mode: FullTextModeView?) {
-        do { try engine?.setSourceFullTextRule(sourceId: source.id, mode: mode) } catch { report(error) }
-        fullTextRulesVersion += 1
-        reload()
+        do {
+            try engine?.setSourceFullTextRule(sourceId: source.id, mode: mode)
+            notifyFullTextRulesChanged(sourceID: source.id)
+        } catch { report(error) }
     }
 
     /// Called after full-text rules are edited in Settings so open readers and
     /// sidebars reflect the change right away.
-    func notifyFullTextRulesChanged() {
-        fullTextRulesVersion += 1
+    func notifyFullTextRulesChanged(sourceID: String? = nil) {
+        let priorVersion = fullTextRulesVersion
         reload()
+        // The reload already notified the reader if the effective mode
+        // changed. Keep explicit local changes observable in other cases.
+        if fullTextRulesVersion == priorVersion {
+            fullTextRulesSourceID = sourceID
+            fullTextRulesVersion += 1
+        }
     }
 
     func setGallery(source: SourceView, _ shown: Bool) {
@@ -1435,8 +1499,11 @@ final class AppModel {
     }
 
     /// The stored translation, or the part of one that was stopped.
-    func cachedTranslation(_ id: String) -> (segments: [String: String], complete: Bool) {
-        guard let cached = (try? engine?.cachedTranslation(itemId: id)) ?? nil else { return ([:], false) }
+    func cachedTranslation(_ id: String, hash: String?) -> (segments: [String: String], complete: Bool) {
+        guard let hash, let cached = try? engine?.cachedTranslation(itemId: id),
+              cached.contentHash == hash,
+              !translationConfigured || cached.targetLanguage == (try? engine?.aiSettings().targetLanguage)
+        else { return ([:], false) }
         return (cached.segments, cached.complete)
     }
 

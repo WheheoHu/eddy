@@ -433,7 +433,7 @@ struct LibraryView: View {
         if case let .feed(sourceID) = book.kind {
             Button("Mark All as Read…") { model.requestMarkAllRead(ArticleList(filter: .source(id: sourceID), title: book.title)) }
             if let feed = model.feeds.first(where: { $0.id == sourceID }) {
-                FullTextMenu(feed: feed)
+                SubscriptionRulesMenu(feed: feed)
                 Divider()
                 Button("Unsubscribe…", role: .destructive) { model.pendingUnsubscribe = feed }
             }
