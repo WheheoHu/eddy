@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- iPhone and iPad development preview with Feeds, Library and Gallery, shared reading positions and stars, EPUB and PDF import, web saving, FreshRSS, optional Eddy server pairing and server video jobs.
+- On iPhone and iPad, a glass control grows as you pull past an article or chapter and expands to show when to release or when you've reached the start or end.
+- In Gallery on iPhone and iPad, swipe right from the left edge to shrink the current post back into its thumbnail. A short swipe springs back to the same full-screen photo.
+- In the iPhone and iPad reader, pull past an article or chapter to slide the next one up or the previous one down. With Reduce Motion on, the text fades between items.
+- The mobile reader defaults to a serif typeface and [LXGW WenKai Lite](https://github.com/lxgw/LxgwWenKai-Lite) for Chinese. Typography now previews separate Latin and Chinese font choices, four weights, letter and paragraph spacing, and spacing between Chinese and Latin text.
+- Choose [Source Han Serif](https://github.com/adobe-fonts/source-han-serif) for Chinese text on iPhone and iPad, including offline. Bold is available for all reading fonts.
+- On iPhone and iPad, collapse subscription folders in Feeds and Eddy remembers them. Long-press a subscription, article or periodical to change its source’s Full Text rule.
+- Mobile Settings now lets you order Full Text rules and set automatic translation rules by subscription, folder or across the library. Long-press a subscription, article or periodical and choose Translate to see and edit the rules for that source.
+- On iPhone and iPad, the progress ring turns into a green check at the end and turns back as you scroll up.
+- On iPhone and iPad, tap the checkmark below a subscription list to see how many articles will be marked read. Tap Mark All Read to confirm. Articles that arrive while you decide stay unread.
+- In the mobile reader, hold the progress ring and confirm Mark as Read to finish the current article or chapter. A green check appears before the next item slides in. At the end of the list the reader stays on the last item.
+- The mobile app can follow the system appearance or stay light or dark. The reader can follow the app on Auto or use its own light or dark setting. Preview Chinese and English together in Settings → Typography or the reader’s More menu.
+- Reader Appearance on iPhone and iPad adds Comfort, with reddish-brown text on a pale yellow-green page. Preview each appearance with your current fonts before returning to the article.
+- Configure translation and summary providers separately in mobile Settings or from the reader. Read bilingual or translated text, continue interrupted translations, and open or regenerate a summary from the bottom controls. Saved results remain available offline.
 - AI Summary: adds a Regenerate button in the summary header (and "Regenerate Summary" in the Command Palette) that keeps the existing summary visible while regenerating and preserves it if the retry fails. Both the Summary panel and exported PDF summary cards now render inline and display LaTeX formulas natively.
 - Translation: adds Retranslate in the Language menu, compact More menu, and Command Palette, plus a Retry button alongside Continue on the "Translation stopped" banner, covering both reflowed articles and in-place web / linked page translations.
 - Library: adds the Full Text submenu to subscription context menus, matching Three-Pane's sidebar.
@@ -49,6 +63,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The mobile list title stays large as you scroll, with the sidebar button at the top left. On iOS and iPadOS 26 or later, rows fade beneath the title using the system scroll edge effect.
+- List headings and article titles now use lighter weights and slightly smaller type on iPhone and iPad. Article titles and excerpts share up to three lines.
+- In the mobile reader’s Typography settings, the selected Chinese font name stays on one line.
+- On iPhone and iPad, confirming or cancelling Mark All Read brings the filters back after the button folds away.
+- Tap outside Mark All Read or Mark as Read on iPhone and iPad to cancel. That tap leaves the article or control underneath untouched.
+- In Feeds on iPhone and iPad, subscription folders expand and collapse smoothly as the rows below slide into place.
+- The Add menu is available in both the sidebar and middle column on iPhone and iPad. In Gallery, thumbnail size sits beside Add.
+- Mobile Settings now opens from the lower left of the sidebar and groups appearance, reading, AI and accounts on separate pages.
+- The taller mobile reader bar spaces its buttons evenly and includes Full Text on RSS articles. Scroll down to leave progress at the bottom left and Contents at the bottom right, then scroll up or tap the text to reunite the controls. On the way back to the list, reader controls fade before the list controls come in.
 - A new look throughout: flat surfaces in two tones, square corners, large titles. The window has no title bar or toolbar; each column carries its own controls along its top, and the window's buttons sit in the first column.
 - The mode switch (Three-Pane, Library, Gallery) is at the bottom of the sidebar, with video conversions beside it.
 - Three-Pane: the list's name and unread count head the list in large type. Under the list a switch shows starred articles, unread ones, or all; it replaces the Unread Only button. Mark All as Read and search are over the list; Refresh and Add are over the sidebar.
@@ -105,6 +128,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On iPhone and iPad, Full Text stays in the reader toolbar after automatic extraction. Tap it to refresh a link-only article or switch back to the original feed text when available.
+
+- On iPhone and iPad, the reader picks up Full Text even when the background download finishes while opening an article. Changes to translation rules also take effect on the article in view.
+
+- The iPhone and iPad reader now applies Full Text rules to subscriptions that supply only a link. If the article is still unavailable, you can load it manually without marking it read first.
+- The iOS Home Screen icon fills its frame without the black border. Swiping back from a reader with a different appearance keeps the list in the app’s colors.
+- On iPhone and iPad, subscription icons now appear in the sidebar, article rows and Library lists. Eddy falls back to a feed symbol when a site has no icon.
+- Images in articles and EPUB chapters on iPhone and iPad now appear in place of empty gaps, even when their dimensions are missing.
 - Opening an item without a web URL (such as an imported EPUB chapter) whose text could not be loaded no longer spins indefinitely: the reader now shows an unavailable state with a Retry button, or prompts to update Eddy when the item requires a newer document schema. Settings → About now displays the document schema version, and Settings → Accounts and the sidebar status footer notify you when the paired `eddy-server` and this Mac use different document schemas.
 - Subscriptions set to Full Text → Always from the context menu now reliably save their rule and trigger full-text fetching when opening articles (as well as immediately for an article already open from that feed).
 - Math formulas containing Unicode Greek letters or math symbols (such as `$α_g$`, `$α_b = 0$`) now render properly via SwiftMath instead of dropping non-ASCII symbols.

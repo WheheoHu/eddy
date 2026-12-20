@@ -64,6 +64,8 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Fixed
 
+- Opening an RSS item now shares any background Full Text download, recovers missing or empty copies, and retries after a failed request. Automatic translation and summary rules use the resulting article.
+
 - On phones, the page-turn indicator now fills smoothly when you keep pulling up or down past the threshold. Small finger movements no longer restart the confirmation delay.
 - Web readers can move through Collection entries in the order shown when reading began. Saved can continue across groups, individual categories stay within their filter, and the original PDF view has previous and next controls.
 - In the mobile web reader, swiping right from the left edge of the article list opens the sidebar. Returning from an article no longer replays the slide or resets the list to its first page. Swiping between articles is smoother, especially near the end of long articles.

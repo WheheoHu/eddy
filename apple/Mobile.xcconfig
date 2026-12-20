@@ -1,0 +1,3 @@
+// Team and bundle ID overrides belong in the ignored local file.
+EDDY_MOBILE_BUNDLE_ID = dev.eddy.EddyMobile
+#include? "Mobile.local.xcconfig"

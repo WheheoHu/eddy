@@ -1,0 +1,1096 @@
+import CoreText
+import EddyKit
+import SwiftUI
+import UIKit
+import XCTest
+@testable import EddyMobile
+
+final class MobileTests: XCTestCase {
+    @MainActor
+    func testArticleTitleAndExcerptShareThreeLines() {
+        for width: CGFloat in [245, 340] {
+            for size in [DynamicTypeSize.large, .xxLarge] {
+                func height(_ title: String, _ excerpt: String) -> CGFloat {
+                    let preview = ArticlePreview(title: title, excerpt: excerpt, read: false)
+                        .dynamicTypeSize(size)
+                    return UIHostingController(rootView: preview)
+                        .sizeThatFits(in: CGSize(width: width, height: 1000)).height
+                }
+                let longTitle = String(repeating: "沿着河岸散步 A walk along the shore ", count: 5)
+                let longBody = String(repeating: "The first ferry leaves at dawn. 清晨，第一班轮渡出发了。", count: 5)
+                let single = height("First Light", "清晨")
+                XCTAssertGreaterThan(height("First Light", longBody), single)
+                let wrapped = height(longTitle, "清晨")
+                XCTAssertGreaterThan(wrapped, single)
+                XCTAssertEqual(height(longTitle, longBody), wrapped, accuracy: 1)
+            }
+        }
+    }
+
+    private final class PictureEngine: EddyEngine, @unchecked Sendable {
+        override func image(url: String, page: String?) async throws -> ImageData {
+            await MainActor.run {
+                let rect = CGRect(x: 0, y: 0, width: 32, height: 48)
+                let png = UIGraphicsImageRenderer(bounds: rect).pngData { context in
+                    UIColor.green.setFill()
+                    context.fill(rect)
+                }
+                return ImageData(bytes: png, mime: "image/png")
+            }
+        }
+    }
+
+    @MainActor
+    func testReaderDrawsPictureWithoutDeclaredDimensions() async throws {
+        let attachment = ReaderIllustration(engine: PictureEngine(noHandle: .init()), cache: MobileImageCache(),
+                                            source: "https://example.invalid/sample.png", page: nil, label: "Sample")
+        let view = UITextView(usingTextLayoutManager: true)
+        view.isEditable = false
+        view.frame = CGRect(x: 0, y: 0, width: 160, height: 320)
+        view.attributedText = NSAttributedString(attachment: attachment)
+
+        // Probe a pixel in the text view. Reserved space alone does not mean
+        // that UIKit has asked the attachment to draw its bitmap.
+        func renderedGreen() throws -> Bool {
+            view.layoutIfNeeded()
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                                  bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.translateBy(x: -80, y: -60)
+            view.layer.render(in: context)
+            let pixel = try XCTUnwrap(context.data?.assumingMemoryBound(to: UInt8.self))
+            return pixel[0] < 40 && pixel[1] > 200 && pixel[2] < 40
+        }
+
+        for _ in 0..<100 {
+            if try renderedGreen() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(try renderedGreen())
+        XCTAssertEqual(attachment.ratio, 1.5, accuracy: 0.01)
+        XCTAssertGreaterThan(view.contentSize.height, 200)
+    }
+
+    @MainActor
+    func testGalleryAndPanesCancelShortOrReversedSwipes() {
+        for direction in [CGFloat(1), -1] {
+            XCTAssertFalse(PaneSwipe.commits(distance: 34 * direction, velocity: 700 * direction))
+            XCTAssertFalse(PaneSwipe.commits(distance: 120 * direction, velocity: -200 * direction))
+            XCTAssertTrue(PaneSwipe.commits(distance: 60 * direction, velocity: 700 * direction))
+            XCTAssertTrue(PaneSwipe.commits(distance: 100 * direction, velocity: 0))
+        }
+    }
+
+    func testGalleryReturnsToCurrentTileAcrossWindowAndSafeAreaOffsets() {
+        let window = CGRect(x: 53, y: 64, width: 400, height: 760)
+        let photo = CGRect(x: 93, y: 224, width: 320, height: 400)
+        let tile = CGRect(x: 270, y: 120, width: 128, height: 160)
+        let motion = GalleryMotion(viewport: window, media: photo, drag: 140, landing: tile)
+        XCTAssertEqual(photo.width * motion.scale, tile.width, accuracy: 0.01)
+        XCTAssertEqual(photo.height * motion.scale, tile.height, accuracy: 0.01)
+        let x = window.midX + (photo.midX - window.midX) * motion.scale + motion.offset.width
+        let y = window.midY + (photo.midY - window.midY) * motion.scale + motion.offset.height
+        XCTAssertEqual(x, tile.midX, accuracy: 0.01)
+        XCTAssertEqual(y, tile.midY, accuracy: 0.01)
+    }
+
+    func testGalleryCropsLandscapePhotoToPortraitCoverWithoutStretching() {
+        let window = CGRect(x: 0, y: 60, width: 400, height: 760)
+        let photo = CGRect(x: 0, y: 320, width: 400, height: 240)
+        let tile = CGRect(x: 10, y: 120, width: 80, height: 120)
+        let motion = GalleryMotion(viewport: window, media: photo, drag: 160, landing: tile)
+        let visible = photo.insetBy(dx: motion.crop.x, dy: motion.crop.y)
+        XCTAssertEqual(visible.width * motion.scale, tile.width, accuracy: 0.01)
+        XCTAssertEqual(visible.height * motion.scale, tile.height, accuracy: 0.01)
+        XCTAssertEqual(motion.crop.radius * motion.scale, GalleryRow.cornerRadius, accuracy: 0.01)
+    }
+
+    func testGallerySwipeTracksDistanceAndResetsWithoutATarget() {
+        let frame = CGRect(x: 0, y: 62, width: 402, height: 780)
+        func motion(_ drag: CGFloat, _ tile: CGRect? = nil) -> GalleryMotion {
+            GalleryMotion(viewport: frame, media: frame, drag: drag, landing: tile)
+        }
+        XCTAssertEqual(motion(0).scale, 1)
+        XCTAssertEqual(motion(0).offset, .zero)
+        XCTAssertLessThan(motion(140).scale, motion(34).scale)
+        XCTAssertGreaterThan(motion(140).offset.width, motion(34).offset.width)
+        XCTAssertEqual(motion(800).progress, 1)
+        let offscreen = CGRect(x: 10, y: 1000, width: 160, height: 180)
+        XCTAssertEqual(motion(140, offscreen).offset, motion(140).offset)
+        XCTAssertEqual(motion(140, .zero).scale, motion(140).scale)
+    }
+
+    func testPullProgressTracksBothEdgesAndReversesBeforeRelease() throws {
+        func pull(_ y: CGFloat) -> ReadingPull? {
+            ReadingPull(offset: y, limit: 450, previousID: "before", nextID: "after")
+        }
+        XCTAssertNil(pull(-24))
+        XCTAssertNil(pull(225))
+        XCTAssertNil(pull(470))
+        let halfway = try XCTUnwrap(pull(506))
+        XCTAssertTrue(halfway.next)
+        XCTAssertEqual(halfway.targetID, "after")
+        XCTAssertEqual(halfway.progress, 0.5)
+        XCTAssertFalse(halfway.armed)
+        XCTAssertEqual(pull(542)?.armed, true)
+        XCTAssertEqual(pull(620)?.progress, 1)
+        XCTAssertEqual(pull(530)?.armed, false)
+        let previous = try XCTUnwrap(pull(-60))
+        XCTAssertFalse(previous.next)
+        XCTAssertEqual(previous.targetID, "before")
+        XCTAssertEqual(previous.progress, 0.5)
+        XCTAssertEqual(pull(-96)?.armed, true)
+        XCTAssertEqual(pull(-95)?.armed, false)
+    }
+
+    func testShortDocumentCanTurnButCannotGoPastItsBoundaries() throws {
+        for direction in [CGFloat(-1), 1] {
+            let start = try XCTUnwrap(ReadingPull(offset: 56 * direction, limit: 0, previousID: nil, nextID: nil))
+            XCTAssertTrue(start.progress > 0 && start.progress < 1)
+            XCTAssertFalse(start.reachedThreshold)
+            let edge = try XCTUnwrap(ReadingPull(offset: 200 * direction, limit: 0, previousID: nil, nextID: nil))
+            XCTAssertEqual(edge.next, direction > 0)
+            XCTAssertNil(edge.targetID)
+            XCTAssertEqual(edge.progress, 1)
+            XCTAssertTrue(edge.reachedThreshold)
+            XCTAssertFalse(edge.armed)
+        }
+        let turn = try XCTUnwrap(ReadingPull(offset: 100, limit: 0, previousID: nil, nextID: "chapter-2"))
+        XCTAssertTrue(turn.armed)
+    }
+
+    @MainActor
+    private func pdfFixture() throws -> (URL, () throws -> EddyEngine) {
+        let id = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let data = root.appendingPathComponent("library")
+        let service = "dev.eddy.MobileTests.\(id)"
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        addTeardownBlock {
+            KeychainPlatform(service: service).secretClear()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        func open() throws -> EddyEngine {
+            try EddyEngine(dataDir: data.path, platform: KeychainPlatform(service: service),
+                           defaultCacheLimit: 64 * 1024 * 1024)
+        }
+
+        let file = root.appendingPathComponent("Field Notes.pdf")
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 320, height: 480))
+        try renderer.writePDF(to: file) { context in
+            for page in 1...4 {
+                context.beginPage()
+                ("Field notes, page \(page)" as NSString).draw(at: CGPoint(x: 24, y: 36),
+                                                              withAttributes: [.font: UIFont.systemFont(ofSize: 16)])
+            }
+        }
+
+        return (file, open)
+    }
+
+    @MainActor
+    func testPDFStarAndReadingPositionSurviveReopening() async throws {
+        let (file, open) = try pdfFixture()
+        let itemID = try await importAndRead(file, using: open())
+        try FileManager.default.removeItem(at: file)
+        let reopened = try open()
+        let saved = try XCTUnwrap(reopened.item(id: itemID))
+        XCTAssertTrue(saved.starred)
+        XCTAssertEqual(saved.progress, 0.25, accuracy: 0.0001)
+        let reader = ReadingSession(engine: reopened, item: saved, changed: {})
+        await reader.open()
+        XCTAssertTrue(reader.showsPDF)
+        XCTAssertEqual(reader.page, 1)
+        reader.close()
+    }
+
+    @MainActor
+    func testMarkReadFinishesAnOpenedPDFWithoutLosingItsPendingPage() async throws {
+        let (file, open) = try pdfFixture()
+        let itemID: String
+        do {
+            let engine = try open()
+            itemID = try await engine.importFile(path: file.path).itemId
+            let item = try XCTUnwrap(engine.item(id: itemID))
+            let reader = ReadingSession(engine: engine, item: item, changed: {})
+            await reader.open()
+            let opened = try XCTUnwrap(engine.item(id: itemID))
+            XCTAssertTrue(opened.read)
+            XCTAssertFalse(opened.finished)
+
+            reader.showPage(1)
+            XCTAssertTrue(reader.markRead())
+            reader.close()
+            XCTAssertFalse(reader.markRead())
+        }
+
+        let reopened = try open()
+        let saved = try XCTUnwrap(reopened.item(id: itemID))
+        XCTAssertTrue(saved.read)
+        XCTAssertTrue(saved.finished)
+        XCTAssertEqual(try reopened.resumePoint(itemId: itemID)?.page, 1)
+    }
+
+    // Release the first engine, its model and its reader before opening the library again.
+    @MainActor
+    private func importAndRead(_ file: URL, using engine: EddyEngine) async throws -> String {
+        let imported = try await engine.importFile(path: file.path)
+        XCTAssertFalse(imported.existing)
+        let model = MobileModel(engine: engine)
+        await model.reload()
+        var panes = PaneBrowsing()
+        panes.choose(.pdfs, sources: model.feeds)
+        let row = try XCTUnwrap(panes.volumes(model.volumes, in: panes.scope).first)
+        XCTAssertEqual(row.id, imported.itemId)
+        XCTAssertEqual(row.entry?.kind, .pdf)
+
+        let reading = try XCTUnwrap(MobileReading.open(row, current: nil, engine: engine))
+        let reader = ReadingSession(engine: engine, item: reading.item, changed: {})
+        await reader.open()
+        XCTAssertEqual(reader.pdf?.pageCount, 4)
+        await reader.toggleStar()
+        reader.showPage(1)
+        reader.close()
+
+        await model.reload()
+        XCTAssertEqual(model.starredCount, 1)
+        panes.switchMode(.library)
+        let volume = try XCTUnwrap(panes.volumes(model.volumes, in: panes.scope).first)
+        let book = try XCTUnwrap(MobileReading.open(volume, current: nil, engine: engine))
+        XCTAssertEqual(book.item.id, imported.itemId)
+        XCTAssertTrue(book.item.starred)
+        XCTAssertTrue(volume.inProgress)
+        XCTAssertEqual(try engine.resumePoint(itemId: imported.itemId)?.page, 1)
+        return imported.itemId
+    }
+
+    func testContentSelectionDoesNotSwitchModes() {
+        var panes = PaneBrowsing()
+        panes.choose(.books, sources: [])
+        XCTAssertEqual(panes.mode, .feeds)
+        panes.switchMode(.library)
+        XCTAssertEqual(panes.scope, .books)
+        panes.choose(.subscriptions, sources: [])
+        panes.openedPeriodical("journal")
+        XCTAssertEqual(panes.mode, .library)
+
+        panes.switchMode(.gallery)
+        panes.choose(.media, sources: [])
+        panes.switchMode(.feeds)
+        XCTAssertEqual(panes.scope, .feed("journal"))
+        panes.switchMode(.library)
+        XCTAssertEqual(panes.scope, .subscriptions)
+        panes.switchMode(.gallery)
+        XCTAssertEqual(panes.scope.galleryScope, .saved)
+    }
+
+    func testFeedMapsToShelfWithoutReplacingGallerySelection() {
+        let source = SourceView(id: "journal", saved: false, title: "Journal", category: "Design",
+                                siteUrl: nil, unread: 3, fullText: .auto, sourceRule: nil,
+                                truncated: false, gallery: false)
+        var panes = PaneBrowsing()
+        panes.choose(.feed(source.id), sources: [source])
+        XCTAssertEqual(panes.mode, .feeds)
+        panes.switchMode(.library)
+        XCTAssertEqual(panes.scope, .folder("Design"))
+        let volumes = MobileVolume.all(sources: [source], entries: [], stats: [:])
+        XCTAssertEqual(panes.volumes(volumes, in: panes.scope).map(\.id), ["journal"])
+        panes.switchMode(.gallery)
+        panes.choose(.feed(source.id), sources: [source])
+        panes.validateGallery(feeds: [source], folders: ["Design"])
+        XCTAssertEqual(panes.gallery.galleryScope, .source(id: "journal"))
+        panes.validateGallery(feeds: [source], folders: [])
+        XCTAssertEqual(panes.gallery, .all)
+        panes.switchMode(.feeds)
+        XCTAssertEqual(panes.scope, .feed(source.id))
+    }
+}
+
+extension MobileTests {
+    private final class FeedIconEngine: EddyEngine, @unchecked Sendable {
+        @MainActor private(set) var requests: [String: Int] = [:]
+
+        override func feedIcon(sourceId: String) async throws -> ImageData? {
+            await MainActor.run {
+                requests[sourceId, default: 0] += 1
+                if sourceId == "offline", requests[sourceId] == 1 { return nil }
+                let png = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).pngData { context in
+                    (sourceId == "black" ? UIColor.black : UIColor.white).setFill()
+                    context.fill(CGRect(x: 8, y: 8, width: 16, height: 16))
+                }
+                return ImageData(bytes: png, mime: "image/png")
+            }
+        }
+    }
+
+    @MainActor
+    func testFeedIconsShareRequestsAndRetryOnlyMisses() async throws {
+        let engine = FeedIconEngine(noHandle: .init())
+        let icons = MobileFeedIcons(engine: engine)
+        async let sidebar = icons.icon(for: "black")
+        async let article = icons.icon(for: "black")
+        let (first, second) = await (sidebar, article)
+        let black = try XCTUnwrap(first)
+        XCTAssertTrue(black === second)
+        XCTAssertEqual(black.ink, .dark)
+        XCTAssertEqual(engine.requests["black"], 1)
+
+        for _ in 0..<2 {
+            let missing = await icons.icon(for: "offline")
+            XCTAssertNil(missing)
+        }
+        XCTAssertEqual(engine.requests["offline"], 1)
+        icons.retryMissing()
+        XCTAssertEqual(icons.epoch, 1)
+        let recovered = await icons.icon(for: "offline")
+        XCTAssertEqual(recovered?.ink, .light)
+        XCTAssertEqual(engine.requests["offline"], 2)
+        XCTAssertTrue(icons.cached("black") === black)
+        XCTAssertEqual(engine.requests["black"], 1)
+    }
+}
+
+extension MobileTests {
+    func testCollapsedSubscriptionFoldersRestoreIndependently() throws {
+        let first = "Design, 文档"
+        let second = "Books \"new\"\n2026"
+        var folders = MobileFolderFolds()
+        XCTAssertTrue(folders.collapsed.isEmpty)
+        folders.toggle(first)
+        folders.toggle(second)
+        var restored = try XCTUnwrap(MobileFolderFolds(rawValue: folders.rawValue))
+        XCTAssertEqual(restored.collapsed, [first, second])
+        restored.toggle(first)
+        XCTAssertEqual(MobileFolderFolds(rawValue: restored.rawValue)?.collapsed, [second])
+        XCTAssertNil(MobileFolderFolds(rawValue: "invalid"))
+    }
+
+    @MainActor
+    func testSubscriptionFullTextOverrideReplacesAndRestoresRules() async throws {
+        let id = UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let platform = KeychainPlatform(service: "dev.eddy.MobileTests.\(id)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            platform.secretClear()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let engine = try EddyEngine(dataDir: directory.path, platform: platform, defaultCacheLimit: 64 * 1024 * 1024)
+        let otherRules = [FullTextRuleView(scope: .source(id: "other"), mode: .always),
+                          FullTextRuleView(scope: .category(name: "Design"), mode: .never),
+                          FullTextRuleView(scope: .all, mode: .auto)]
+        try engine.setFullTextRules(rules: otherRules)
+        let model = MobileModel(engine: engine)
+        var override: FullTextModeView?
+        for mode: FullTextModeView? in [.always, .auto, .never, nil] {
+            let feed = SourceView(id: "journal", saved: false, title: "Journal", category: "Design",
+                                  siteUrl: nil, unread: 2, fullText: override ?? .never, sourceRule: override,
+                                  truncated: false, gallery: false)
+            await model.setFullText(source: feed, mode)
+            XCTAssertNil(model.message)
+            let ownRule = mode.map { [FullTextRuleView(scope: .source(id: feed.id), mode: $0)] } ?? []
+            XCTAssertEqual(try engine.fullTextRules(), ownRule + otherRules)
+            override = mode
+        }
+    }
+}
+
+extension MobileTests {
+    @MainActor
+    func testChineseFacesAndLicensesAreBundled() throws {
+        for (file, owner) in [("OFL", "LXGW"), ("SourceHanSerif-OFL", "Adobe")] {
+            let license = try XCTUnwrap(Bundle.main.url(forResource: file, withExtension: "txt"))
+            let text = try String(contentsOf: license, encoding: .utf8)
+            XCTAssertTrue(text.contains(owner))
+            XCTAssertTrue(text.contains("SIL OPEN FONT LICENSE Version 1.1"))
+        }
+        XCTAssertEqual(ReaderWeight.allCases.map(\.axisValue), [300, 400, 500, 700])
+        for weight in ReaderWeight.allCases {
+            let kai = try XCTUnwrap(ReaderChineseFont.wenKai.font(size: 20, weight: weight))
+            XCTAssertEqual(kai.fontName, "LXGWWenKaiLite-" + (weight == .bold ? "Medium" : weight.rawValue))
+            let song = try XCTUnwrap(ReaderChineseFont.sourceHanSerif.font(size: 20, weight: weight))
+            XCTAssertTrue(song.fontName.hasPrefix("SourceHanSerifCN"))
+            let variation = CTFontCopyVariation(song as CTFont) as? [NSNumber: NSNumber]
+            XCTAssertEqual(variation?[0x77676874]?.intValue, weight.axisValue)
+            XCTAssertEqual(song.pointSize, 20)
+        }
+    }
+
+    @MainActor
+    func testBoldChinesePreservesLatinAndUsesTheChosenFamily() throws {
+        for family in [ReaderChineseFont.wenKai, .sourceHanSerif] {
+            let style = ReaderTypography(chinese: family, weight: .bold)
+            let latin = style.font(size: 17)
+            let string = NSMutableAttributedString(string: "Eddy中文", attributes: [.font: latin])
+            style.typeset(string)
+            XCTAssertEqual(string.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, latin)
+            XCTAssertNil(string.attribute(.strokeWidth, at: 0, effectiveRange: nil))
+            let han = try XCTUnwrap(string.attribute(.font, at: 4, effectiveRange: nil) as? UIFont)
+            XCTAssertEqual(han, family.font(size: 17, weight: .bold))
+            let stroke = string.attribute(.strokeWidth, at: 4, effectiveRange: nil) as? NSNumber
+            XCTAssertEqual((stroke?.doubleValue ?? 0) < 0, family == .wenKai)
+        }
+    }
+
+    @MainActor
+    func testMixedReaderTextPreservesOffsetsAndCode() throws {
+        var style = ReaderTypography()
+        let latin = style.font(size: style.size)
+        XCTAssertNotEqual(latin.fontName, UIFont.systemFont(ofSize: style.size).fontName)
+        let phrase = "🌊Eddy中文，晨光"
+        let part = NSMutableAttributedString(string: phrase, attributes: [.font: latin])
+        let code = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+        part.append(NSAttributedString(string: "示例code", attributes: [.font: code]))
+        style.tracking = 0.5
+        style.typeset(part)
+        let firstHan = (phrase as NSString).range(of: "中").location
+        func font(_ offset: Int) -> UIFont? { part.attribute(.font, at: offset, effectiveRange: nil) as? UIFont }
+        XCTAssertEqual(font(firstHan)?.fontName, "LXGWWenKaiLite-Regular")
+        XCTAssertEqual(font(firstHan - 1), latin)
+        XCTAssertEqual(font(phrase.utf16.count), code)
+        XCTAssertEqual(part.string, phrase + "示例code")
+        let gap = try XCTUnwrap(part.attribute(.kern, at: firstHan - 1, effectiveRange: nil) as? CGFloat)
+        XCTAssertEqual(gap, style.size / 4 + style.tracking, accuracy: 0.01)
+        XCTAssertNil(part.attribute(.kern, at: phrase.utf16.count + 1, effectiveRange: nil))
+        style.chinese = .system
+        style.mixedSpacing = false
+        style.serif = false
+        let base = style.font(size: style.size)
+        let system = NSMutableAttributedString(string: phrase, attributes: [.font: base])
+        style.typeset(system)
+        XCTAssertEqual(base, UIFont.systemFont(ofSize: style.size))
+        XCTAssertEqual(system.attribute(.font, at: firstHan, effectiveRange: nil) as? UIFont, base)
+        XCTAssertNil(system.attribute(.kern, at: firstHan - 1, effectiveRange: nil))
+    }
+}
+
+extension MobileTests {
+    private var aiDefaults: AiSettingsView {
+        AiSettingsView(
+            translationProvider: ProviderView(protocol: .openAi, baseUrl: "https://translation.example.invalid/v1",
+                                              model: "translate", maxConcurrency: 2),
+            targetLanguage: "English", glossary: "Eddy = Eddy", syncTranslations: true,
+            translationDailyLimit: 75,
+            summaryProvider: nil, summaryLanguage: "简体中文", syncSummaries: false, summaryDailyLimit: 25,
+            rules: [AutoRuleView(scope: .all, action: .translate, minChars: 1200, onlyForeign: true)]
+        )
+    }
+
+    func testSubscriptionTranslationRulesPreserveBroaderRulesAndOtherActions() {
+        let base = aiDefaults
+        let folder = AutoRuleView(scope: .category(name: "Design"), action: .translate, minChars: 250, onlyForeign: false)
+        let here = AutoRuleView(scope: .source(id: "one"), action: .translate, minChars: 0, onlyForeign: false)
+        let other = AutoRuleView(scope: .source(id: "two"), action: .translate, minChars: 800, onlyForeign: true)
+        let summary = AutoRuleView(scope: here.scope, action: .summarize, minChars: 1, onlyForeign: false)
+        let tag = AutoRuleView(scope: .all, action: .tag, minChars: 200, onlyForeign: false)
+        let current = AiSettingsView(translationProvider: base.translationProvider, targetLanguage: "French",
+                                     glossary: base.glossary, syncTranslations: true, translationDailyLimit: 150,
+                                     summaryProvider: nil, summaryLanguage: "English", syncSummaries: true,
+                                     summaryDailyLimit: 25, rules: base.rules + [folder, here, summary, other, tag])
+        var source = MobileTranslationRules(settings: current, sourceID: "one")
+        XCTAssertEqual(source.rules, [here])
+        XCTAssertEqual(source.merged(into: current), current)
+        source.rules = [other, summary]
+        source.dailyLimit = 0
+        let removed = source.merged(into: current)
+        XCTAssertEqual(removed.rules, base.rules + [folder, summary, other, tag])
+        XCTAssertEqual(removed.translationDailyLimit, 150)
+        XCTAssertEqual(removed.targetLanguage, "French")
+        source.rules = [here]
+        let restored = source.merged(into: removed)
+        XCTAssertEqual(restored.rules, removed.rules + [here])
+        var all = MobileTranslationRules(settings: restored)
+        all.rules.removeAll()
+        all.dailyLimit = 50
+        let final = all.merged(into: restored)
+        XCTAssertEqual(final.rules, [summary, tag])
+        XCTAssertEqual(final.translationDailyLimit, 50)
+        XCTAssertEqual(final.translationProvider, base.translationProvider)
+        XCTAssertEqual(final.summaryDailyLimit, 25)
+        XCTAssertTrue(final.syncSummaries)
+    }
+
+    func testMobileAIEditingOneRolePreservesNewerChangesForOtherRole() {
+        let initial = aiDefaults
+        var translation = MobileAIDraft(role: .translation, settings: initial)
+        var summary = MobileAIDraft(role: .summary, settings: initial)
+        XCTAssertEqual(translation.merged(into: initial), initial)
+        XCTAssertEqual(summary.merged(into: initial), initial)
+
+        summary.baseURL = " https://summary.example.invalid/v1beta "
+        summary.api = .gemini
+        summary.model = " summary "
+        summary.concurrency = 3
+        summary.language = " French "
+        summary.syncResults = true
+        let synced = summary.merged(into: initial)
+        XCTAssertEqual(synced.translationProvider, initial.translationProvider)
+        XCTAssertEqual(synced.glossary, initial.glossary)
+        XCTAssertEqual(synced.summaryProvider, ProviderView(protocol: .gemini, baseUrl: "https://summary.example.invalid/v1beta",
+                                                          model: "summary", maxConcurrency: 3))
+        translation.language = "简体中文"
+        translation.glossary = "term = 术语"
+        translation.syncResults = false
+        let final = translation.merged(into: synced)
+        XCTAssertEqual(final.targetLanguage, "简体中文")
+        XCTAssertEqual(final.glossary, "term = 术语")
+        XCTAssertFalse(final.syncTranslations)
+        XCTAssertEqual(final.summaryProvider, synced.summaryProvider)
+        XCTAssertEqual(final.summaryLanguage, "French")
+        XCTAssertTrue(final.syncSummaries)
+        XCTAssertEqual(final.translationDailyLimit, initial.translationDailyLimit)
+        XCTAssertEqual(final.summaryDailyLimit, initial.summaryDailyLimit)
+        XCTAssertEqual(final.rules, initial.rules)
+    }
+
+    func testMobileAIValidatesProviderBeforeSavingOrReusingKey() {
+        var draft = MobileAIDraft(role: .translation, settings: aiDefaults)
+        XCTAssertNil(draft.problem)
+        XCTAssertTrue(draft.sameServer)
+        for address in ["", "invalid", "https://user@example.invalid", "https://example.invalid?query", "https://example.invalid#fragment"] {
+            draft.baseURL = address
+            XCTAssertNotNil(draft.problem)
+            XCTAssertNil(draft.provider)
+        }
+        for address in ["https://another.example.invalid", "http://translation.example.invalid", "https://translation.example.invalid:8080"] {
+            draft.baseURL = address
+            XCTAssertNil(draft.problem)
+            XCTAssertFalse(draft.sameServer)
+        }
+        draft.model = ""
+        XCTAssertNotNil(draft.problem)
+        draft.baseURL = ""
+        XCTAssertNil(draft.problem)
+        XCTAssertNil(draft.merged(into: aiDefaults).translationProvider)
+        draft.language = "  "
+        XCTAssertNotNil(draft.problem)
+    }
+}
+
+extension MobileTests {
+    private final class ReaderEngine: EddyEngine, @unchecked Sendable {
+        var settings: AiSettingsView?
+        var keyed = false
+        var cached = false
+        var fetchFullText = false
+        var backgroundFinished = false
+        var autoTranslate = false
+        var shown: String?
+        var releaseFetch: AsyncStream<Void>?
+        var linkOnly = false
+        var opensExtracted = false
+        var missing = false
+        var failFetch = false
+        var manualFetches = 0
+        var feedSwitches = 0
+        var ruleRuns = 0
+        var readWrites = 0
+
+        override func document(itemId: String) async throws -> DocumentView? {
+            missing ? nil : article(full: opensExtracted)
+        }
+        private func article(full: Bool) -> DocumentView {
+            DocumentView(contentHash: full ? "v2" : "v1", origin: full ? .extracted : .feed, format: .article, sourceUrl: nil,
+                         blocks: linkOnly && !full ? [] : [BlockView(id: "first", quoteDepth: 0, commentDepth: 0,
+                                                                     kind: .paragraph(runs: []))],
+                         pages: [])
+        }
+        override func resumePoint(itemId: String) throws -> ResumePointView? { nil }
+        override func hasFeedContent(itemId: String) throws -> Bool { !linkOnly && !missing }
+        override func fullTextOnOpen(itemId: String) throws -> Bool { fetchFullText }
+        override func applyReaderRules(itemId: String, shown: String?) async throws -> RulesOnOpenView {
+            ruleRuns += 1
+            self.shown = shown
+            if let releaseFetch { for await _ in releaseFetch {} }
+            if failFetch { throw URLError(.notConnectedToInternet) }
+            let newer = (fetchFullText || backgroundFinished) && shown != "v2"
+            return RulesOnOpenView(document: newer ? article(full: true) : nil,
+                                   fullTextError: nil, summarize: false, translate: autoTranslate)
+        }
+        override func setRead(itemId: String, read: Bool) async throws {
+            if read { readWrites += 1 }
+        }
+        override func setFullText(itemId: String, on: Bool) async throws -> DocumentView {
+            if !on {
+                feedSwitches += 1
+                return article(full: false)
+            }
+            return try await fetchFullText(itemId: itemId)
+        }
+        override func fetchFullText(itemId: String) async throws -> DocumentView {
+            manualFetches += 1
+            if failFetch { throw URLError(.notConnectedToInternet) }
+            return article(full: true)
+        }
+        override func aiSettings() throws -> AiSettingsView { try XCTUnwrap(settings) }
+        override func hasAiRoleKey(role: AiRoleView) -> Bool { keyed }
+        override func cancelTranslation(itemId: String) {}
+        override func cachedSummary(itemId: String) throws -> SummaryView? {
+            cached ? SummaryView(tldr: "Saved summary", points: [], cached: true) : nil
+        }
+        override func cachedTranslation(itemId: String) throws -> TranslationView? {
+            cached ? TranslationView(contentHash: "v1", targetLanguage: "English", segments: ["first": "Saved"],
+                                     cached: true, complete: true) : nil
+        }
+        override func translate(itemId: String, force: Bool, listener: TranslationListener?) async throws -> TranslationView {
+            XCTAssertNotNil(listener)
+            return TranslationView(contentHash: fetchFullText || backgroundFinished ? "v2" : "v1",
+                                   targetLanguage: "English", segments: ["first": "New"],
+                                   cached: false, complete: true)
+        }
+        override func summarize(itemId: String, force: Bool) async throws -> SummaryView {
+            if force { throw URLError(.notConnectedToInternet) }
+            return SummaryView(tldr: "New summary", points: ["One"], cached: false)
+        }
+    }
+
+    private var readerItem: ItemView {
+        ItemView(id: "story", kind: .feed, format: .article, title: "Example", url: "https://example.invalid/story", author: nil,
+                 sourceId: nil, sourceTitle: nil, publishedAt: 0, read: true, starred: false,
+                 progress: 0, finished: false, excerpt: nil, lang: nil, textLen: 1000, seriesId: nil,
+                 chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+    }
+
+    @MainActor
+    private func makeReader(_ engine: ReaderEngine, linkOnly: Bool = false) -> ReadingSession {
+        engine.settings = aiDefaults
+        if !linkOnly { return ReadingSession(engine: engine, item: readerItem, changed: {}) }
+        engine.linkOnly = true
+        let item = ItemView(id: "story", kind: .feed, format: .article, title: "Only a link",
+                            url: "https://example.invalid/article", author: nil, sourceId: "one", sourceTitle: nil,
+                            publishedAt: 0, read: false, starred: false, progress: 0, finished: false, excerpt: nil,
+                            lang: nil, textLen: 0, seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+        return ReadingSession(engine: engine, item: item, changed: {})
+    }
+
+    @MainActor
+    func testLinkOnlySubscriptionAppliesFullTextBeforeMarkingRead() async {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.fetchFullText = true
+        let reader = makeReader(engine, linkOnly: true)
+        await reader.open()
+        XCTAssertTrue(reader.hasText)
+        XCTAssertTrue(reader.emptyFeedVersion)
+        XCTAssertEqual(reader.fullTextAction, .refresh)
+        XCTAssertFalse(reader.canRecoverFullText)
+        XCTAssertNil(reader.failure)
+        XCTAssertEqual(reader.document?.origin, .extracted)
+        XCTAssertEqual(engine.ruleRuns, 1)
+        XCTAssertEqual(engine.manualFetches, 0)
+        XCTAssertEqual(engine.readWrites, 1)
+        reader.close()
+    }
+
+    @MainActor
+    func testLinkOnlyFullTextButtonRefreshesWithoutLosingTheArticleOrPosition() async throws {
+        for cached in [false, true] {
+            let engine = ReaderEngine(noHandle: .init())
+            engine.opensExtracted = cached
+            engine.fetchFullText = !cached
+            let reader = makeReader(engine, linkOnly: true)
+            await reader.open()
+            XCTAssertEqual(reader.fullTextAction, .refresh)
+            let dock = ReaderDockLayout(width: 390, hasContents: true, hasText: reader.hasText,
+                                        fullText: reader.fullTextAction != nil, hasSummary: false)
+            XCTAssertTrue(dock.fullText)
+            reader.jump(to: "first")
+            let position = try XCTUnwrap(reader.textTarget?.token)
+            for offline in [false, true] {
+                engine.failFetch = offline
+                await reader.switchVersion()
+                XCTAssertEqual(reader.message != nil, offline)
+                XCTAssertEqual(reader.document?.contentHash, "v2")
+                XCTAssertEqual(reader.fullTextAction, .refresh)
+                XCTAssertEqual(reader.textTarget?.token, position)
+                XCTAssertFalse(reader.switching)
+                XCTAssertFalse(reader.canRecoverFullText)
+            }
+            XCTAssertEqual(engine.feedSwitches, 0)
+            XCTAssertEqual(engine.manualFetches, 2)
+            reader.close()
+        }
+    }
+
+    @MainActor
+    func testAutomaticFullTextStillTogglesWhenTheFeedHasContent() async {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.fetchFullText = true
+        let reader = makeReader(engine)
+        await reader.open()
+        XCTAssertEqual(reader.fullTextAction, .showFeed)
+        await reader.switchVersion()
+        XCTAssertEqual(engine.feedSwitches, 1)
+        XCTAssertEqual(reader.document?.origin, .feed)
+        XCTAssertEqual(reader.fullTextAction, .showFullText)
+        await reader.switchVersion()
+        XCTAssertEqual(reader.document?.origin, .extracted)
+        XCTAssertEqual(reader.fullTextAction, .showFeed)
+        reader.close()
+    }
+
+    @MainActor
+    func testReaderReconcilesBackgroundDownloadAndTranslatesTheFinalVersion() async throws {
+        for linkOnly in [false, true] {
+            let engine = ReaderEngine(noHandle: .init())
+            let reader = makeReader(engine, linkOnly: linkOnly)
+            engine.keyed = true
+            engine.cached = true
+            engine.backgroundFinished = true
+            engine.autoTranslate = true
+            await reader.open()
+            XCTAssertEqual(engine.shown, linkOnly ? nil : "v1")
+            XCTAssertEqual(reader.document?.contentHash, "v2")
+            XCTAssertEqual(reader.fullTextAction, linkOnly ? .refresh : .showFeed)
+            XCTAssertEqual(reader.language, .bilingual)
+            for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(reader.translation?.contentHash, "v2")
+            XCTAssertEqual(reader.translation?.segments["first"], "New")
+            XCTAssertEqual(engine.manualFetches, 0)
+            reader.close()
+        }
+    }
+
+    @MainActor
+    func testEmptyFeedRespectsNeverAndCanRecoverAfterRuleChange() async {
+        let engine = ReaderEngine(noHandle: .init())
+        let reader = makeReader(engine, linkOnly: true)
+        await reader.open()
+        XCTAssertTrue(reader.canRecoverFullText)
+        XCTAssertFalse(reader.read)
+        XCTAssertEqual(engine.ruleRuns, 1)
+        XCTAssertNil(reader.failure)
+        XCTAssertEqual(engine.manualFetches, 0)
+        engine.fetchFullText = true
+        engine.keyed = true
+        engine.autoTranslate = true
+        await reader.applyRules()
+        XCTAssertTrue(reader.hasText)
+        XCTAssertEqual(reader.language, .bilingual)
+        XCTAssertTrue(reader.read)
+        XCTAssertEqual(engine.readWrites, 1)
+        reader.close()
+    }
+
+    @MainActor
+    func testEmptyAndMissingFeedCanRetryOfflineWithoutPrematureRead() async {
+        for missing in [false, true] {
+            let engine = ReaderEngine(noHandle: .init())
+            let reader = makeReader(engine, linkOnly: true)
+            engine.missing = missing
+            engine.fetchFullText = true
+            engine.failFetch = true
+            await reader.open()
+            XCTAssertTrue(reader.canRecoverFullText)
+            XCTAssertNotNil(reader.failure)
+            engine.fetchFullText = false
+            await reader.loadFullText()
+            XCTAssertEqual(engine.readWrites, 0)
+            XCTAssertFalse(reader.switching)
+            engine.failFetch = false
+            await reader.loadFullText()
+            XCTAssertTrue(reader.hasText)
+            XCTAssertNil(reader.failure)
+            XCTAssertEqual(reader.fullTextAction, .refresh)
+            XCTAssertEqual(engine.readWrites, 1)
+            XCTAssertEqual(engine.manualFetches, 2)
+            reader.close()
+        }
+    }
+
+    @MainActor
+    func testComfortIsReaderOnlyAndPreservesAutoPreference() {
+        XCTAssertEqual(ReaderAppearance(rawValue: "system"), .auto)
+        XCTAssertNil(ReaderAppearance.auto.scheme)
+        XCTAssertEqual(ReaderAppearance.auto.palette, .standard)
+        XCTAssertEqual(ReaderAppearance.comfort.scheme, .light)
+        XCTAssertEqual(ReaderAppearance.comfort.palette, .comfort)
+        XCTAssertNil(MobileAppearance(rawValue: ReaderAppearance.comfort.rawValue))
+    }
+
+    @MainActor
+    func testComfortTextContrast() {
+        func luminance(_ color: UIColor) -> CGFloat {
+            func linear(_ value: CGFloat) -> CGFloat {
+                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(color.getRed(&r, green: &g, blue: &b, alpha: &a))
+            XCTAssertEqual(a, 1)
+            return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        let palette = ReaderPalette.comfort
+        let paper = luminance(palette.page)
+        func contrast(_ ink: UIColor) -> CGFloat { (paper + 0.05) / (luminance(ink) + 0.05) }
+        XCTAssertGreaterThanOrEqual(contrast(palette.ink), 7)
+        XCTAssertGreaterThanOrEqual(contrast(palette.secondary), 4.5)
+        XCTAssertGreaterThanOrEqual(contrast(palette.accent), 4.5)
+    }
+
+    @MainActor
+    func testComfortRecolorsArticleWithoutMovingReadingAnchor() throws {
+        let engine = ReaderEngine(noHandle: .init())
+        let run = RunView(text: "🌊Eddy晨光", style: 0, link: nil, math: false, image: nil)
+        let block = BlockView(id: "start", quoteDepth: 0, commentDepth: 0, kind: .paragraph(runs: [run]))
+        let doc = DocumentView(contentHash: "v1", origin: .feed, format: .article, sourceUrl: nil, blocks: [block], pages: [])
+        func render(_ palette: ReaderPalette) -> ReaderArticle {
+            let style = MobileTextStyle(typography: ReaderTypography(), language: .original,
+                                        translationRevision: 0, palette: palette)
+            return MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: nil,
+                                        illustrations: MobileImageCache()).build(doc)
+        }
+        let original = render(.standard)
+        let comfort = render(.comfort)
+        let range = try XCTUnwrap(original.text.string.range(of: "晨光"))
+        let location = NSRange(range, in: original.text.string).location
+        let anchor = try XCTUnwrap(original.anchor(at: location))
+        XCTAssertEqual(anchor.offset, "🌊Eddy".utf16.count)
+        XCTAssertEqual(comfort.text.string, original.text.string)
+        XCTAssertEqual(comfort.location(of: anchor), location)
+        XCTAssertEqual(comfort.text.attribute(.foregroundColor, at: location, effectiveRange: nil) as? UIColor,
+                       ReaderPalette.comfort.ink)
+    }
+
+    @MainActor
+    func testReaderCompletionReversesOnScrollAndResize() {
+        let reader = makeReader(ReaderEngine(noHandle: .init()))
+        XCTAssertTrue(reader.read)
+        XCTAssertFalse(reader.finished)
+        reader.updateViewport(offset: 890, limit: 860)
+        XCTAssertTrue(reader.finished)
+        reader.updateViewport(offset: 430, limit: 860)
+        XCTAssertEqual(reader.progress, 0.5)
+        XCTAssertFalse(reader.finished)
+        reader.updateViewport(offset: -50, limit: 0)
+        XCTAssertTrue(reader.finished)
+        reader.updateViewport(offset: 0, limit: 860)
+        XCTAssertFalse(reader.finished)
+        XCTAssertFalse(reader.atTextEnd)
+    }
+
+    @MainActor
+    func testReaderKeepsFullTextFetchAcrossPaneChanges() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        let reader = makeReader(engine)
+        engine.fetchFullText = true
+        let gate = AsyncStream<Void>.makeStream()
+        engine.releaseFetch = gate.stream
+        defer { gate.continuation.finish(); reader.close() }
+        let first = Task { await reader.open() }
+        for _ in 0..<100 where !reader.switching { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(reader.switching)
+        XCTAssertEqual(reader.document?.origin, .feed)
+        reader.close()
+        first.cancel()
+        gate.continuation.finish()
+        await first.value
+        engine.fetchFullText = false
+        await reader.open()
+        XCTAssertFalse(reader.switching)
+        XCTAssertEqual(reader.document?.origin, .extracted)
+    }
+
+    @MainActor
+    func testReaderRespondsToAISetupAndKeepsCachedResultsWithoutKeys() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        let reader = makeReader(engine)
+        await reader.open()
+        defer { reader.close() }
+        XCTAssertFalse(reader.canTranslate)
+        XCTAssertFalse(reader.canSummarize)
+
+        var draft = MobileAIDraft(role: .summary, settings: aiDefaults)
+        draft.baseURL = "https://summary.example.invalid/v1"
+        draft.model = "summary"
+        engine.settings = draft.merged(into: aiDefaults)
+        engine.keyed = true
+        reader.refreshAI()
+        XCTAssertTrue(reader.canTranslate)
+        XCTAssertTrue(reader.canSummarize)
+        reader.choose(.bilingual)
+        reader.summarize()
+        for _ in 0..<100 where reader.summarizing || reader.translating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(reader.translation?.segments["first"], "New")
+        XCTAssertEqual(reader.summary?.tldr, "New summary")
+        reader.summarize(force: true)
+        for _ in 0..<100 where reader.summarizing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(reader.summaryFailure)
+        XCTAssertEqual(reader.summary?.tldr, "New summary")
+
+        engine.cached = true
+        var translation = MobileAIDraft(role: .translation, settings: aiDefaults)
+        translation.language = "French"
+        engine.settings = translation.merged(into: try XCTUnwrap(engine.settings))
+        reader.refreshAI(role: .translation)
+        XCTAssertNil(reader.translation)
+        XCTAssertEqual(reader.language, .original)
+        XCTAssertEqual(reader.summary?.tldr, "New summary")
+        engine.keyed = false
+        reader.refreshAI()
+        reader.choose(.translation)
+        reader.summarize()
+        XCTAssertEqual(reader.language, .translation)
+        XCTAssertFalse(reader.translating)
+        XCTAssertFalse(reader.summarizing)
+        XCTAssertEqual(reader.translation?.segments["first"], "Saved")
+        XCTAssertEqual(reader.summary?.tldr, "Saved summary")
+    }
+}
+
+extension MobileTests {
+    @MainActor
+    func testReaderAndListControlsHandOffWithoutOverlap() {
+        let progress = stride(from: CGFloat(0), through: 1, by: 0.01).map { $0 }
+        for distance in progress + progress.reversed() {
+            let reader = PaneControlTransition.reveal(.reader, at: distance)
+            let list = PaneControlTransition.reveal(.list, at: distance)
+            XCTAssertTrue(reader == 0 || list == 0)
+            XCTAssertTrue((0...1).contains(reader) && (0...1).contains(list))
+        }
+        XCTAssertEqual(PaneControlTransition.reveal(.reader, at: 0), 1)
+        XCTAssertEqual(PaneControlTransition.reveal(.list, at: 1), 1)
+        XCTAssertGreaterThan(PaneControlTransition.reveal(.reader, at: 0.18), 0)
+        XCTAssertLessThan(PaneControlTransition.reveal(.list, at: 0.72), 1)
+    }
+
+    func testMarkAllAndFilterNeverOverlapEvenWhenReversing() {
+        let phases = stride(from: CGFloat(0), through: 1, by: 0.01).map { $0 }
+        for phase in phases + phases.reversed() {
+            let motion = MarkAllTransition(phase: phase, hasPicker: true)
+            XCTAssertTrue(motion.expansion == 0 || motion.pickerVisibility == 0)
+            XCTAssertTrue((0...1).contains(motion.expansion))
+            XCTAssertTrue((0...1).contains(motion.pickerVisibility))
+        }
+        XCTAssertEqual(MarkAllTransition(phase: 0, hasPicker: true).pickerVisibility, 1)
+        XCTAssertEqual(MarkAllTransition(phase: 1, hasPicker: true).expansion, 1)
+        XCTAssertGreaterThan(MarkAllTransition(phase: 0.15, hasPicker: true).pickerVisibility, 0)
+        XCTAssertGreaterThan(MarkAllTransition(phase: 0.15, hasPicker: false).expansion, 0)
+    }
+
+    func testReaderDockKeepsTouchTargetsAndFoldsUnavailableActions() {
+        for width: CGFloat in [240, 280, 320, 375, 402, 430, 744, 1024] {
+            for feed in [true, false] {
+                let layout = ReaderDockLayout(width: width, hasContents: true, hasText: true,
+                                              fullText: feed, hasSummary: false)
+                XCTAssertLessThanOrEqual(layout.expandedWidth, width - ReaderDockLayout.margin * 2)
+                XCTAssertGreaterThanOrEqual(layout.step, 44)
+                XCTAssertEqual(layout.expandedWidth - 2 * ReaderDockLayout.padding,
+                               3 * layout.step + layout.toolsWidth, accuracy: 0.001)
+                XCTAssertEqual(layout.fullText || layout.overflowFullText, feed)
+                if width >= 320 {
+                    XCTAssertTrue(layout.translate && layout.summary)
+                    XCTAssertEqual(layout.fullText, feed)
+                    XCTAssertEqual(layout.toolsWidth, layout.step * (feed ? 3 : 2), accuracy: 0.001)
+                }
+            }
+        }
+        let pdf = ReaderDockLayout(width: 402, hasContents: true, hasText: false,
+                                   fullText: false, hasSummary: false)
+        XCTAssertEqual(pdf.toolsWidth, 0)
+    }
+}
+
+extension MobileTests {
+    func testMarkAllReadOnlyTargetsTheDisplayedSubscriptionList() {
+        var panes = PaneBrowsing()
+        XCTAssertEqual(panes.markAllReadFilter(starred: false), .articles(.all))
+        XCTAssertEqual(panes.markAllReadFilter(starred: true), .articles(.starred))
+        panes.choose(.unread, sources: [])
+        XCTAssertEqual(panes.markAllReadFilter(starred: true), .articles(.all))
+        panes.choose(.starred, sources: [])
+        XCTAssertEqual(panes.markAllReadFilter(starred: false), .articles(.starred))
+        panes.choose(.feed("journal"), sources: [])
+        XCTAssertEqual(panes.markAllReadFilter(starred: false), .articles(.source(id: "journal")))
+        XCTAssertEqual(panes.markAllReadFilter(starred: true), .starredFeed("journal"))
+        panes.choose(.folder("Design"), sources: [])
+        XCTAssertEqual(panes.markAllReadFilter(starred: false), .articles(.category(name: "Design")))
+        XCTAssertEqual(panes.markAllReadFilter(starred: true), .starredFolder("Design"))
+
+        panes.switchMode(.library)
+        XCTAssertEqual(panes.markAllReadFilter(starred: true), .articles(.category(name: "Design")))
+        panes.choose(.subscriptions, sources: [])
+        XCTAssertEqual(panes.markAllReadFilter(starred: false), .articles(.all))
+        for scope in [PaneScope.all, .reading, .books, .saved] {
+            panes.choose(scope, sources: [])
+            XCTAssertNil(panes.markAllReadFilter(starred: false))
+        }
+        panes.switchMode(.gallery)
+        panes.choose(.folder("Design"), sources: [])
+        XCTAssertNil(panes.markAllReadFilter(starred: false))
+    }
+
+    private final class MarkAllEngine: EddyEngine, @unchecked Sendable {
+        override func aiSettings() throws -> AiSettingsView { throw URLError(.notConnectedToInternet) }
+        var unread: UInt32 = 2
+        var counted: MobileMarkAllRequest?
+        var marked: MobileMarkAllRequest?
+        var stars: [ItemView] = []
+        var reads: [String] = []
+
+        override func setSyncListener(listener: SyncListener?) {}
+        override func unreadFeedCount(filter: ItemFilterView, until: Int64) throws -> UInt32 {
+            counted = .list(filter: filter, count: unread, until: until)
+            return unread
+        }
+        override func markAllRead(filter: ItemFilterView, until: Int64) async throws -> UInt32 {
+            marked = .list(filter: filter, count: unread, until: until)
+            return unread
+        }
+        override func overview() throws -> OverviewView {
+            let status = StatusView(mode: .unconfigured, account: nil, lastRefresh: nil, lastError: nil,
+                                    serverOnline: false, pendingUploads: 0, rejectedUploads: 0, offlineRefresh: false, sync: nil)
+            return OverviewView(status: status, sources: [], stats: [], series: [], collection: [], tags: [],
+                                galleryFolders: [], continueReading: 0)
+        }
+        override func itemCount(query: ItemQueryView) throws -> UInt32 { 0 }
+        override func items(query: ItemQueryView) throws -> [ItemView] {
+            query.filter == .starred && query.unreadOnly ? stars : []
+        }
+        override func setRead(itemId: String, read: Bool) async throws {
+            XCTAssertTrue(read)
+            reads.append(itemId)
+        }
+    }
+
+    @MainActor
+    func testStarredInAFeedDoesNotMarkOtherFeedsOrNewArrivals() async throws {
+        func story(_ id: String, _ source: String) -> ItemView {
+            ItemView(id: id, kind: .feed, format: .article, title: id, url: nil, author: nil,
+                     sourceId: source, sourceTitle: nil, publishedAt: 0, read: false, starred: true,
+                     progress: 0, finished: false, excerpt: nil, lang: nil, textLen: 0, seriesId: nil,
+                     chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+        }
+        let engine = MarkAllEngine(noHandle: .init())
+        engine.stars = [story("1", "journal"), story("2", "news")]
+        let model = MobileModel(engine: engine)
+        let request = try XCTUnwrap(model.prepareMarkAllRead(.starredFeed("journal")))
+        XCTAssertEqual(request.count, 1)
+        engine.stars.append(story("3", "journal"))
+        let success = await model.markAllRead(request)
+        XCTAssertTrue(success)
+        XCTAssertEqual(engine.reads, ["1"])
+        XCTAssertNil(engine.marked)
+    }
+
+    @MainActor
+    func testMarkAllReadKeepsTheInitialCutoffUntilConfirmation() async throws {
+        let engine = MarkAllEngine(noHandle: .init())
+        let model = MobileModel(engine: engine)
+        let request = try XCTUnwrap(model.prepareMarkAllRead(.articles(.category(name: "Design"))))
+        guard case .list(.category(name: "Design"), _, _) = request else { return XCTFail() }
+        XCTAssertEqual(request.count, 2)
+        XCTAssertEqual(engine.counted, request)
+        XCTAssertNil(engine.marked)
+        try await Task.sleep(for: .milliseconds(5))
+        let success = await model.markAllRead(request)
+        XCTAssertTrue(success)
+        XCTAssertEqual(engine.marked, request)
+        XCTAssertEqual(model.revision, 1)
+
+        engine.unread = 0
+        XCTAssertNil(model.prepareMarkAllRead(.articles(.all)))
+        XCTAssertNotNil(model.message)
+    }
+}
