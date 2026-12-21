@@ -8,7 +8,8 @@ struct MobileReader: View {
     var item: ItemView { reading.item }
     var contents: [ItemView] { reading.contents }
     let visible: Bool
-    let cover: CGFloat
+    let track: PaneTrack?
+    var cover: CGFloat { track?.cover ?? 0 }
     let back: (() -> Void)?
     let navigate: (String) -> Void
     let changed: () -> Void
@@ -51,6 +52,18 @@ private struct ReaderSnapshot: UIViewRepresentable {
 private enum ReaderSheet: String, Identifiable {
     case contents, summary, typography
     var id: String { rawValue }
+}
+
+private struct DismissOnCover: ViewModifier {
+    let track: PaneTrack?
+    let visible: Bool
+    let dismiss: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: !visible || (track?.cover ?? 0) > 0) { _, covered in
+            if covered { dismiss() }
+        }
+    }
 }
 
 private struct OpenReader: View {
@@ -202,9 +215,7 @@ private struct OpenReader: View {
             try? await Task.sleep(for: .milliseconds(reduceMotion ? 320 : 620))
             if !Task.isCancelled, completion == .checked { navigate(next.id) }
         }
-        .onChange(of: input.cover > 0 || !input.visible) {
-            if input.cover > 0 || !input.visible { completion = .idle }
-        }
+        .modifier(DismissOnCover(track: input.track, visible: input.visible) { completion = .idle })
         .onChange(of: sheet) { completion = .idle }
         .onChange(of: session.read) { if !session.read { completion = .idle } }
     }
@@ -372,10 +383,10 @@ private struct OpenReader: View {
                 }
                 .padding(.top, insets.top + 2)
                 .transition(.opacity)
-                .modifier(PaneControlTransition(cover: input.cover, surface: .reader, top: true))
+                .modifier(SlidingControls(track: input.track, surface: .reader, top: true))
             }
             readerDock(layout)
-                .modifier(PaneControlTransition(cover: input.cover, surface: .reader))
+                .modifier(SlidingControls(track: input.track, surface: .reader))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .padding(.bottom, insets.bottom + 6)
         }

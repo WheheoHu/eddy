@@ -129,6 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On iPhone and iPad, All Articles opens while Eddy counts unread items and prepares the library. Swiping between the sidebar, list and reader is smoother with many subscriptions.
+
 - The Mac reader now shows Full Text even when the download finishes as an article opens. Link-only feeds offer a retry if the download fails. Automatic translation uses the final article and responds to rule changes while you read.
 - On iPhone and iPad, Full Text stays in the reader toolbar after automatic extraction. Tap it to refresh a link-only article or switch back to the original feed text when available.
 

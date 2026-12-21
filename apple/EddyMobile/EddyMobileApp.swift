@@ -8,6 +8,27 @@ struct EddyMobileApp: App {
     @State private var failed = false
     @State private var attempt = 0
 
+    private let initialOpen: Task<EddyEngine, Error>?
+
+    init() {
+        MobilePerformance.signposter.emitEvent("App init")
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+           ProcessInfo.processInfo.environment["EDDY_UI_TEST_ID"] == nil {
+            initialOpen = nil
+            return
+        }
+        #endif
+        // Overlap the local open with scene creation. All windows share this task.
+        initialOpen = Self.startOpening()
+    }
+
+    nonisolated private static func startOpening() -> Task<EddyEngine, Error> {
+        Task.detached(priority: .userInitiated) {
+            try MobilePerformance.measure("Open engine") { try openEngine() }
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -29,24 +50,24 @@ struct EddyMobileApp: App {
                         Button("Try Again") { attempt += 1 }.paneAction()
                     }
                 } else {
-                    ProgressView("Opening Library…")
+                    ZStack {
+                        Theme.list.ignoresSafeArea()
+                        ProgressView("Opening Library…")
+                    }
                 }
             }
             .tint(Theme.accent)
             .task(id: attempt) {
-                guard model == nil else { return }
-                #if DEBUG
-                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
-                   ProcessInfo.processInfo.environment["EDDY_UI_TEST_ID"] == nil { return }
-                #endif
+                guard model == nil, let initialOpen else { return }
                 failed = false
                 do {
-                    let engine = try await Task.detached(priority: .userInitiated) {
-                        try Self.openEngine()
-                    }.value
+                    let engine = try await (attempt == 0 ? initialOpen : Self.startOpening()).value
+                    guard model == nil else { return }
                     let opened = MobileModel(engine: engine)
-                    await opened.reload()
+                    // The first page only needs the engine. Counts, reading history
+                    // and the shelf can arrive independently of the article query.
                     model = opened
+                    await opened.reload(initial: true)
                 } catch {
                     failed = true
                 }

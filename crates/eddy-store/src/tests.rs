@@ -595,6 +595,39 @@ fn freeing_files_never_scans_all_blobs_or_versions() {
 }
 
 #[test]
+fn startup_clock_survives_out_of_order_changes_and_compaction() {
+    let (dir, s) = store();
+    assert_eq!(s.max_hlc().unwrap(), None);
+    s.insert_item(&item("a", 1)).unwrap();
+    let first = op(30, "me", Entity::Item, "a", fields::READ, json!(true));
+    s.record_local(&first, false).unwrap();
+    assert_eq!(s.max_hlc().unwrap(), Some(first.hlc.clone()));
+    drop(s);
+
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.max_hlc().unwrap(), Some(first.hlc.clone()));
+    let late = op(10, "other", Entity::Item, "a", fields::STARRED, json!(true));
+    s.apply_remote(&late).unwrap();
+    assert_eq!(s.max_hlc().unwrap(), Some(first.hlc));
+    let replacement = op(50, "me", Entity::Item, "a", fields::READ, json!(false));
+    s.record_local(&replacement, false).unwrap();
+    let last = op(
+        40,
+        "other",
+        Entity::Item,
+        "a",
+        fields::STARRED,
+        json!(false),
+    );
+    s.apply_remote(&last).unwrap();
+    let expected = Some(replacement.hlc);
+    assert_eq!(s.read_aside(|| s.max_hlc()).unwrap(), expected);
+    assert_eq!(s.max_hlc().unwrap(), expected);
+    s.meta_set("hlc_checkpoint", "invalid").unwrap();
+    assert_eq!(s.max_hlc().unwrap(), expected);
+}
+
+#[test]
 fn only_a_winning_change_is_owed_to_the_upstream_service() {
     let (_d, s) = store();
     s.insert_item(&item("a", 1)).unwrap();

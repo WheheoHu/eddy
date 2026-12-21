@@ -123,9 +123,11 @@ struct ArticleTextView: UIViewRepresentable {
         if rebuild {
             let builder = MobileArticleBuilder(engine: session.engine, item: item, style: style,
                                                translation: session.translation, illustrations: coordinator.illustrations)
-            let article = builder.build(document)
-            coordinator.article = article
-            text.attributedText = article.text
+            MobilePerformance.measure("Build article text") {
+                let article = builder.build(document)
+                coordinator.article = article
+                text.attributedText = article.text
+            }
         }
         coordinator.restore(anchor, userJump: jump && !rebuild)
     }

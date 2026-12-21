@@ -1024,6 +1024,9 @@ extension MobileTests {
     private final class MarkAllEngine: EddyEngine, @unchecked Sendable {
         override func aiSettings() throws -> AiSettingsView { throw URLError(.notConnectedToInternet) }
         var unread: UInt32 = 2
+        var overviewFails = false
+        var mode: EngineMode = .unconfigured
+        var refreshRequested: XCTestExpectation?
         var counted: MobileMarkAllRequest?
         var marked: MobileMarkAllRequest?
         var stars: [ItemView] = []
@@ -1039,10 +1042,16 @@ extension MobileTests {
             return unread
         }
         override func overview() throws -> OverviewView {
-            let status = StatusView(mode: .unconfigured, account: nil, lastRefresh: nil, lastError: nil,
+            XCTAssertFalse(Thread.isMainThread)
+            if overviewFails { throw URLError(.cannotOpenFile) }
+            let status = StatusView(mode: mode, account: nil, lastRefresh: nil, lastError: nil,
                                     serverOnline: false, pendingUploads: 0, rejectedUploads: 0, offlineRefresh: false, sync: nil)
             return OverviewView(status: status, sources: [], stats: [], series: [], collection: [], tags: [],
                                 galleryFolders: [], continueReading: 0)
+        }
+        override func refresh() async throws -> RefreshSummaryView {
+            refreshRequested?.fulfill()
+            throw URLError(.notConnectedToInternet)
         }
         override func itemCount(query: ItemQueryView) throws -> UInt32 { 0 }
         override func items(query: ItemQueryView) throws -> [ItemView] {
@@ -1052,6 +1061,75 @@ extension MobileTests {
             XCTAssertTrue(read)
             reads.append(itemId)
         }
+    }
+
+    @MainActor
+    func testInitialSnapshotDoesNotRestartTheArticleQuery() async {
+        let engine = MarkAllEngine(noHandle: .init())
+        let model = MobileModel(engine: engine)
+        model.setActive(true)
+        await model.reload(initial: true)
+        XCTAssertEqual(model.revision, 1)
+        XCTAssertEqual(model.articleRevision, 0)
+        XCTAssertNotNil(model.status)
+        await model.reload()
+        XCTAssertEqual(model.articleRevision, 1)
+    }
+
+    @MainActor
+    func testActivationBeforeFirstSnapshotStillRefreshesAnOldLibrary() async {
+        let engine = MarkAllEngine(noHandle: .init())
+        engine.mode = .standalone
+        let refresh = expectation(description: "Refresh when status arrives")
+        engine.refreshRequested = refresh
+        let model = MobileModel(engine: engine)
+        model.setActive(true)
+        await model.reload(initial: true)
+        await fulfillment(of: [refresh], timeout: 2)
+        XCTAssertNil(model.message)
+    }
+
+    @MainActor
+    func testFailedInitialSnapshotCanRetryWithoutShowingAnEmptyLibrary() async {
+        let engine = MarkAllEngine(noHandle: .init())
+        let model = MobileModel(engine: engine)
+        engine.overviewFails = true
+        await model.reload(initial: true)
+        XCTAssertTrue(model.libraryFailed)
+        XCTAssertNil(model.status)
+        engine.overviewFails = false
+        await model.reload()
+        XCTAssertFalse(model.libraryFailed)
+        XCTAssertNotNil(model.status)
+        XCTAssertEqual(model.articleRevision, 1)
+    }
+
+    func testPaneDragClampsToAdjacentPanesAndReverses() {
+        let drag = PaneDrag()
+        let list = PaneTrack(drag: drag, place: .list, width: 400, sidebar: 300, canRead: true)
+        let reader = PaneTrack(drag: drag, place: .reader, width: 400, sidebar: 300, canRead: true)
+        let side = PaneTrack(drag: drag, place: .sidebar, width: 400, sidebar: 300, canRead: true)
+        let drawer = PaneTrack(drag: drag, place: .list, width: 600, canRead: true)
+        let empty = PaneTrack(drag: drag, place: .list, width: 400, sidebar: 300, canRead: false)
+        drag.distance = 150
+        XCTAssertEqual(list.side, 0.5)
+        XCTAssertEqual(list.cover, 1)
+        XCTAssertEqual(reader.cover, 0.375)
+        XCTAssertEqual(drawer.offset, 0)
+        drag.distance = 800
+        XCTAssertEqual(reader.offset, 0)
+        XCTAssertEqual(list.offset, 300)
+        drag.distance = -300
+        XCTAssertEqual(list.cover, 0.25)
+        XCTAssertEqual(drawer.cover, 0.5)
+        XCTAssertEqual(empty.offset, 0)
+        drag.distance = -800
+        XCTAssertEqual(side.offset, 0)
+        XCTAssertEqual(list.offset, -400)
+        drag.distance = 0
+        XCTAssertEqual(list.offset, 0)
+        XCTAssertEqual(reader.cover, 0)
+        XCTAssertEqual(side.side, 1)
     }
 
     @MainActor

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import os
 
 /// Zero when the reader fills the available space, one when the list is
 /// open. Interpolate the distance first so a tap and a drag use the same
@@ -203,9 +204,21 @@ struct PaneSwipe: UIGestureRecognizerRepresentable {
         let dx = pan.translation(in: nil).x
         let distance = context.coordinator.right ? max(dx, 0) : min(dx, 0)
         switch pan.state {
-        case .began, .changed: update(distance)
-        case .ended: finish(distance, Self.commits(distance: distance, velocity: pan.velocity(in: nil).x))
-        case .cancelled, .failed: finish(0, false)
+        case .began:
+            let log = MobilePerformance.signposter
+            context.coordinator.interval = log.beginInterval("Pane drag", id: log.makeSignpostID())
+            update(distance)
+        case .changed: update(distance)
+        case .ended, .cancelled, .failed:
+            if let interval = context.coordinator.interval {
+                MobilePerformance.signposter.endInterval("Pane drag", interval)
+                context.coordinator.interval = nil
+            }
+            if pan.state == .ended {
+                finish(distance, Self.commits(distance: distance, velocity: pan.velocity(in: nil).x))
+            } else {
+                finish(0, false)
+            }
         default: break
         }
     }
@@ -213,6 +226,7 @@ struct PaneSwipe: UIGestureRecognizerRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         let leftEdgeOnly: Bool
         var right = true
+        var interval: OSSignpostIntervalState?
 
         init(leftEdgeOnly: Bool) { self.leftEdgeOnly = leftEdgeOnly }
 

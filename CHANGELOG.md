@@ -64,6 +64,8 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Fixed
 
+- Large libraries reopen faster after syncing. Eddy remembers how far it has checked the local change log between launches.
+
 - The web reader applies a subscription’s Full Text rule on open and when the rule changes. Failed downloads leave the feed text available for another attempt. Offline prefetching does not fetch linked pages.
 
 - Opening an RSS item now shares any background Full Text download, recovers missing or empty copies, and retries after a failed request. Automatic translation and summary rules use the resulting article.
