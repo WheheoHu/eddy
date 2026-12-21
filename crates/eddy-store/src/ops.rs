@@ -356,9 +356,53 @@ impl Store {
 
     /// The newest timestamp in the log, to seed the clock after a restart.
     pub fn max_hlc(&self) -> Result<Option<Hlc>> {
-        let raw: Option<String> =
-            self.with(|c| Ok(c.query_row("SELECT MAX(hlc) FROM ops", [], |r| r.get(0))?))?;
-        Ok(raw.and_then(|s| s.parse().ok()))
+        self.with(|c| {
+            // Compaction only replaces a winner with a strictly newer one at
+            // a higher seq. The previous maximum therefore remains a lower
+            // bound, even if its row has gone. The last seq alone isn't enough:
+            // remote operations can arrive out of timestamp order.
+            let readonly = c.is_readonly("main")?;
+            let tx = c.transaction_with_behavior(if readonly {
+                TransactionBehavior::Deferred
+            } else {
+                TransactionBehavior::Immediate
+            })?;
+            let end = max_op_seq_tx(&tx)?;
+            let checkpoint = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key='hlc_checkpoint'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_str::<(i64, Hlc)>(&raw).ok())
+                .filter(|(seq, _)| (1..=end).contains(seq));
+            let latest = if let Some((seq, previous)) = checkpoint {
+                if seq == end {
+                    return Ok(Some(previous));
+                }
+                let delta: Option<String> =
+                    tx.query_row("SELECT MAX(hlc) FROM ops WHERE seq > ?", [seq], |r| {
+                        r.get(0)
+                    })?;
+                Some(previous).max(delta.and_then(|s| s.parse().ok()))
+            } else {
+                // The same winning clocks without the (potentially very large)
+                // article payloads. Bootstrap once for pre-checkpoint libraries.
+                let raw: Option<String> =
+                    tx.query_row("SELECT MAX(hlc) FROM field_clock", [], |r| r.get(0))?;
+                raw.and_then(|s| s.parse().ok())
+            };
+            if !readonly && let Some(clock) = &latest {
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES('hlc_checkpoint',?)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [serde_json::to_string(&(end, clock))?],
+                )?;
+            }
+            tx.commit()?;
+            Ok(latest)
+        })
     }
 
     /// Current winning timestamp for a field, if any op touched it.
