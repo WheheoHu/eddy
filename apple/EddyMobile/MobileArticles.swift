@@ -30,7 +30,7 @@ struct MobileArticles: View {
         case let .feed(id): filter = .source(id: id)
         default: filter = starred ? .starred : .all
         }
-        return Request(revision: model.revision,
+        return Request(revision: model.articleRevision,
                        query: ItemQueryView(filter: filter, unreadOnly: unread, keep: unread ? keep.sorted() : [],
                                             limit: limit + 1, offset: 0))
     }
@@ -73,9 +73,9 @@ struct MobileArticles: View {
         }
         .overlay {
             if rows.isEmpty, !more {
-                if !loaded {
+                if !loaded || (model.status == nil && !model.libraryFailed) {
                     ProgressView()
-                } else if failed {
+                } else if failed || model.status == nil {
                     Button("Try Again") { model.changed() }.paneAction()
                 } else if !starred, !unread, scope == .all, model.feeds.isEmpty, model.volumes.isEmpty {
                     ContentUnavailableView {
@@ -97,12 +97,13 @@ struct MobileArticles: View {
             let query = request.query
             do {
                 let values = try await Task.detached(priority: .userInitiated) { [engine = model.engine] in
-                    try engine.items(query: query)
+                    try MobilePerformance.measure("Fetch articles") { try engine.items(query: query) }
                 }.value
                 guard !Task.isCancelled else { return }
                 more = values.count > limit
                 rows = values.prefix(Int(limit)).filter { !starred || $0.starred }
                 failed = false
+                MobilePerformance.signposter.emitEvent("Articles loaded")
             } catch {
                 guard !Task.isCancelled else { return }
                 failed = true

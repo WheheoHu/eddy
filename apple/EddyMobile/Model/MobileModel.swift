@@ -31,6 +31,8 @@ final class MobileModel {
     private(set) var sourcesByID: [String: SourceView] = [:]
     var starredCount: Int { counts[.starred] ?? 0 }
     private(set) var revision = 0
+    private(set) var articleRevision = 0
+    private(set) var libraryFailed = false
     struct AISettingsChange: Equatable {
         let role: AiRoleView
         let id = UUID()
@@ -80,6 +82,10 @@ final class MobileModel {
     func setActive(_ value: Bool) {
         active = value
         updateLiveSync()
+        refreshIfStale()
+    }
+
+    private func refreshIfStale() {
         guard active, let status, status.mode != .unconfigured else { return }
         let cutoff = Date.now.addingTimeInterval(-600).timeIntervalSince1970 * 1000
         if Double(status.lastRefresh ?? 0) < cutoff {
@@ -87,8 +93,7 @@ final class MobileModel {
         }
     }
 
-    // A pane drag invalidates the surrounding view on each frame. Sorting the
-    // entire collection is only needed after changing the query or library.
+    // Only sort again after changing the query or library.
     private struct ShelfKey: Equatable {
         let revision: Int
         let mode: PaneMode
@@ -147,21 +152,28 @@ final class MobileModel {
         }
     }
 
-    func reload() async {
-        ticket += 1
-        let request = ticket
-        do {
-            let (snapshot, count, reading, settings) = try await Task.detached(priority: .userInitiated) { [engine] in
-                let snapshot = try engine.overview()
-                let count = try engine.itemCount(query: ItemQueryView(filter: .starred, unreadOnly: false,
-                                                                       keep: [], limit: 0, offset: 0))
-                let rows = try engine.items(query: ItemQueryView(filter: .continueReading, unreadOnly: false,
-                                                                 keep: [], limit: snapshot.continueReading, offset: 0))
-                return (snapshot, Int(count), Set(rows.compactMap(\.sourceId)), try? engine.aiSettings())
-            }.value
-            guard request == ticket else { return }
+    /// Build indexes away from the main actor, then publish the entire result
+    /// without suspension. A newer request may have finished in the meantime.
+    private struct LibrarySnapshot {
+        let status: StatusView
+        let feeds: [SourceView]
+        let folders: [String]
+        let galleryFolders: Set<String>
+        let volumes: [MobileVolume]
+        let groupedFeeds: [String?: [SourceView]]
+        let sourcesByID: [String: SourceView]
+        let counts: [PaneScope: Int]
+        let settings: AiSettingsView?
+
+        init(engine: EddyEngine) throws {
+            let snapshot = try engine.overview()
+            let count = try engine.itemCount(query: ItemQueryView(filter: .starred, unreadOnly: false,
+                                                                  keep: [], limit: 0, offset: 0))
+            let rows = try engine.items(query: ItemQueryView(filter: .continueReading, unreadOnly: false,
+                                                             keep: [], limit: snapshot.continueReading, offset: 0))
+            let reading = Set(rows.compactMap(\.sourceId))
+            settings = try? engine.aiSettings()
             status = snapshot.status
-            if let settings { aiSettings = settings }
             feeds = snapshot.sources.filter { !$0.saved }
             folders = Set(feeds.compactMap(\.category)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             galleryFolders = Set(snapshot.galleryFolders)
@@ -169,7 +181,7 @@ final class MobileModel {
             volumes = MobileVolume.all(sources: feeds, entries: snapshot.collection, stats: stats, readingSources: reading)
             groupedFeeds = Dictionary(grouping: feeds, by: \.category)
             sourcesByID = Dictionary(uniqueKeysWithValues: feeds.map { ($0.id, $0) })
-            var badges: [PaneScope: Int] = [.starred: count, .subscriptions: feeds.count,
+            var badges: [PaneScope: Int] = [.starred: Int(count), .subscriptions: feeds.count,
                                              .saved: snapshot.collection.count]
             for source in feeds {
                 let unread = Int(source.unread)
@@ -183,10 +195,38 @@ final class MobileModel {
             }
             badges[.all] = badges[.unread]
             counts = badges
+        }
+    }
+
+    func reload(initial: Bool = false) async {
+        ticket += 1
+        let request = ticket
+        do {
+            let snapshot = try await Task.detached(priority: .userInitiated) { [engine] in
+                try MobilePerformance.measure("Library snapshot") { try LibrarySnapshot(engine: engine) }
+            }.value
+            guard request == ticket else { return }
+            let first = status == nil
+            status = snapshot.status
+            if let settings = snapshot.settings { aiSettings = settings }
+            feeds = snapshot.feeds
+            folders = snapshot.folders
+            galleryFolders = snapshot.galleryFolders
+            volumes = snapshot.volumes
+            groupedFeeds = snapshot.groupedFeeds
+            sourcesByID = snapshot.sourcesByID
+            counts = snapshot.counts
+            libraryFailed = false
             revision += 1
+            // The initial snapshot did not mutate anything. Do not cancel
+            // the in-flight first page or repeat it when the badges land.
+            if !initial { articleRevision += 1 }
             updateLiveSync()
+            if first { refreshIfStale() }
         } catch {
-            if request == ticket { message = "Couldn’t load the library. Pull down to try again." }
+            guard request == ticket else { return }
+            libraryFailed = true
+            message = "Couldn’t load the library. Pull down to try again."
         }
     }
 
