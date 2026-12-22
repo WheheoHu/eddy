@@ -812,22 +812,30 @@ async function openMediaCache() {
 }
 
 export async function cacheMediaUrls(urls, { concurrency = 3, signal } = {}) {
-  if (!Array.isArray(urls) || !urls.length) return 0;
+  const unique = Array.isArray(urls) ? [...new Set(urls.filter(Boolean))] : [];
+  if (!unique.length) return { cached: 0, total: 0 };
+  signal?.throwIfAborted();
   const generation = sessionGeneration;
   const cache = await openMediaCache();
   assertSession(generation);
-  const unique = [...new Set(urls.filter(Boolean))];
   let cachedCount = 0;
   let idx = 0;
 
   async function worker() {
     while (idx < unique.length) {
-      if (signal?.aborted) return;
+      signal?.throwIfAborted();
       const url = unique[idx++];
       const absUrl = new URL(url, location.origin).href;
       assertSession(generation);
       if (!(await cache.match(absUrl))) {
-        const res = await fetch(absUrl, { credentials: "same-origin", signal });
+        let res;
+        try {
+          res = await fetch(absUrl, { credentials: "same-origin", signal });
+        } catch (err) {
+          // A single unreachable image must not strand the rest of this batch.
+          if (err?.name === "AbortError" || err?.name === "QuotaExceededError") throw err;
+          continue;
+        }
         if (res.status !== 200) continue;
         assertSession(generation);
         await cache.put(absUrl, res);
@@ -841,14 +849,16 @@ export async function cacheMediaUrls(urls, { concurrency = 3, signal } = {}) {
     workers.push(worker());
   }
   await Promise.all(workers);
-  return cachedCount;
+  assertSession(generation);
+  signal?.throwIfAborted();
+  return { cached: cachedCount, total: unique.length };
 }
 
 export async function cacheItemPdf(id, signal) {
   if (!id) return false;
   const url = "/api/items/" + encodeURIComponent(id) + "/file";
-  const count = await cacheMediaUrls([url], { concurrency: 1, signal });
-  return count > 0;
+  const { cached } = await cacheMediaUrls([url], { concurrency: 1, signal });
+  return cached > 0;
 }
 
 export async function isPdfCached(id) {

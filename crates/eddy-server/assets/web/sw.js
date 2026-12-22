@@ -123,7 +123,10 @@ self.addEventListener("message", (event) => {
   if (data.type === "SKIP_WAITING") {
     self.skipWaiting();
   } else if (data.type === "CLEAR_PRIVATE_CACHE") {
-    event.waitUntil(caches.delete("eddy-media-v1"));
+    event.waitUntil(caches.keys().then(names => Promise.all(
+      names.filter(name => name === "eddy-media-v1" || name.startsWith(MEDIA_PREFIX))
+        .map(name => caches.delete(name))
+    )));
   }
 });
 
@@ -201,7 +204,7 @@ self.addEventListener("fetch", (event) => {
         if (!cache) return fetch(request);
         const cacheKey = url.href;
         const cached = await cache.match(cacheKey);
-        if (cached && name === await mediaCacheName()) return cached;
+        if (cached && name === await mediaCacheName().catch(() => null)) return cached;
         const fresh = await fetch(request);
         if (fresh && fresh.status === 200 && name === await mediaCacheName().catch(() => null)) {
           event.waitUntil(

@@ -1242,7 +1242,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1264,6 +1264,54 @@ if (typeof process !== "undefined" && process.versions?.node) {
   element("p").dataset.blockId = "p";
   const session = { device_id: "browser", server_id: "server" };
   const { state } = app;
+
+  async function mediaFixture(t) {
+    const previous = globalThis.location;
+    const saved = new Set();
+    globalThis.location = new URL("https://example.org/");
+    const cache = {
+      match: async url => saved.has(url),
+      put: async url => saved.add(url),
+    };
+    globalThis.caches = { open: async () => cache };
+    t.after(() => {
+      globalThis.location = previous;
+      delete globalThis.caches;
+    });
+    await offline.saveSessionCache(session);
+    return { saved, cache };
+  }
+
+  test("pinning repeated images saves one copy and still reports missing images", async t => {
+    const { saved } = await mediaFixture(t);
+    const article = bundle("pin");
+    const image = src => ({ kind: { type: "image", src } });
+    article.document.blocks = [image("repeat"), image("repeat")];
+    const fetch = t.mock.method(globalThis, "fetch", async url => {
+      if (url === "/api/reader/pin") return Response.json(article);
+      return new Response(null, { status: url.includes("missing") ? 404 : 200 });
+    });
+    await app.prefetchSingleItem("pin", { pinned: true });
+    assert.equal(fetch.mock.callCount(), 2); // Reader and one image.
+    assert.equal(saved.size, 1);
+    article.document.blocks.push(image("missing"));
+    await assert.rejects(app.prefetchSingleItem("pin", { pinned: true }), /Some images could not be saved/);
+  });
+
+  test("media prefetch continues after network and HTTP failures, but rejects quota errors and aborts", async t => {
+    const { saved, cache } = await mediaFixture(t);
+    t.mock.method(globalThis, "fetch", async url => {
+      if (url.endsWith("/network")) throw new TypeError("offline");
+      if (url.endsWith("/abort")) throw new DOMException("Session changed", "AbortError");
+      return new Response(null, { status: url.endsWith("/missing") ? 404 : 200 });
+    });
+    const result = await offline.cacheMediaUrls(["/network", "/missing", "", "/ok", "/ok"], { concurrency: 1 });
+    assert.deepEqual(result, { cached: 1, total: 3 });
+    assert.deepEqual([...saved], ["https://example.org/ok"]);
+    await assert.rejects(offline.cacheMediaUrls(["/abort"]), { name: "AbortError" });
+    cache.put = async () => { throw new DOMException("Full", "QuotaExceededError"); };
+    await assert.rejects(offline.cacheMediaUrls(["/full"]), { name: "QuotaExceededError" });
+  });
 
   test("failed direct progress writes retain the displayed hash and client timestamp", async t => {
     state.session = session;
@@ -1400,6 +1448,38 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await assert.rejects(request, { name: "AbortError" });
     assert.equal(await offline.loadReaderCache("a"), null);
     assert.notEqual(offline.mediaCacheName(session), offline.mediaCacheName(next));
+  });
+
+  test("SW clears all private caches and falls back to network if cached media cannot be revalidated", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const events = {};
+    const names = new Set(["eddy-media-v1", "eddy-media-v2-a", "eddy-media-v2-b", "eddy-shell-test", "other"]);
+    const sw = {
+      self: {
+        location: { origin: "https://example.org" },
+        addEventListener: (key, fn) => { events[key] = fn; },
+      },
+      caches: {
+        keys: async () => [...names],
+        delete: async name => names.delete(name),
+        open: async () => ({ match: async () => new Response("private") }),
+      },
+      URL, fetch: async () => new Response("network"),
+    };
+    runInNewContext(await readFile(new URL("sw.js", web), "utf8"), sw);
+    let reads = 0, response, cleared;
+    sw.mediaCacheName = async () => {
+      if (++reads > 1) throw new Error("IndexedDB unavailable");
+      return "eddy-media-v2-a";
+    };
+    events.fetch({
+      request: new Request("https://example.org/api/image?u=private"),
+      respondWith(p) { response = p; },
+    });
+    assert.equal(await (await response).text(), "network");
+    events.message({ data: { type: "CLEAR_PRIVATE_CACHE" }, waitUntil(p) { cleared = p; } });
+    await cleared;
+    assert.deepEqual([...names], ["eddy-shell-test", "other"]);
   });
 
   test("failed shell install cannot skip waiting, and trimming skips pinned PDF and images", async () => {

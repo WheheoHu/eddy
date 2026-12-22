@@ -732,8 +732,8 @@ async function prefetchSingleItem(id, { pinned = false, includePdf = false, sign
   }
   const imgUrls = extractBundleImageUrls(bundle);
   if (imgUrls.length > 0 && !signal?.aborted) {
-    const count = await cacheMediaUrls(imgUrls, { concurrency: 2, signal });
-    if (pinned && count < imgUrls.length) throw new Error("Some images could not be saved offline.");
+    const { cached, total } = await cacheMediaUrls(imgUrls, { concurrency: 2, signal });
+    if (pinned && cached < total) throw new Error("Some images could not be saved offline.");
   }
   return bundle;
 }
