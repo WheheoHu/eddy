@@ -1242,7 +1242,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1264,6 +1264,19 @@ if (typeof process !== "undefined" && process.versions?.node) {
   element("p").dataset.blockId = "p";
   const session = { device_id: "browser", server_id: "server" };
   const { state } = app;
+
+  test("matching AI endpoints never imply sharing keys or concurrency", () => {
+    const provider = { protocol: "open_ai", base_url: "https://example.org", model: "model" };
+    const settings = {
+      translation_provider: { ...provider, max_concurrency: 2 },
+      summary_provider: { ...provider, max_concurrency: 5 },
+    };
+    for (const share of [undefined, true, false]) {
+      app.populateAiForm({ settings, share_translation_key: share });
+      assert.equal(element("ai-share-provider").checked, share === true);
+      assert.equal(element("ai-sum-conc").value, "5");
+    }
+  });
 
   async function mediaFixture(t) {
     const previous = globalThis.location;

@@ -24,8 +24,8 @@ use axum::{Json, Router};
 use eddy_control::dto::ItemDto;
 use eddy_control::{ControlError, Request as ControlRequest};
 use eddy_core::{
-    AiRole, AiSettings, BatchCallback, EngineError, ExportContentMode, ExportRequest, ExportScope,
-    ItemFilter, ItemQuery, MAX_CONCURRENCY, Platform, ProviderSettings, sanitize_filename,
+    AiKeyAction, AiRole, AiSettings, BatchCallback, EngineError, ExportContentMode, ExportRequest,
+    ExportScope, ItemFilter, ItemQuery, MAX_CONCURRENCY, ProviderSettings, sanitize_filename,
 };
 use eddy_model::ids::{new_local_id, sha256_hex};
 use eddy_model::{
@@ -100,6 +100,7 @@ fn service_worker_script() -> &'static str {
 #[derive(Default)]
 pub struct WebAuth {
     failures: Mutex<(u32, Option<Instant>)>,
+    ai_settings: Mutex<()>,
 }
 
 impl WebAuth {
@@ -544,21 +545,34 @@ async fn rpc(
     _d: WebDevice,
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use ControlRequest::*;
     let req = match req {
-        ControlRequest::Translation { .. } | ControlRequest::Summary { .. } => {
-            return Err(ApiError::bad("Use the reader AI endpoint."));
-        }
-        ControlRequest::AddFile { .. } | ControlRequest::ExportEpub { .. } => {
-            return Err(ApiError::bad(
-                "Server file paths cannot be accessed from the web client.",
-            ));
-        }
-        ControlRequest::Search { query, limit, .. } => ControlRequest::Search {
+        Search { query, limit, .. } => Search {
             query,
             limit: limit.min(200),
             local: true,
         },
-        other => other,
+        ItemsList { .. }
+        | ItemsGet { .. }
+        | ItemsMark { .. }
+        | ItemsReadAll { .. }
+        | ItemsDelete { .. }
+        | ItemsTag { .. }
+        | AddUrl { .. }
+        | AddText { .. }
+        | FeedsList
+        | FeedsAdd { .. }
+        | FeedsRemove { .. }
+        | Folders
+        | TagsList
+        | TagsRename { .. }
+        | TagsRemove { .. }
+        | SeriesGet { .. }
+        | SeriesDetect { .. }
+        | SeriesCreate { .. }
+        | SeriesRename { .. }
+        | Collection { .. } => req,
+        _ => return Err(ApiError::bad("Command unavailable in the web reader.")),
     };
     let before = s.engine.server_cursor().unwrap_or(0);
     let value = eddy_control::execute(&s.engine, req, Arc::new(|_| {}))
@@ -803,6 +817,7 @@ fn default_true() -> bool {
 
 #[derive(Serialize)]
 struct AiSettingsViewDto {
+    share_translation_key: bool,
     settings: AiSettings,
     has_translation_key: bool,
     has_summary_key: bool,
@@ -812,9 +827,17 @@ struct AiSettingsViewDto {
 }
 
 fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
-    let settings = s.engine.ai_settings().map_err(map_engine_error)?;
-    let has_translation_key = s.engine.has_ai_role_key(AiRole::Translation);
-    let has_summary_key = s.engine.has_ai_role_key(AiRole::Summary);
+    let eddy_core::AiSettingsSnapshot {
+        settings,
+        has_translation_key,
+        has_summary_key,
+    } = s.engine.ai_settings_snapshot().map_err(map_engine_error)?;
+    let share_translation_key = s
+        .store
+        .meta_get(SHARE_PREFERENCE)
+        .map_err(ApiError::internal)?
+        .as_deref()
+        == Some("true");
     let translation_configured = has_translation_key
         && settings
             .translation_provider
@@ -826,6 +849,7 @@ fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
             .as_ref()
             .is_some_and(|p| !p.base_url.trim().is_empty() && !p.model.trim().is_empty());
     Ok(AiSettingsViewDto {
+        share_translation_key,
         settings,
         has_translation_key,
         has_summary_key,
@@ -839,18 +863,44 @@ async fn get_ai_settings(
     State(s): State<Arc<AppState>>,
     _d: WebDevice,
 ) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    let _guard = s.web_auth.ai_settings.lock();
     Ok(Json(build_ai_settings_view(&s)?))
 }
 
+const SHARE_PREFERENCE: &str = "web.ai.share_translation_provider";
+
+// Keep the web boundary strict even when the shared settings model changes.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebProvider {
+    #[serde(default)]
+    protocol: eddy_core::AiProtocol,
+    base_url: String,
+    model: String,
+    max_concurrency: Option<u32>,
+}
+
+impl From<WebProvider> for ProviderSettings {
+    fn from(p: WebProvider) -> Self {
+        Self {
+            protocol: p.protocol,
+            base_url: p.base_url.trim().to_owned(),
+            model: p.model.trim().to_owned(),
+            max_concurrency: p.max_concurrency.unwrap_or(1).clamp(1, MAX_CONCURRENCY),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateAiSettingsRequest {
-    translation_provider: Option<ProviderSettings>,
+    translation_provider: Option<WebProvider>,
     target_language: String,
     #[serde(default)]
     glossary: String,
     #[serde(default = "default_true")]
     sync_translations: bool,
-    summary_provider: Option<ProviderSettings>,
+    summary_provider: Option<WebProvider>,
     #[serde(default)]
     summary_language: String,
     #[serde(default = "default_true")]
@@ -859,19 +909,20 @@ struct UpdateAiSettingsRequest {
     summary_key: Option<String>,
     #[serde(default)]
     share_translation_key: bool,
+    #[serde(default)]
+    reuse_translation_key: bool,
+    #[serde(default)]
+    reuse_summary_key: bool,
 }
 
-fn clean_provider(p: Option<ProviderSettings>) -> Option<ProviderSettings> {
-    p.and_then(|mut cfg| {
-        cfg.base_url = cfg.base_url.trim().to_string();
-        cfg.model = cfg.model.trim().to_string();
-        if cfg.base_url.is_empty() || cfg.model.is_empty() {
-            None
-        } else {
-            cfg.max_concurrency = cfg.max_concurrency.clamp(1, MAX_CONCURRENCY);
-            Some(cfg)
-        }
-    })
+fn key_action(key: Option<String>, reuse: bool) -> Result<AiKeyAction, ApiError> {
+    match (key, reuse) {
+        (Some(_), true) => Err(ApiError::bad("Choose only one key action.")),
+        (None, true) => Ok(AiKeyAction::ReuseForNewOrigin),
+        (None, false) => Ok(AiKeyAction::Keep),
+        (Some(k), false) if k.trim().is_empty() => Ok(AiKeyAction::Clear),
+        (Some(k), false) => Ok(AiKeyAction::Set(k)),
+    }
 }
 
 async fn save_ai_settings(
@@ -879,57 +930,55 @@ async fn save_ai_settings(
     _d: WebDevice,
     Json(req): Json<UpdateAiSettingsRequest>,
 ) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    let _guard = s.web_auth.ai_settings.lock();
     let before = s.engine.server_cursor().unwrap_or(0);
     let current = s.engine.ai_settings().map_err(map_engine_error)?;
-
-    if let Some(raw_key) = req.translation_key.as_deref() {
-        let trimmed = raw_key.trim();
-        s.engine
-            .set_ai_role_key(
-                AiRole::Translation,
-                (!trimmed.is_empty()).then_some(trimmed),
-            )
-            .map_err(map_engine_error)?;
-    }
-
-    if let Some(raw_key) = req.summary_key.as_deref() {
-        let trimmed = raw_key.trim();
-        s.engine
-            .set_ai_role_key(AiRole::Summary, (!trimmed.is_empty()).then_some(trimmed))
-            .map_err(map_engine_error)?;
-    } else if req.share_translation_key {
-        let copied = s.secrets.secret_get(AiRole::Translation.secret_key());
-        s.engine
-            .set_ai_role_key(AiRole::Summary, copied.as_deref())
-            .map_err(map_engine_error)?;
-    }
-
+    let translation = key_action(req.translation_key, req.reuse_translation_key)?;
+    let summary = if req.share_translation_key {
+        if req.summary_key.is_some() || req.reuse_summary_key {
+            return Err(ApiError::bad("Choose only one summary key action."));
+        }
+        AiKeyAction::ShareTranslation
+    } else {
+        key_action(req.summary_key, req.reuse_summary_key)?
+    };
     let updated = AiSettings {
-        translation_provider: clean_provider(req.translation_provider),
+        translation_provider: req.translation_provider.map(Into::into),
         target_language: req.target_language,
         glossary: req.glossary,
         sync_translations: req.sync_translations,
         translation_daily_limit: current.translation_daily_limit,
-        summary_provider: clean_provider(req.summary_provider),
+        summary_provider: req.summary_provider.map(Into::into),
         summary_language: req.summary_language,
         sync_summaries: req.sync_summaries,
         summary_daily_limit: current.summary_daily_limit,
         rules: current.rules,
     };
     s.engine
-        .set_ai_settings(updated)
+        .commit_ai_settings(updated, translation, summary)
         .map_err(map_engine_error)?;
 
     if s.engine.server_cursor().unwrap_or(0) > before {
         s.announce();
     }
+    s.store
+        .meta_set(
+            SHARE_PREFERENCE,
+            if req.share_translation_key {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .map_err(ApiError::internal)?;
     Ok(Json(build_ai_settings_view(&s)?))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TestAiRequest {
     role: String,
-    provider: ProviderSettings,
+    provider: WebProvider,
     key: Option<String>,
     language: String,
     #[serde(default)]
@@ -949,37 +998,29 @@ async fn test_ai(
     _d: WebDevice,
     Json(req): Json<TestAiRequest>,
 ) -> Result<Json<TestAiResponse>, ApiError> {
-    let mut provider = req.provider;
-    provider.base_url = provider.base_url.trim().to_string();
-    provider.model = provider.model.trim().to_string();
-    provider.max_concurrency = provider.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    let provider = ProviderSettings::from(req.provider);
     if provider.base_url.is_empty() || provider.model.is_empty() {
         return Err(ApiError::bad(
             "Enter both API URL and model before testing.",
         ));
     }
-    let key = req
-        .key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            (req.role == "summary" && req.share_translation_key)
-                .then(|| s.secrets.secret_get(AiRole::Translation.secret_key()))
-                .flatten()
-        });
-    let res = if req.role == "summary" {
-        s.engine
-            .test_summary_provider(provider, key.as_deref(), &req.language)
-            .await
-            .map_err(map_engine_error)?
-    } else {
-        s.engine
-            .test_translation_provider(provider, key.as_deref(), &req.language)
-            .await
-            .map_err(map_engine_error)?
+    let role = match req.role.as_str() {
+        "summary" => AiRole::Summary,
+        "translation" => AiRole::Translation,
+        _ => return Err(ApiError::bad("Unknown AI role.")),
     };
+    let key = req.key.filter(|k| !k.trim().is_empty());
+    let res = s
+        .engine
+        .test_provider_connection(
+            role,
+            provider,
+            key.as_deref(),
+            &req.language,
+            req.share_translation_key,
+        )
+        .await
+        .map_err(map_engine_error)?;
     Ok(Json(TestAiResponse {
         total: res.total,
         passed: res.passed,

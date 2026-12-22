@@ -4062,15 +4062,7 @@ function populateAiForm(ai) {
   $("ai-sum-lang").value = s.summary_language || s.target_language || "\u7B80\u4F53\u4E2D\u6587";
   $("ai-sum-sync").checked = s.sync_summaries !== false;
 
-  const sameProvider =
-    !sum ||
-    Boolean(
-      tr &&
-        sum.protocol === tr.protocol &&
-        sum.base_url === tr.base_url &&
-        sum.model === tr.model
-    );
-  $("ai-share-provider").checked = sameProvider;
+  $("ai-share-provider").checked = ai?.share_translation_key === true;
   syncAiShareState();
 
   $("ai-tr-test-note").textContent = "";

@@ -500,6 +500,125 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     server2.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_revocation_closes_idle_websocket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    for via_cli in [true, false] {
+        let mut web = WebBrowser::new(&server);
+        let session: Value = web
+            .pair(&server.code(), "Browser")
+            .await
+            .json()
+            .await
+            .unwrap();
+        let id = session["device_id"].as_str().unwrap();
+        let mut socket = connect_ws(server.addr, web.cookie_header.as_deref().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(read_ws_text(&mut socket).await.is_some());
+        if via_cli {
+            assert!(
+                Command::new(env!("CARGO_BIN_EXE_eddy-server"))
+                    .env("EDDY_DATA_DIR", dir.path())
+                    .args(["remove-device", id])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            eddy_store::Store::open(dir.path())
+                .unwrap()
+                .remove_device(id)
+                .unwrap();
+        }
+        let end =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_text(&mut socket))
+                .await
+                .unwrap();
+        assert!(end.is_none());
+        assert_eq!(web.get("session").await.status(), StatusCode::UNAUTHORIZED);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn web_ai_keys_are_origin_bound_and_saved_together() {
+    use eddy_core::{AiRole, Platform};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Browser").await;
+    let other = MockServer::start().await;
+    let mut draft = json!({
+        "translation_provider":{"base_url":"https://example.org/v1","model":"mock","max_concurrency":2},
+        "summary_provider":{"base_url":"https://example.org/v1","model":"mock","max_concurrency":5},
+        "target_language":"English", "share_translation_key":false
+    });
+    let mut initial = draft.clone();
+    initial["translation_key"] = json!("first");
+    initial["summary_key"] = json!("second");
+    web.post_json("ai/settings", initial).await;
+    let keys = || {
+        [AiRole::Translation, AiRole::Summary]
+            .map(|role| server.state.secrets.secret_get(role.secret_key()).unwrap())
+    };
+    let previous = keys();
+    assert!(previous[0] != previous[1]);
+    draft["glossary"] = json!("custom spelling");
+    let saved = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(saved["share_translation_key"], false);
+    assert_eq!(saved["settings"]["summary_provider"]["max_concurrency"], 5);
+    assert!(keys() == previous);
+    let mut invalid = draft.clone();
+    invalid["translation_key"] = json!("replacement");
+    invalid["summary_key"] = json!("");
+    invalid["summary_provider"]["base_url"] = json!("bad URL");
+    assert_eq!(
+        web.post("ai/settings", invalid).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(keys() == previous);
+    let mut provider = draft["summary_provider"].clone();
+    provider["base_url"] = json!(other.uri());
+    for (role, share) in [
+        ("translation", false),
+        ("summary", false),
+        ("summary", true),
+    ] {
+        let test = json!({"role":role,"provider":provider,"language":"English","share_translation_key":share});
+        assert_eq!(
+            web.post("ai/test", test).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+    draft["share_translation_key"] = json!(true);
+    draft["summary_provider"] = provider;
+    assert_eq!(
+        web.post("ai/settings", draft.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(keys() == previous);
+    draft["summary_provider"] = draft["translation_provider"].clone();
+    let saved = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(saved["share_translation_key"], true);
+    assert!(keys()[0] == keys()[1]);
+    draft["summary_provider"]["html"] = json!("unexpected");
+    assert_eq!(
+        web.post("ai/settings", draft).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for cmd in [
+        json!({"cmd":"hello"}),
+        json!({"cmd":"status"}),
+        json!({"cmd":"sync","args":{"history":true}}),
+    ] {
+        assert_eq!(web.post("rpc", cmd).await.status(), StatusCode::BAD_REQUEST);
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_full_text_rules_apply_to_reader_opens_only() {
     let (fresh, state) = stateful_freshrss().await;

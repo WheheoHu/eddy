@@ -944,8 +944,58 @@ impl AppState {
     }
 }
 
-pub(crate) async fn live(mut socket: WebSocket, s: Arc<AppState>, device: String) {
+pub const REVOCATION_EPOCH: &str = "server.revocation_epoch";
+
+pub(crate) async fn live(socket: WebSocket, s: Arc<AppState>, device: String) {
     let mut gone = s.revoked.subscribe();
+    let paired = || {
+        s.store
+            .devices()
+            .is_ok_and(|devices| devices.iter().any(|d| d.id == device))
+    };
+    let Ok(mut epoch) = s.store.meta_get(REVOCATION_EPOCH) else {
+        return;
+    };
+    // Subscribe first, then close the gap between authentication and upgrade.
+    if !paired() {
+        return;
+    }
+    // Race the entire socket loop, including blocked sends, against revocation.
+    let revoked = async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut checked = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                event = gone.recv() => match event {
+                    Ok(id) if id == device => break,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                },
+                _ = poll.tick() => {
+                    let Ok(next) = s.store.meta_get(REVOCATION_EPOCH) else { break };
+                    // Also detect direct deletion or a CLI exit before writing the epoch.
+                    if next == epoch && checked.elapsed() < Duration::from_millis(500) {
+                        continue;
+                    }
+                    epoch = next;
+                }
+            }
+            if !paired() {
+                break;
+            }
+            checked = tokio::time::Instant::now();
+        }
+    };
+    tokio::select! {
+        _ = revoked => {},
+        _ = s.closing.notified() => {},
+        _ = stream_changes(socket, &s) => {},
+    }
+}
+
+async fn stream_changes(mut socket: WebSocket, s: &AppState) {
     let mut rx = s.changes.subscribe();
     let mut vrx = s.video_events.subscribe();
     if let Ok(cursor) = s.engine.server_cursor()
@@ -976,13 +1026,6 @@ pub(crate) async fn live(mut socket: WebSocket, s: Arc<AppState>, device: String
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            },
-            _ = s.closing.notified() => break,
-            // The token was only checked when the connection opened.
-            revoked = gone.recv() => match revoked {
-                Ok(id) if id == device => break,
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
             },
             incoming = socket.recv() => match incoming {
