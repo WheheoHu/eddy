@@ -72,6 +72,7 @@ struct PaneDock<Content: View>: View, Animatable {
 
 struct PaneColumnBars: ViewModifier {
     @Environment(\.paneControlsOnRail) private var onRail
+    @Environment(\.readerTrackpad) private var trackpad
     @Environment(\.paneInsets) private var insets
     let title: String
     let visible: Bool
@@ -104,7 +105,7 @@ struct PaneColumnBars: ViewModifier {
                 .padding(.leading, onRail || onSidebar == nil ? 20 : 12)
                 .padding(.trailing, 16)
                 .accessibilityHidden(!visible)
-                .padding(.top, insets.top + 6)
+                .padding(.top, (trackpad ? 0 : insets.top) + 6)
                 .padding(.bottom, isList ? 12 : 4)
             }
             // Reserve the same scroll clearance with a shared or per-column dock.

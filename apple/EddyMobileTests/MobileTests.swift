@@ -771,13 +771,84 @@ extension MobileTests {
         XCTAssertFalse(ReaderColumns(size: CGSize(width: 466, height: 562), edge: nil, division: nil, knownDuo: true).split)
     }
 
+    func testDuoHalfFoldUsesPhysicalHalvesAndKeepsFlatWidths() {
+        // The window excludes the 84 pt rail on the trailing half.
+        let size = CGSize(width: 867, height: 669)
+        let fold = CGRect(x: 455.5, y: 0, width: 40, height: 669)
+        let folded = ReaderColumns(size: size, edge: .trailing, division: fold, preferred: 386)
+        XCTAssertTrue(folded.locked)
+        XCTAssertNil(folded.horizontalFold)
+        XCTAssertEqual(folded.listWidth, fold.minX)
+        XCTAssertEqual(folded.clampedSidebarWidth(349), fold.minX)
+        XCTAssertEqual(folded.listWidth + folded.gap, fold.maxX)
+        let flat = ReaderColumns(size: size, edge: .trailing, division: nil, hasInactiveDivision: true, preferred: 386)
+        XCTAssertFalse(flat.locked)
+        XCTAssertEqual(flat.listWidth, 386)
+        XCTAssertEqual(flat.clampedSidebarWidth(349), 349)
+        let portrait = CGSize(width: 669, height: 951)
+        XCTAssertFalse(ReaderColumns(size: portrait, edge: nil, division: fold).locked)
+        let across = CGRect(x: 0, y: 455.5, width: 669, height: 40)
+        XCTAssertNil(ReaderColumns(size: size, edge: nil, division: across).horizontalFold)
+        let columns = ReaderColumns(size: portrait, edge: nil, division: across)
+        XCTAssertEqual(columns.horizontalFold, across)
+        XCTAssertFalse(columns.split)
+        let pad = DuoPadLayout(fold: columns.horizontalFold, size: portrait, fraction: 0.5)
+        XCTAssertEqual(pad?.top, across.minY)
+        XCTAssertEqual(pad?.bottom, across.minY)
+        XCTAssertEqual(pad?.list, portrait.width / 2)
+        XCTAssertEqual(pad?.resized(-400), 230)
+        XCTAssertEqual(pad?.resized(400), portrait.width - 270)
+        XCTAssertNil(DuoPadLayout(fold: nil, size: portrait, fraction: 0.5))
+    }
+
+    @MainActor
+    func testDuoPortraitFoldRestoresOnlyStaleTextInsets() {
+        let text = UITextView(usingTextLayoutManager: true)
+        text.frame = CGRect(x: 0, y: 0, width: 669, height: 455)
+        text.textContainerInset = UIEdgeInsets(top: 142, left: 20, bottom: 162, right: 20)
+        text.contentSize.height = 2073
+        text.contentOffset.y = 760
+        let before = ArticleTextView.Coordinator.Viewport(text)
+        text.textContainerInset = UIEdgeInsets(top: 92, left: 20, bottom: 10, right: 20)
+        text.contentSize.height = 2073
+        text.contentOffset.y = 724
+        before.restore(in: text)
+        XCTAssertEqual(text.contentOffset.y, 760)
+        XCTAssertEqual(text.contentSize.height, 1871)
+        text.contentSize.height = 1900
+        before.restore(in: text)
+        XCTAssertEqual(text.contentSize.height, 1900)
+    }
+
+    @MainActor
+    func testDuoTrackpadStaysWithinVisibleContent() {
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        scroll.contentSize = CGSize(width: 500, height: 1200)
+        scroll.contentInset = UIEdgeInsets(top: 30, left: 0, bottom: 10, right: 0)
+        scroll.contentOffset = CGPoint(x: 70, y: 0)
+        let driver = DuoScrollDriver()
+        driver.move(-500, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: -30))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 0)
+        driver.seek(0.5, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: 390))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 0.5)
+        driver.move(900, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: 810))
+        XCTAssertFalse(driver.move(20, in: scroll))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 1)
+        scroll.contentSize.height = 100
+        driver.seek(0.5, in: scroll)
+        XCTAssertEqual(scroll.contentOffset.y, -30)
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 1)
+    }
+
     func testDuoListWidthAndLayerTravel() {
         let size = CGSize(width: 951, height: 669)
-        let division = CGRect(x: 470, y: 0, width: 11, height: 669)
         func columns(_ width: CGFloat) -> ReaderColumns {
-            ReaderColumns(size: size, edge: .trailing, division: division, preferred: width)
+            ReaderColumns(size: size, edge: .trailing, division: nil, preferred: width)
         }
-        XCTAssertEqual(columns(0).previewWidth(translation: -60, canRead: true), 410)
+        XCTAssertEqual(columns(470).previewWidth(translation: -60, canRead: true), 410)
         XCTAssertEqual(columns(410).listWidth, 410)
         XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: false), 280)
         XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: true), 110)

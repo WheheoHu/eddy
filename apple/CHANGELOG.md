@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Drag the iPhone Duo divider to preview a new list width with both panes blurred. Release to reflow the text, or drag past the minimum width and release for full-screen reading. Reopening the list restores its previous width.
 - On iPhone Duo, list controls move below the status icons when the sidebar and list fill the screen. On the cover display, the same controls switch between the list, sidebar and reader as you swipe.
 - On an unfolded iPhone Duo in landscape, the sidebar gives its bottom controls more room. Drag the divider between the sidebar and the list to resize them. Eddy remembers this width separately from the article list width.
+- Half-fold iPhone Duo in landscape to put each open pane on its own side of the hinge. Unfold to restore your preferred list and sidebar widths. Focused reading stays full screen.
+- Half-fold iPhone Duo in portrait to read above the hinge. Below it, choose an article or chapter, resize the list, or use the trackpad to scroll, switch articles with a two-finger swipe, and adjust your position in text, PDFs and web pages.
 - On iOS, open web pages in Eddy with reader mode, Local translation and summaries, URL saving and a Safari shortcut. Clear website data or allow local capture to use a specific site's login.
 - Choose Local or Server separately for translations and summaries. Each Mac, iPhone and iPad keeps its provider settings. Live pages use Local.
 - Tap Translate to start, stop, continue or return to the original. Hold the button or right-click on Mac for bilingual or translation-only reading. Eddy remembers your choices per article version on this device.

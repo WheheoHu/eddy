@@ -10,13 +10,191 @@ final class MobileNavigationTests: XCTestCase {
     }
 
     #if compiler(>=6.4) && targetEnvironment(simulator)
-    private func launchReader() -> XCUIApplication {
+    private func launchReader(withPDF: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
         app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        if withPDF { app.launchEnvironment["EDDY_TEST_READER_PDF"] = "1" }
         app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
         app.launch()
         return app
+    }
+
+    func testDuoHalfFold() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let focus = app.buttons["Focus"].firstMatch
+        XCTAssertTrue(focus.waitForExistence(timeout: 15))
+        let divider = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        let sources = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        func adjust(_ grip: XCUIElement, by distance: CGFloat) {
+            let start = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.15, thenDragTo: start.withOffset(CGVector(dx: distance, dy: 0)))
+        }
+        adjust(divider, by: 46)
+        let width = divider.frame.midX
+        sidebar.tap()
+        XCTAssertTrue(sources.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        adjust(sources, by: 62)
+        let sideWidth = sources.frame.midX
+        hinge.angle = .pi / 2
+        XCTAssertTrue(sources.waitForNonExistence(timeout: 5))
+        let settings = app.buttons["Settings"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 4)
+        capture("HalfSources")
+        XCTAssertTrue(settings)
+        hinge.angle = .pi
+        XCTAssertTrue(sources.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(sources.frame.midX, sideWidth, accuracy: 2)
+        sidebar.tap()
+        XCTAssertTrue(divider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(divider.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(focus.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        capture("HalfLandscape")
+        hinge.angle = .pi
+        XCTAssertTrue(divider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(divider.frame.midX, width, accuracy: 2)
+        focus.tap()
+        let show = app.buttons["Show list"].firstMatch
+        XCTAssertTrue(show.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(show.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        show.tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        device.orientation = .landscapeLeft
+        XCTAssertTrue(app.descendants(matching: .any)["Duo.trackpad"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testDuoHalfFoldTrackpad() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = launchReader()
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        let grip = app.descendants(matching: .any)["Duo.padDivider"].firstMatch
+        let slider = app.sliders["Duo.scrubber"].firstMatch
+        let progress = app.descendants(matching: .any)["Duo.progress"].firstMatch
+        XCTAssertTrue(pad.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        XCTAssertTrue(slider.exists)
+        XCTAssertGreaterThan(pad.frame.minY, app.frame.midY)
+        XCTAssertGreaterThan(app.buttons["Summary"].firstMatch.frame.minY, app.frame.midY)
+        capture("HalfPortrait")
+        func scroll() {
+            let start = pad.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82))
+            let end = pad.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pad.tap()
+        }
+        let initial = slider.normalizedSliderPosition
+        scroll()
+        XCTAssertGreaterThan(slider.normalizedSliderPosition, initial)
+        slider.adjust(toNormalizedSliderPosition: 0)
+        XCTAssertEqual(slider.normalizedSliderPosition, 0, accuracy: 0.02)
+        // XCTest drags the thumb approximately. Compare the reported
+        // percentage to the actual slider position after the drag.
+        slider.adjust(toNormalizedSliderPosition: 0.5)
+        let saved = slider.normalizedSliderPosition
+        XCTAssertTrue((0.35...0.65).contains(saved))
+        XCTAssertEqual(progress.value as? String, Double(saved).formatted(.percent.precision(.fractionLength(0))))
+        progress.press(forDuration: 0.8)
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        capture("HalfConfirm")
+        pad.tap()
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        let x = grip.frame.midX
+        let middle = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let distance: CGFloat = x < app.frame.midX ? 50 : -50
+        middle.press(forDuration: 0.15, thenDragTo: middle.withOffset(CGVector(dx: distance, dy: 0)))
+        XCTAssertEqual(grip.frame.midX, x + distance, accuracy: 5)
+        let resized = grip.frame.midX
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.02)
+        app.buttons["More actions"].firstMatch.tap()
+        app.buttons["Open in Eddy"].firstMatch.tap()
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.staticTexts["Site navigation"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(close.frame.minY, app.frame.midY)
+        let webStart = slider.normalizedSliderPosition
+        scroll()
+        XCTAssertGreaterThan(slider.normalizedSliderPosition, webStart)
+        capture("HalfWeb")
+        close.tap()
+        XCTAssertTrue(app.buttons["Summary"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.02)
+        hinge.angle = .pi
+        XCTAssertTrue(pad.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Reader.progress"].firstMatch.waitForExistence(timeout: 5))
+        capture("FlatPortrait")
+        hinge.angle = .pi / 2
+        XCTAssertTrue(grip.waitForExistence(timeout: 5))
+        XCTAssertEqual(grip.frame.midX, resized, accuracy: 2)
+        capture("HalfRestored")
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.05)
+    }
+
+    func testDuoHalfFoldPDF() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = launchReader(withPDF: true)
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        let slider = app.sliders["Duo.scrubber"].firstMatch
+        let notes = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Field Notes'")).firstMatch
+        XCTAssertTrue(pad.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        XCTAssertTrue(notes.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertLessThan(notes.frame.midX, app.frame.midX)
+        XCTAssertGreaterThan(notes.frame.minY, app.frame.midY)
+        capture("HalfList")
+        notes.tap()
+        let position = app.descendants(matching: .any)["Duo.progress"].firstMatch
+        let loaded = expectation(for: NSPredicate(format: "value == '1 / 4'"), evaluatedWith: position)
+        wait(for: [loaded], timeout: 5)
+        for _ in 0..<3 where position.value as? String == "1 / 4" {
+            pad.swipeUp(velocity: .fast)
+        }
+        capture("PDFScroll")
+        let scrolled = expectation(for: NSPredicate(format: "value != '1 / 4'"), evaluatedWith: position)
+        wait(for: [scrolled], timeout: 5)
+        pad.tap()
+        slider.adjust(toNormalizedSliderPosition: 0.7)
+        XCTAssertEqual(position.value as? String, "3 / 4")
+        capture("HalfPDF")
+        hinge.angle = .pi
+        XCTAssertTrue(pad.waitForNonExistence(timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(pad.waitForExistence(timeout: 5))
+        XCTAssertEqual(position.value as? String, "3 / 4")
+        let article = app.buttons.matching(NSPredicate(format: "label CONTAINS 'A quiet walk'")).firstMatch
+        article.tap()
+        XCTAssertTrue(app.buttons["Summary"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(pad.isHittable)
+        XCTAssertEqual(slider.normalizedSliderPosition, 0, accuracy: 0.01)
     }
 
     func testDuoReaderInteractions() throws {

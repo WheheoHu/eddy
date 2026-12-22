@@ -49,6 +49,7 @@ struct ArticleTextView: UIViewRepresentable {
     let target: ReadingTarget?
     var findRequest = 0
     let visible: Bool
+    let trackpad: Bool
     let width: CGFloat
     let insets: UIEdgeInsets
     let previous: ItemView?
@@ -136,6 +137,10 @@ struct ArticleTextView: UIViewRepresentable {
         let jump = coordinator.lastTarget != target?.token
         let resize = old.width != width || text.textContainerInset != insets
         guard rebuild || jump || resize else { return }
+        // Half-folding in portrait changes only the usable height and the
+        // controls' insets. Keep the exact offset within the first line.
+        let heightOnly = old.trackpad != trackpad && old.width == width && !rebuild && !jump
+        let viewport = heightOnly ? Coordinator.Viewport(text) : nil
         let anchor = jump ? target : coordinator.pendingAnchor ?? (resize ? coordinator.stableAnchor : nil) ?? coordinator.position()
         coordinator.lastTarget = target?.token
         if resize { text.textContainerInset = insets }
@@ -148,7 +153,7 @@ struct ArticleTextView: UIViewRepresentable {
                 text.attributedText = article.text
             }
         }
-        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: old.width != width)
+        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: old.width != width, viewport: viewport)
     }
 
     @MainActor
@@ -253,7 +258,31 @@ struct ArticleTextView: UIViewRepresentable {
             return article.anchor(at: view.offset(from: view.beginningOfDocument, to: position))
         }
 
-        func restore(_ target: ReadingTarget?, userJump: Bool, reflow: Bool) {
+        struct Viewport {
+            let offset: CGFloat
+            let height: CGFloat
+            let clearance: CGFloat
+
+            @MainActor init(_ view: UITextView) {
+                offset = view.contentOffset.y
+                height = view.contentSize.height
+                clearance = view.textContainerInset.top + view.textContainerInset.bottom
+            }
+
+            @MainActor func restore(in view: UITextView) {
+                // TextKit can retain the previous content height after the
+                // insets shrink, until the next scroll. Only correct stale
+                // bounds when no text or line widths have changed.
+                let current = view.textContainerInset.top + view.textContainerInset.bottom
+                if view.contentSize.height == height, current != clearance, height > clearance {
+                    view.contentSize.height = height - clearance + current
+                }
+                let limit = max(0, view.contentSize.height - view.bounds.height)
+                view.setContentOffset(CGPoint(x: 0, y: min(max(0, offset), limit)), animated: false)
+            }
+        }
+
+        func restore(_ target: ReadingTarget?, userJump: Bool, reflow: Bool, viewport: Viewport?) {
             positioning = true
             pendingAnchor = target
             layoutRevision += 1
@@ -261,7 +290,9 @@ struct ArticleTextView: UIViewRepresentable {
             textView?.afterLayout = { [weak self] in
                 guard let self, self.layoutRevision == revision, let view = self.textView else { return }
                 view.layoutIfNeeded()
-                if let target, let location = self.article?.location(of: target) {
+                if let viewport {
+                    viewport.restore(in: view)
+                } else if let target, let location = self.article?.location(of: target) {
                     self.scroll(view, to: location)
                     // TextKit can adjust estimated fragment heights again after
                     // a width change. Verify once after the new viewport settles.
@@ -330,7 +361,8 @@ struct ArticleTextView: UIViewRepresentable {
             owner.session.updateViewport(offset: view.contentOffset.y, limit: view.contentSize.height - view.bounds.height)
         }
 
-        private func report(_ view: UITextView) {
+        // Trackpad-driven changes don't set isDragging or isDecelerating.
+        func report(_ view: UITextView) {
             guard owner.visible, !positioning, view.window != nil, view.bounds.height > 80, view.contentSize.height > 0,
                   let first = article?.blocks.first else { return }
             measure()

@@ -181,6 +181,7 @@ struct InAppBrowser: View {
     @Environment(\.readerFocus) private var focus
     @Environment(\.readerPalette) private var palette
     @Environment(\.paneInsets) private var insets
+    @Environment(\.readerTrackpad) private var trackpad
     @Environment(\.colorScheme) private var scheme
     @AppStorage("reader.translationMode") private var preferred = "Bilingual"
     @State private var page: BrowserPage
@@ -203,7 +204,9 @@ struct InAppBrowser: View {
     }
 
     private var mode: ReadingLanguage { preferred == "Translation" ? .translation : .bilingual }
+    private var pad: Bool { closePage != nil && trackpad }
     private var vertical: Bool { closePage != nil && readerBar != nil }
+    private var separateControls: Bool { vertical || pad }
     private func close() {
         if let closePage { closePage() } else { dismiss() }
     }
@@ -215,19 +218,19 @@ struct InAppBrowser: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                if !vertical { backButton }
+                if !separateControls { backButton }
                 Text(page.url.host ?? "Website").font(.caption).lineLimit(1)
                 Spacer()
                 if page.busy || page.summarizing || saving { ProgressView() }
-                if !vertical {
+                if !separateControls {
                     readerButton
                     translateButton
                     menu
                     closeButton
                 }
             }.labelStyle(.iconOnly)
-                .padding(.horizontal, vertical ? 16 : 0)
-                .padding(.vertical, vertical ? 8 : 0)
+                .padding(.horizontal, separateControls ? 16 : 0)
+                .padding(.vertical, separateControls ? 8 : 0)
             if let message = page.message {
                 HStack {
                     Text(message).font(.footnote)
@@ -252,7 +255,7 @@ struct InAppBrowser: View {
                 })
         }
         .padding(.top, closePage == nil ? 0 : insets.top)
-        .padding(.bottom, closePage == nil ? 0 : insets.bottom)
+        .padding(.bottom, closePage == nil || pad ? 0 : insets.bottom)
         .preference(key: ReaderBarContent.self, value: barContent)
         .accessibilityAction(.escape, back)
         .onAppear { page.open() }
@@ -293,7 +296,21 @@ struct InAppBrowser: View {
     }
 
     private var barContent: AnyView? {
-        guard visible, vertical, let readerBar else { return nil }
+        guard visible else { return nil }
+        if pad {
+            return AnyView(HStack(spacing: 0) {
+                backButton
+                Spacer(minLength: 0)
+                readerButton
+                Spacer(minLength: 0)
+                translateButton
+                Spacer(minLength: 0)
+                menu
+                Spacer(minLength: 0)
+                closeButton
+            })
+        }
+        guard vertical, let readerBar else { return nil }
         let height = max(0, readerBar.frame.height - 8)
         return AnyView(ScrollView(.vertical) {
             VStack(spacing: 6) {

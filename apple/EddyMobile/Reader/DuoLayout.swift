@@ -8,6 +8,7 @@ extension EnvironmentValues {
     @Entry var paneControlsOnRail = false
     @Entry var readerBarPinned = false
     @Entry var readerInlineBrowser = false
+    @Entry var readerTrackpad = false
 }
 
 /// A window-relative bar slot. The safe area has already excluded its width.
@@ -98,17 +99,26 @@ struct ReaderColumns {
     let listWidth: CGFloat
     let gap: CGFloat
     let range: ClosedRange<CGFloat>
+    let locked: Bool
+    let horizontalFold: CGRect?
 
     init(size: CGSize, edge: Edge?, division: CGRect?, hasInactiveDivision: Bool = false,
          preferred: CGFloat = 0, knownDuo: Bool = false) {
-        let divider = division.flatMap { $0.height > $0.width ? $0 : nil }
+        // Ignore a stale rectangle from the preceding orientation during rotation.
+        let divider = division.flatMap {
+            $0.height > $0.width && $0.minX > 0 && $0.maxX < size.width && size.width > size.height ? $0 : nil
+        }
+        horizontalFold = division.flatMap {
+            $0.width > $0.height && $0.minY > 0 && $0.maxY < size.height && size.height > size.width ? $0 : nil
+        }
         duo = knownDuo || edge != nil || division != nil || hasInactiveDivision
         split = (knownDuo || edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
+        locked = divider != nil && split
         gap = max(1, divider?.width ?? 0)
         range = 280...max(280, size.width - gap - 380)
-        let initial = preferred > 0 ? preferred : divider?.minX ?? size.width * 0.35
+        let initial = preferred > 0 ? preferred : size.width * 0.35
         width = size.width
-        listWidth = min(range.upperBound, max(range.lowerBound, initial))
+        listWidth = divider?.minX ?? min(range.upperBound, max(range.lowerBound, initial))
     }
 
     // Only the preview can shrink below the normal minimum. Keep the last
@@ -120,7 +130,7 @@ struct ReaderColumns {
     // At 320 pt the two buttons leave 176 pt for the three mode segments.
     // Keep at least the normal list minimum on the other side of the grip.
     func clampedSidebarWidth(_ proposed: CGFloat) -> CGFloat {
-        max(320, min(proposed, width - range.lowerBound))
+        locked ? listWidth : max(320, min(proposed, width - range.lowerBound))
     }
 
     func expandedListWidth(sidebar: CGFloat, progress: CGFloat) -> CGFloat {
@@ -135,12 +145,39 @@ struct ReaderColumns {
             // A flat display can still have a fold. Only an active division
             // should reserve space or determine the default list width.
             let divisions = geo.reservedRegions(kind: .division, options: .includeInactive)
-            division = divisions.first(where: { $0.isActive })?.frame
+            // The panes extend behind the status area, but the proxy's
+            // reserved regions start inside it.
+            division = divisions.first(where: { $0.isActive })?.frame.offsetBy(dx: 0, dy: geo.safeAreaInsets.top)
             hasInactiveDivision = division == nil && !divisions.isEmpty
         }
         #endif
-        self.init(size: geo.size, edge: edge, division: division, hasInactiveDivision: hasInactiveDivision,
+        let size = CGSize(width: geo.size.width, height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
+        self.init(size: size, edge: edge, division: division, hasInactiveDivision: hasInactiveDivision,
                   preferred: preferred, knownDuo: knownDuo)
+    }
+}
+
+struct DuoPadLayout {
+    let top: CGFloat
+    let bottom: CGFloat
+    let width: CGFloat
+    let list: CGFloat
+
+    init?(fold: CGRect?, size: CGSize, fraction: Double) {
+        guard let fold, size.width >= 520, fold.minY >= 160, size.height - fold.maxY >= 180 else { return nil }
+        top = fold.minY
+        bottom = size.height - fold.maxY
+        width = size.width
+        list = Self.clamp(size.width * fraction, width: size.width)
+    }
+
+    func resized(_ distance: CGFloat) -> CGFloat {
+        Self.clamp(list + distance, width: width)
+    }
+
+    private static func clamp(_ value: CGFloat, width: CGFloat) -> CGFloat {
+        // Keep room for five touch targets in the browser and a readable title.
+        min(width - 270, max(230, value))
     }
 }
 
@@ -234,6 +271,34 @@ struct DuoDivider: View {
     let columns: ReaderColumns
     let track: PaneTrack
     let commit: (CGFloat) -> Void
+
+    var body: some View {
+        let sidebar = track.place == .sidebar
+        let active = track.place != .reader
+        let travel = abs(track.offset - (sidebar ? track.sidebar : 0))
+        DuoResizeGrip(leadingWidth: sidebar ? track.sidebar : columns.listWidth,
+                      gap: sidebar ? 0 : columns.gap,
+                      label: sidebar ? "Sidebar width" : "Article list width",
+                      identifier: sidebar ? "Duo.sidebarDivider" : "Duo.divider",
+                      collapseBelow: sidebar ? 0 : columns.range.lowerBound,
+                      width: { delta in
+            if sidebar { return columns.clampedSidebarWidth(track.sidebar + delta) }
+            return columns.previewWidth(translation: delta, canRead: track.canRead)
+        }, commit: commit)
+        .opacity(max(0, 1 - travel / 32))
+        .allowsHitTesting(active)
+        .accessibilityHidden(!active)
+    }
+}
+
+struct DuoResizeGrip: View {
+    let leadingWidth: CGFloat
+    let gap: CGFloat
+    let label: LocalizedStringKey
+    let identifier: String
+    var collapseBelow: CGFloat = 0
+    let width: (CGFloat) -> CGFloat
+    let commit: (CGFloat) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Preview {
@@ -243,20 +308,9 @@ struct DuoDivider: View {
     @State private var source = DuoCapture.Source()
     @GestureState private var preview: Preview?
 
-    private var sidebar: Bool { track.place == .sidebar }
-    private var leadingWidth: CGFloat { sidebar ? track.sidebar : columns.listWidth }
-    private var gap: CGFloat { sidebar ? 0 : columns.gap }
-
-    private func width(_ delta: CGFloat) -> CGFloat {
-        if sidebar { return columns.clampedSidebarWidth(track.sidebar + delta) }
-        return columns.previewWidth(translation: delta, canRead: track.canRead)
-    }
-
     var body: some View {
         let current = preview?.width ?? leadingWidth
-        let fullScreen = !sidebar && current < columns.range.lowerBound
-        let active = track.place != .reader
-        let travel = abs(track.offset - (sidebar ? track.sidebar : 0))
+        let fullScreen = current < collapseBelow
         GeometryReader { geo in
             if let preview {
                 HStack(spacing: gap) {
@@ -264,8 +318,8 @@ struct DuoDivider: View {
                         Image(uiImage: left).resizable().frame(width: current)
                         Image(uiImage: right).resizable()
                     } else {
-                        (sidebar ? Theme.side : Theme.list).frame(width: current)
-                        sidebar ? Theme.list : Theme.page
+                        Theme.list.frame(width: current)
+                        Theme.page
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -290,8 +344,8 @@ struct DuoDivider: View {
                 }
                 .onEnded { commit(width($0.translation.width)) })
             .accessibilityElement()
-            .accessibilityLabel(sidebar ? "Sidebar width" : "Article list width")
-            .accessibilityIdentifier(sidebar ? "Duo.sidebarDivider" : "Duo.divider")
+            .accessibilityLabel(label)
+            .accessibilityIdentifier(identifier)
             .accessibilityValue("\(Int(current))")
             .accessibilityAdjustableAction { direction in
                 commit(width(direction == .increment ? 24 : -24))
@@ -299,9 +353,6 @@ struct DuoDivider: View {
             .position(x: current + gap / 2, y: geo.size.height / 2)
         }
         .background(DuoCapture(source: source).allowsHitTesting(false))
-        .opacity(max(0, 1 - travel / 32))
-        .allowsHitTesting(active)
-        .accessibilityHidden(!active)
     }
 }
 

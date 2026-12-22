@@ -23,6 +23,21 @@ enum ReaderFixture {
         guard let id = try engine.savedItemForUrl(url: url), let item = try engine.item(id: id) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        if ProcessInfo.processInfo.environment["EDDY_TEST_READER_PDF"] == "1" {
+            let file = spool.deletingLastPathComponent().appendingPathComponent("Field Notes.pdf")
+            let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 320, height: 480))
+            try renderer.writePDF(to: file) { context in
+                for page in 1...4 {
+                    context.beginPage()
+                    ("Field notes, page \(page)" as NSString).draw(at: CGPoint(x: 24, y: 36),
+                                                                  withAttributes: [.font: UIFont.systemFont(ofSize: 16)])
+                }
+            }
+            let pdf = try await engine.importFile(path: file.path)
+            if let notes = try engine.item(id: pdf.itemId) {
+                return MobileReading(item: item, contents: [notes, item])
+            }
+        }
         return MobileReading(item: item, contents: [item])
     }
 }

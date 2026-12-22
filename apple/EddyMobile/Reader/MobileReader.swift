@@ -91,6 +91,7 @@ private struct OpenReader: View {
     @Environment(\.readerFocus) private var focus
     @Environment(\.readerBarPinned) private var pinned
     @Environment(\.readerInlineBrowser) private var inlineBrowser
+    @Environment(\.readerTrackpad) private var trackpad
     @State private var page: (browser: BrowserPage, articleSize: CGSize)?
     @State private var browserSheet: BrowserLink?
     @State private var session: ReadingSession
@@ -119,7 +120,7 @@ private struct OpenReader: View {
 
     private func setExpanded(_ show: Bool) {
         if completion != .idle { completion = .idle }
-        if !pinned && !voiceOver && expanded != show { withAnimation(animation) { expanded = show } }
+        if !trackpad && !pinned && !voiceOver && expanded != show { withAnimation(animation) { expanded = show } }
     }
 
     private func toggleControls() {
@@ -127,7 +128,7 @@ private struct OpenReader: View {
             completion = .idle
             return
         }
-        withAnimation(animation) { expanded.toggle() }
+        if !trackpad { withAnimation(animation) { expanded.toggle() } }
     }
 
     private func askToFinish() {
@@ -208,7 +209,7 @@ private struct OpenReader: View {
                 // Restore the article at its final width when the browser closes.
                 pages(size: page?.articleSize ?? geo.size)
                     .frame(width: geo.size.width, height: geo.size.height)
-                if input.visible && session.hasText && !session.showsPDF {
+                if input.visible && session.hasText && !session.showsPDF && (!trackpad || session.pull != nil) {
                     ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
                         .opacity(turn == nil || arrived ? 1 : 0)
                         .allowsHitTesting(false)
@@ -225,11 +226,11 @@ private struct OpenReader: View {
                         }
                         .padding(10)
                         .background(Color(uiColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(.top, insets.top + Theme.paneControlSize + 12)
+                        .padding(.top, insets.top + (trackpad ? 0 : Theme.paneControlSize) + 12)
                         Spacer()
                     }
                 }
-                if readerBar == nil {
+                if readerBar == nil && !trackpad {
                     controls(width: geo.size.width)
                         .foregroundStyle(palette.text)
                         .tint(palette.tint)
@@ -255,6 +256,22 @@ private struct OpenReader: View {
                 InAppBrowser(page: page.browser, visible: input.visible) { self.page = nil }
                     .background(Color(uiColor: palette.page))
             }
+        }
+        .transformPreference(ReaderBarContent.self) { buttons in
+            // Use the active surface's own actions, including the browser's.
+            guard trackpad, input.visible, let actions = buttons else { return }
+            buttons = AnyView(DuoTrackpad(session: session, web: page?.browser,
+                                          viewport: { motion.viewport }, actions: actions,
+                                          turn: { forward in
+                                              if let item = forward ? next : previous { navigate(item.id) }
+                                          },
+                                          confirming: completion == .confirming, checked: completion == .checked,
+                                          hold: askToFinish, confirm: finishReading, cancel: { completion = .idle })
+                .id(input.item.id))
+        }
+        .onChange(of: trackpad) {
+            completion = .idle
+            expanded = true
         }
         .onChange(of: pinned) { if pinned { expanded = true } }
         .onChange(of: readerBar) { completion = .idle }
@@ -341,8 +358,8 @@ private struct OpenReader: View {
     }
 
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
-        let top = insets.top + (readerBar == nil ? Theme.paneControlSize : 0) + 10
-        let bottom = insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
+        let top = insets.top + (readerBar == nil && !trackpad ? Theme.paneControlSize : 0) + 10
+        let bottom = trackpad ? 10 : insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
         if session.loading || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
@@ -351,11 +368,12 @@ private struct OpenReader: View {
                        onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
         } else if let doc = session.document, !doc.blocks.isEmpty {
             let edge = max(20, (width - 680) / 2)
-            let clearance: CGFloat = next == nil ? 48 : 0
+            let clearance: CGFloat = next == nil && !trackpad ? 48 : 0
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
                                         translationRevision: session.translationRevision, palette: palette, thread: session.thread)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
-                            target: session.textTarget, findRequest: session.findRequest, visible: input.visible && page == nil, width: width,
+                            target: session.textTarget, findRequest: session.findRequest, visible: input.visible && page == nil,
+                            trackpad: trackpad, width: width,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
@@ -396,8 +414,10 @@ private struct OpenReader: View {
 
     private func more(_ layout: ReaderDockLayout) -> some View {
         Menu {
-            if readerBar != nil {
-                if hasContents { Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents } }
+            if (readerBar != nil || trackpad) && hasContents {
+                Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents }
+            }
+            if readerBar != nil && !trackpad {
                 Button(session.starred ? "Unstar" : "Star", systemImage: "star") { Task { await session.toggleStar() } }
             }
             Button("Tags", systemImage: "tag") { sheet = .tags }
@@ -412,14 +432,14 @@ private struct OpenReader: View {
                     }
                 }
             }
-            if !layout.translate && session.hasText && !session.switching {
+            if !trackpad && !layout.translate && session.hasText && !session.switching {
                 if session.canTranslate {
                     Menu("Translate", systemImage: "translate") { languageMenu }
                 } else {
                     Button("Translate", systemImage: "translate") { setup = MobileAIPage(id: .translation) }
                 }
             }
-            if !layout.summary && !session.switching && (session.hasText || session.summary != nil) {
+            if !trackpad && !layout.summary && !session.switching && (session.hasText || session.summary != nil) {
                 Button("Summary", systemImage: "sparkles", action: showSummaryPanel)
             }
             if !session.showsPDF && session.hasText { styleButton }
@@ -456,12 +476,56 @@ private struct OpenReader: View {
     }
 
     private var barContent: AnyView? {
-        guard input.visible, page == nil, let readerBar else { return nil }
+        guard input.visible, page == nil else { return nil }
+        if trackpad { return AnyView(padActions) }
+        guard let readerBar else { return nil }
         return AnyView(verticalControls(height: readerBar.frame.height)
             .environment(\.readerPalette, palette)
             .environment(\.colorScheme, scheme)
             .foregroundStyle(palette.text)
             .tint(palette.tint))
+    }
+
+    private var translationButton: some View {
+        let original = session.language == .original || session.showsPDF
+        return Button(session.translating ? "Stop Translation" : "Translate",
+               systemImage: session.translating ? "stop.circle" : "translate") {
+            if session.canTranslate { session.toggleTranslation() }
+            else { setup = MobileAIPage(id: .translation) }
+        }
+        .paneButton()
+        .foregroundStyle(trackpad ? (original ? Theme.text1 : Theme.accent) : (original ? palette.text : palette.tint))
+        .contextMenu { languageMenu }
+        .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
+        .disabled(session.switching)
+    }
+
+    private var starButton: some View {
+        Button(session.starred ? "Unstar" : "Star", systemImage: session.starred ? "star.fill" : "star") {
+            Task { await session.toggleStar() }
+        }.paneButton().disabled(session.savingStar)
+    }
+
+    private var padActions: some View {
+        HStack(spacing: 0) {
+            if let back = input.back {
+                Button("Back to list", systemImage: "chevron.backward", action: back).paneButton()
+                Spacer(minLength: 0)
+            }
+            if session.hasText {
+                translationButton
+                Spacer(minLength: 0)
+            }
+            if session.hasText || session.summary != nil {
+                Button("Summary", systemImage: "sparkles", action: showSummaryPanel).paneButton()
+                    .disabled(session.switching)
+                Spacer(minLength: 0)
+            }
+            starButton
+            Spacer(minLength: 0)
+            more(ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
+                                  fullText: session.fullTextAction != nil, hasSummary: session.summary != nil))
+        }
     }
 
     private func verticalControls(height: CGFloat) -> some View {
@@ -484,24 +548,13 @@ private struct OpenReader: View {
                 }
                 Spacer(minLength: 0)
                 if session.hasText {
-                    Button(session.translating ? "Stop Translation" : "Translate",
-                           systemImage: session.translating ? "stop.circle" : "translate") {
-                        if session.canTranslate { session.toggleTranslation() }
-                        else { setup = MobileAIPage(id: .translation) }
-                    }
-                    .paneButton()
-                    .foregroundStyle(session.language == .original || session.showsPDF ? palette.text : palette.tint)
-                    .contextMenu { languageMenu }
-                    .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
-                    .disabled(session.switching)
+                    translationButton
                 }
                 if extras > 0 && session.hasText {
                     Button("Summary", systemImage: "sparkles", action: showSummaryPanel).paneButton()
                 }
                 if extras > 1 {
-                    Button(session.starred ? "Unstar" : "Star", systemImage: session.starred ? "star.fill" : "star") {
-                        Task { await session.toggleStar() }
-                    }.paneButton().disabled(session.savingStar)
+                    starButton
                 }
                 if extras > 2 && hasContents {
                     Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents }.paneButton()

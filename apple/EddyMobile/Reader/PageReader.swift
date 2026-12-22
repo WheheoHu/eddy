@@ -1,6 +1,17 @@
 import PDFKit
 import SwiftUI
 
+extension PDFView {
+    var readingScrollView: UIScrollView? {
+        var node = documentView?.superview
+        while let parent = node, parent !== self {
+            if let scroll = parent as? UIScrollView { return scroll }
+            node = parent.superview
+        }
+        return nil
+    }
+}
+
 struct PageReader: UIViewRepresentable {
     let document: PDFDocument
     let target: PageTarget?
@@ -35,8 +46,13 @@ struct PageReader: UIViewRepresentable {
         let page = context.environment.readerPalette.page
         if view.backgroundColor != page { view.backgroundColor = page }
         let coordinator = context.coordinator
+        let insetChanged = coordinator.owner.top != top || coordinator.owner.bottom != bottom
         coordinator.owner = self
         if view.document !== document { view.document = document }
+        if insetChanged, let scroll = view.readingScrollView {
+            scroll.contentInset.top = top
+            scroll.contentInset.bottom = bottom
+        }
         guard let target, coordinator.lastToken != target.token, let page = document.page(at: target.page) else { return }
         coordinator.lastToken = target.token
         coordinator.settling = true
@@ -76,22 +92,16 @@ struct PageReader: UIViewRepresentable {
 
         // Follow PDFKit's existing scroll gesture, leaving zoom and pan intact.
         func prepare(_ view: PDFView, _ page: PDFPage) {
-            var node = view.documentView?.superview
-            while let parent = node, parent !== view {
-                if let scroll = parent as? UIScrollView {
-                    if pan !== scroll.panGestureRecognizer {
-                        pan = scroll.panGestureRecognizer
-                        pan?.addTarget(self, action: #selector(moved(_:)))
-                    }
-                    scroll.contentInset.top = owner.top
-                    scroll.contentInset.bottom = owner.bottom
-                    let y = view.convert(page.bounds(for: view.displayBox), from: page).minY
-                    let offset = scroll.contentOffset.y + y - owner.top
-                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: max(-scroll.adjustedContentInset.top, offset)), animated: false)
-                    return
-                }
-                node = parent.superview
+            guard let scroll = view.readingScrollView else { return }
+            if pan !== scroll.panGestureRecognizer {
+                pan = scroll.panGestureRecognizer
+                pan?.addTarget(self, action: #selector(moved(_:)))
             }
+            scroll.contentInset.top = owner.top
+            scroll.contentInset.bottom = owner.bottom
+            let y = view.convert(page.bounds(for: view.displayBox), from: page).minY
+            let offset = scroll.contentOffset.y + y - owner.top
+            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: max(-scroll.adjustedContentInset.top, offset)), animated: false)
         }
 
         @objc func moved(_ pan: UIPanGestureRecognizer) {
