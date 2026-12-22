@@ -56,6 +56,7 @@ struct ReaderPane: View {
     @State private var pdfURL: URL?
     @State private var resumePage: PageTarget?
     @State private var lastPage: (page: Int, count: Int)?
+    @State private var readerActive = false
     @State private var loading = true
     @State private var loadError: String?
     @State private var needsUpgrade = false
@@ -77,7 +78,9 @@ struct ReaderPane: View {
     @State private var translating = false
     /// A translation was cancelled or failed part-way; it can continue.
     @State private var translationStopped = false
-    @State private var providerChanged = false
+    @State private var pauseBannerDismissed = false
+    /// nil means no confirmation is pending. false explicitly means Local.
+    private var providerChanged: Bool { pendingServer != nil }
     @State private var pendingServer: Bool?
     @State private var summaryServer: Bool?
     private var paired: Bool { model.status?.mode == .server }
@@ -93,7 +96,11 @@ struct ReaderPane: View {
     }
 
     private var manualMode: Binding<ReadingMode> {
-        Binding(get: { mode }, set: { value in
+        Binding(get: { showingWeb ? webMode : mode }, set: { value in
+            if showingWeb {
+                showWebTranslation(value)
+                return
+            }
             // Restoring another article must leave the device's default layout alone.
             if value != .original { lastTranslationMode = value }
             remember(value)
@@ -112,12 +119,13 @@ struct ReaderPane: View {
     @State private var translationRevision = 0
     /// Translates the web page in place; the reflowed text has its own.
     @State private var webTranslator: WebTranslator?
+    @State private var webMode: ReadingMode = .original
     @State private var showSummary = false
     /// Bumped to force-regenerate the current item's summary.
     @State private var summaryRegenerateToken = 0
     @State private var showType = false
     @State private var resumeNote: ResumePointView?
-    @State private var lastPosition: (block: String, offset: Int, atEnd: Bool)?
+    @State private var lastPosition: (hash: String, block: String, offset: Int, atEnd: Bool)?
     @State private var cache = ArticleCache()
     /// The item's text has yet to arrive (`ReaderMotion`).
     @State private var arriving = Arriving()
@@ -170,7 +178,11 @@ struct ReaderPane: View {
             strip
             pane
         }
-        .task(id: itemID) { await load() }
+        .task(id: itemID) {
+            guard !Task.isCancelled else { return }
+            readerActive = true
+            await load()
+        }
         .onDisappear(perform: flush)
         // Marked unread while open: where it was read to until then is
         // forgotten, so leaving doesn't put that position back. Reading on
@@ -193,11 +205,18 @@ struct ReaderPane: View {
             guard model.translationRulesSourceID == nil || model.translationRulesSourceID == item?.sourceId else { return }
             Task { await applyRules(refreshTranslation: true) }
         }
-        .onChange(of: mode) { _, new in
-            if showingWeb {
-                showWebTranslation(new)
-                return
+        .onChange(of: model.translationCacheKey) {
+            resetTranslation(preserveMode: true)
+        }
+        .onChange(of: model.summaryCacheKey) { old, new in
+            summaryByRule = false
+            summaryServer = nil
+            if old.language != new.language {
+                for index in links.indices { links[index].summary = nil }
             }
+        }
+        .onChange(of: mode) { _, new in
+            guard !showingWeb else { return }
             guard new != .original else {
                 cancelTranslation()
                 return
@@ -213,18 +232,23 @@ struct ReaderPane: View {
             }
             if !translationComplete, !translating, !translationStopped { startTranslation() }
         }
-        // The translation follows the view: the page's when the page shows,
-        // the text's when the text does.
+        // Live pages require their own explicit request. The article keeps
+        // its layout and pause state while its web page is visible.
         .onChange(of: rendererID) { old, new in
             // Lists wait for the slide between text and page to finish.
             model.holdLists(for: 0.4)
-            guard mode != .original else { return }
             if new == RendererRegistry.web.id {
-                cancelTranslation()
-                showWebTranslation(mode)
+                if translating {
+                    remember(mode)
+                    leaveTranslation()
+                    translationStopped = true
+                }
+                webMode = .original
             } else if old == RendererRegistry.web.id {
                 webTranslator?.cancel()
-                if new == RendererRegistry.article.id, !translationComplete, !translating { startTranslation() }
+                webMode = .original
+                if new == RendererRegistry.article.id, mode != .original,
+                   !translationComplete, !translating, !translationStopped { startTranslation() }
             }
         }
         // A PDF's outline names pages; the reflowed text goes to the entry's
@@ -340,8 +364,8 @@ struct ReaderPane: View {
                         // A filter can make even the first reply look like the end of a long thread.
                         let filtered = opOnly || !collapsedComments.isEmpty
                         if filtered && (atEnd || block == document.blocks.last?.id) { return }
-                        lastPosition = (block, offset, atEnd)
-                        model.recordProgress(itemID, blockID: block, offset: offset, atEnd: atEnd)
+                        lastPosition = (document.contentHash, block, offset, atEnd)
+                        model.recordProgress(itemID, hash: document.contentHash, blockID: block, offset: offset, atEnd: atEnd)
                         if translating { model.setTranslationFocus(itemID, blockID: block) }
                     },
                     onBookLink: { url in
@@ -578,11 +602,11 @@ struct ReaderPane: View {
                         ProgressView().controlSize(.small)
                         Button("Cancel") { webTranslator.cancel() }.help("Stop translating (Esc); what is translated stays")
                     }
-                } else if webTranslator.stopped, mode != .original {
+                } else if webTranslator.stopped, webMode != .original {
                     Banner(icon: "pause.circle", text: "Translation stopped") {
-                        Button("Continue") { webTranslator.show(mode) }
+                        Button("Continue") { webTranslator.show(webMode) }
                         Button("Retry") { retryTranslation() }
-                        Button { mode = .original } label: { Image(systemName: "xmark") }
+                        Button { showWebTranslation(.original) } label: { Image(systemName: "xmark") }
                     }
                 }
             } else if translating {
@@ -590,11 +614,11 @@ struct ReaderPane: View {
                     ProgressView().controlSize(.small)
                     Button("Cancel") { remember(mode); cancelTranslation() }.help("Stop translating (Esc); what is translated stays")
                 }
-            } else if translationStopped, mode != .original {
+            } else if translationStopped, !pauseBannerDismissed, mode != .original {
                 Banner(icon: "pause.circle", text: "Translation stopped") {
                     Button(providerChanged ? "Continue with New Model" : "Continue") { resumeTranslation(acceptChange: providerChanged) }
-                    Button("Retry") { retryTranslation() }
-                    Button { translationStopped = false } label: { Image(systemName: "xmark") }
+                    Button(providerChanged ? "Translate Again" : "Retry") { retryTranslation() }
+                    Button { pauseBannerDismissed = true } label: { Image(systemName: "xmark") }
                 }
             }
         }
@@ -838,7 +862,7 @@ struct ReaderPane: View {
                     Button("Use Server") { resumeTranslation(server: true) }
                 }
             }
-            Button("Retranslate", action: onRetry)
+            Button(providerChanged && !covered && !showingWeb ? "Translate Again" : "Retranslate", action: onRetry)
                 .disabled(!canRetry)
         }
     }
@@ -908,6 +932,7 @@ struct ReaderPane: View {
         collapsedComments = []
         rendererID = RendererRegistry.preferred(for: item, inGallery: inGallery).id
         webTranslator?.cancel()
+        webMode = .original
         webTranslator = WebTranslator(model: model, itemID: itemID)
         resetTranslation()
         if item?.format == .pdf {
@@ -933,10 +958,12 @@ struct ReaderPane: View {
     /// A rule edit can overtake the initial request. Only the latest visit
     /// can replace the displayed version or start its translation.
     private func applyRules(refreshTranslation: Bool = false) async {
-        guard !loading, !switchingFullText, !needsUpgrade else { return }
+        guard readerActive, !loading, !switchingFullText, !needsUpgrade else { return }
         rulesRevision += 1
         let revision = rulesRevision
         let shown = document?.contentHash
+        let translationKey = model.translationCacheKey
+        let summaryKey = model.summaryCacheKey
         fetchingFullText = model.fullTextOnOpen(itemID)
         let result = await model.applyRules(itemID, shown: shown)
         guard revision == rulesRevision, !Task.isCancelled else { return }
@@ -948,7 +975,7 @@ struct ReaderPane: View {
             lastPosition = nil
             loadError = nil
             resetTranslation()
-        } else if refreshTranslation {
+        } else if refreshTranslation, !translating, !translationStopped {
             resetTranslation()
         }
         if let error = result?.fullTextError {
@@ -956,39 +983,47 @@ struct ReaderPane: View {
             else { loadError = "Couldn’t load the full article. Try again or open the web page." }
         }
         guard hasText else { return }
-        if mode != .original, !translationComplete, !translationStopped, !translating, !showingWeb, !showingMedia {
+        let sameTranslation = translationKey == model.translationCacheKey
+        if sameTranslation, mode != .original, !translationComplete, !translationStopped, !translating, !showingWeb, !showingMedia {
             startTranslation()
         }
         guard let applied = result else { return }
-        if applied.summarize, !showSummary {
+        if !refreshTranslation, summaryKey == model.summaryCacheKey, applied.summarize, !showSummary {
             toggleSummary(true)
             summaryByRule = true
         }
-        if applied.translate, rememberedMode == nil, mode == .original, !showingWeb, !showingMedia, rendererID != RendererRegistry.pdf.id {
+        if sameTranslation, applied.translate, rememberedMode == nil, mode == .original, !showingWeb, !showingMedia, rendererID != RendererRegistry.pdf.id {
             translationByRule = true
             mode = lastTranslationMode
         }
     }
 
-    private func resetTranslation() {
-        if paired && translating {
-            // Invalidate callbacks for the old item without cancelling the shared job.
-            translationGeneration += 1
-            translating = false
-            translationRun = nil
-        } else { cancelTranslation() }
-        pendingTranslations = [:]
-        translationStopped = false
-        providerChanged = false
+    /// Changing language, glossary or pairing only rechecks the cache.
+    /// A miss leaves an active layout paused until the user asks to run.
+    private func resetTranslation(preserveMode: Bool = false) {
+        leaveTranslation()
+        if !preserveMode {
+            translationByRule = false
+            mode = rememberedMode ?? .original
+        }
+        pendingServer = nil
         let cached = model.cachedTranslation(itemID, hash: document?.contentHash)
         translations = cached.segments
         translationComplete = cached.complete
-        if !showingWeb {
-            let saved = rememberedMode ?? .original
-            mode = saved
-            translationStopped = !cached.complete && saved != .original
-        }
+        translationStopped = !cached.complete && mode != .original
+        pauseBannerDismissed = false
         translationRevision += 1
+    }
+
+    /// Let the engine distinguish local work from a shared server job.
+    /// Invalidate callbacks even when the old pane is still fading out.
+    private func leaveTranslation() {
+        translationGeneration += 1
+        if translating { model.engine?.leaveTranslation(itemId: itemID) }
+        translationRun?.cancel()
+        translationRun = nil
+        translating = false
+        flushTranslations()
     }
 
     private func reloadDocument(_ revision: Int) async {
@@ -1024,16 +1059,23 @@ struct ReaderPane: View {
                 return
             }
             guard let fresh = await model.document(itemID), !Task.isCancelled else { return }
+            let versionChanged = document?.contentHash != fresh.contentHash
             document = fresh
+            if versionChanged {
+                lastPosition = nil
+                resetTranslation()
+            }
             codeEdits += 1
         }
     }
 
     private func flush() {
+        readerActive = false
         rulesRevision += 1
+        leaveTranslation()
         webTranslator?.cancel()
         links.forEach { $0.translator.cancel() }
-        if let lastPosition { model.flushProgress(itemID, blockID: lastPosition.block, offset: lastPosition.offset, atEnd: lastPosition.atEnd) }
+        if let lastPosition { model.flushProgress(itemID, hash: lastPosition.hash, blockID: lastPosition.block, offset: lastPosition.offset, atEnd: lastPosition.atEnd) }
         if let lastPage { model.recordPage(itemID, page: lastPage.page, of: lastPage.count, force: true) }
     }
 
@@ -1202,10 +1244,13 @@ struct ReaderPane: View {
         } else if showingWeb {
             if webTranslator?.translating == true { webTranslator?.cancel() }
             else if webTranslator?.stopped == true { showWebTranslation(lastTranslationMode) }
-            else { mode = mode == .original ? lastTranslationMode : .original }
+            else { showWebTranslation(webMode == .original ? lastTranslationMode : .original) }
         } else if translating {
             remember(mode)
             cancelTranslation()
+        } else if providerChanged {
+            if mode == .original { mode = lastTranslationMode }
+            pauseBannerDismissed = false
         } else if translationStopped || mode == .original {
             resumeTranslation()
         } else {
@@ -1223,7 +1268,7 @@ struct ReaderPane: View {
     }
 
     private func startTranslation(force: Bool = false, server: Bool? = nil, acceptChange: Bool = false) {
-        guard hasText, !fetchingFullText, !switchingFullText else { return }
+        guard readerActive, hasText, !fetchingFullText, !switchingFullText else { return }
         guard model.translationConfigured || paired else {
             model.message = "Add a provider in Settings → Translation to translate."
             mode = .original
@@ -1234,9 +1279,11 @@ struct ReaderPane: View {
         let previous = translationRun
         translating = true
         translationStopped = false
+        pauseBannerDismissed = false
+        pendingServer = nil
         translationRun = Task {
             await previous?.value
-            guard generation == translationGeneration else { return }
+            guard !Task.isCancelled, generation == translationGeneration else { return }
             if force {
                 translations = [:]
                 pendingTranslations = [:]
@@ -1254,15 +1301,22 @@ struct ReaderPane: View {
                 translationRevision += 1
                 translationComplete = result.complete
                 translationStopped = !result.complete
+            } catch let EddyError.ProviderChanged(targetServer, message) {
+                guard generation == translationGeneration else { return }
+                flushTranslations()
+                pendingServer = targetServer
+                model.message = message
+                translationStopped = true
             } catch {
                 guard generation == translationGeneration else { return }
                 flushTranslations()
-                pendingServer = server
-                providerChanged = String(describing: error).contains("provider changed")
                 model.report(error)
                 translationStopped = true
             }
-            if generation == translationGeneration { translating = false }
+            if generation == translationGeneration {
+                translating = false
+                translationRun = nil
+            }
         }
     }
 
@@ -1275,10 +1329,9 @@ struct ReaderPane: View {
             return
         }
         if showingWeb {
-            let target = mode == .original ? lastTranslationMode : mode
-            lastTranslationMode = target
+            let target = webMode == .original ? lastTranslationMode : webMode
+            webMode = target
             webTranslator?.retry(target)
-            if mode != target { mode = target }
             return
         }
         if rendererID == RendererRegistry.pdf.id {
@@ -1289,7 +1342,7 @@ struct ReaderPane: View {
             rendererID = RendererRegistry.article.id
         }
         remember(mode == .original ? lastTranslationMode : mode)
-        if translating { model.cancelTranslation(itemID) }
+        if translating { cancelTranslation() }
         translations = [:]
         pendingTranslations = [:]
         translationComplete = false
@@ -1297,7 +1350,7 @@ struct ReaderPane: View {
         translationRevision += 1
         // Start before changing `mode` so `.onChange(of: mode)` sees
         // `translating == true` and does not kick off a second run.
-        startTranslation(force: true)
+        startTranslation(force: true, server: pendingServer, acceptChange: providerChanged)
         if mode == .original { mode = lastTranslationMode }
     }
 
@@ -1309,6 +1362,7 @@ struct ReaderPane: View {
         translationGeneration += 1
         translating = false
         translationStopped = true
+        pauseBannerDismissed = false
     }
 
     /// Esc in the reader cancels a translation first.
@@ -1329,9 +1383,10 @@ struct ReaderPane: View {
     private func showWebTranslation(_ mode: ReadingMode) {
         if mode != .original, !model.translationConfigured {
             model.message = "Add a provider in Settings → Translation to translate."
-            self.mode = .original
             return
         }
+        if mode != .original { lastTranslationMode = mode }
+        webMode = mode
         webTranslator?.show(mode)
     }
 
@@ -1345,9 +1400,10 @@ struct ReaderPane: View {
         }
         guard !flushScheduled else { return }
         flushScheduled = true
+        let generation = translationGeneration
         Task {
             try? await Task.sleep(for: .milliseconds(600))
-            flushTranslations()
+            if generation == translationGeneration { flushTranslations() }
         }
     }
 
@@ -1457,12 +1513,12 @@ struct SummaryPanel: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary)
+        .onChange(of: model.summaryCacheKey) { old, new in
+            guard !livePage || old.language != new.language else { return }
+            readCache()
+        }
         .task(id: id) {
-            loadTask?.cancel()
-            loadGeneration += 1
-            loading = false
-            summary = cached()
-            errorText = nil
+            readCache()
             if regenerateToken != handledRegenerateToken {
                 handledRegenerateToken = regenerateToken
                 if !waiting, configured { triggerLoad(force: true) }
@@ -1530,6 +1586,14 @@ struct SummaryPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func readCache() {
+        loadTask?.cancel()
+        loadGeneration += 1
+        loading = false
+        summary = cached()
+        errorText = nil
+    }
+
     private func triggerLoad(force: Bool) {
         guard configured, !waiting else { return }
         loadTask?.cancel()
@@ -1538,13 +1602,14 @@ struct SummaryPanel: View {
         loading = true
         errorText = nil
         loadTask = Task {
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             do {
                 let result = try await summarize(force)
                 guard !Task.isCancelled, generation == loadGeneration else { return }
                 summary = result
             } catch {
                 guard !Task.isCancelled, generation == loadGeneration else { return }
-                errorText = error.localizedDescription
+                errorText = (error as? EddyError)?.displayMessage ?? error.localizedDescription
             }
             if generation == loadGeneration { loading = false }
         }
