@@ -2,7 +2,13 @@ import { imageProxyUrl } from "./doc-render.mjs";
 
 export const DB_NAME = "eddy-web-offline";
 export const DB_VERSION = 1;
-export const MEDIA_CACHE = "eddy-media-v1";
+const MEDIA_PREFIX = "eddy-media-v2-";
+
+// Also derived from kv/session by the classic service worker.
+export function mediaCacheName(session) {
+  if (!session?.server_id || !session?.device_id) return null;
+  return MEDIA_PREFIX + session.server_id + ":" + session.device_id;
+}
 export const LAST_STATE_KEY = "eddy.web.lastState";
 export const AUTO_PREFETCH_KEY = "eddy.web.autoPrefetch";
 export const MAX_UNPINNED_READERS = 250;
@@ -20,7 +26,7 @@ export function isNetworkError(err) {
   if (err.name === "AbortError") return false;
   if (err.isNetworkError === true) return true;
   if (typeof err.httpStatus === "number") {
-    return err.httpStatus === 0 || err.httpStatus === 503 || err.httpStatus === 504;
+    return [0, 408, 429].includes(err.httpStatus) || err.httpStatus >= 500;
   }
   if (err.name === "TypeError") return true;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
@@ -106,6 +112,7 @@ export function applyOpToItem(item, op) {
       next.read = false;
       next.finished = false;
       next.progress = 0;
+      next.last_read_at = null;
     } else if (op.mark === "star") {
       next.starred = true;
     } else if (op.mark === "unstar") {
@@ -186,6 +193,28 @@ export function translationAction(running, mode, complete) {
 export function sameReaderVersion(a, b) {
   if (!a || !b || a.item?.id !== b.item?.id || a.origin !== b.origin) return false;
   return !a.content_hash || !b.content_hash || a.content_hash === b.content_hash;
+}
+
+export function mergeCachedResume(bundle, cached) {
+  if (!sameReaderVersion(bundle, cached)) return bundle;
+  // A cleared locator and last_read_at mean "start over" on the server.
+  if (!bundle.resume && !bundle.item.last_read_at && !bundle.item.progress && !bundle.item.finished) return bundle;
+  return {
+    ...bundle,
+    resume: mergeResumePoints(bundle.resume, cached.resume),
+    browserPosition: cached.browserPosition,
+  };
+}
+
+export function progressOp(bundle, position, force, progression, now = Date.now()) {
+  return {
+    type: "progress", itemId: bundle.item.id, createdAt: now,
+    payload: {
+      ...position, force, progression,
+      content_hash: bundle.content_hash ?? null,
+      client_timestamp: now,
+    },
+  };
 }
 
 export function mergeResumePoints(serverResume, localResume) {
@@ -400,6 +429,52 @@ export function setAutoPrefetchEnabled(on) {
   } catch (_) {}
 }
 
+// A tab observes logout synchronously before any further private writes,
+// including writes already waiting for the database to open.
+export const SESSION_KEY = "eddy.web.sessionState";
+export let sessionGeneration = 0;
+let sessionMarker = typeof localStorage !== "undefined" ? localStorage.getItem(SESSION_KEY) : null;
+let locked = Boolean(sessionMarker?.startsWith("logout:"));
+
+export function logoutPending() {
+  return localStorage.getItem(SESSION_KEY)?.startsWith("logout:") || false;
+}
+
+export function invalidateSession() {
+  sessionGeneration++;
+  locked = true;
+}
+
+export function beginLogout() {
+  localStorage.setItem(SESSION_KEY, "logout:" + Date.now());
+  invalidateSession();
+}
+
+export function finishLogout(marker) {
+  if (logoutPending() && localStorage.getItem(SESSION_KEY) === marker) {
+    localStorage.removeItem(SESSION_KEY);
+  }
+}
+
+export function activateSession(session, paired = false) {
+  if (paired) {
+    sessionGeneration++;
+    localStorage.setItem(SESSION_KEY, "paired:" + session.device_id);
+  }
+  sessionMarker = localStorage.getItem(SESSION_KEY);
+  locked = logoutPending();
+  assertSession(sessionGeneration);
+}
+
+export function sessionCurrent(generation) {
+  return !locked && generation === sessionGeneration &&
+    (typeof localStorage === "undefined" || localStorage.getItem(SESSION_KEY) === sessionMarker);
+}
+
+function assertSession(generation) {
+  if (!sessionCurrent(generation)) throw new DOMException("Session changed.", "AbortError");
+}
+
 /* ---------- IndexedDB Layer ---------- */
 
 let dbPromise = null;
@@ -407,7 +482,7 @@ let dbPromise = null;
 function openDb() {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve) => {
+  dbPromise = new Promise((resolve, reject) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -433,41 +508,54 @@ function openDb() {
         };
         resolve(db);
       };
-      req.onerror = () => {
-        dbPromise = null;
-        resolve(null);
-      };
-    } catch (_) {
-      dbPromise = null;
-      resolve(null);
+      req.onerror = () => reject(req.error);
+    } catch (err) {
+      reject(err);
     }
+  }).catch((err) => {
+    dbPromise = null;
+    throw err;
   });
   return dbPromise;
 }
 
-function txRun(storeName, mode, fn) {
-  return openDb().then((db) => {
-    if (!db) return null;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(storeName, mode);
-        const store = tx.objectStore(storeName);
-        let result;
-        const req = fn(store, tx);
-        if (req && typeof req === "object" && "onsuccess" in req) {
-          req.onsuccess = () => {
-            result = req.result;
-          };
-        } else {
-          result = req;
+// All follow-up requests are issued synchronously from IDB request callbacks.
+// A successful request is not a durable write until the transaction commits.
+async function txRun(names, mode, fn, { wipe = false } = {}) {
+  const generation = sessionGeneration;
+  const db = await openDb();
+  if (!db) {
+    if (mode === "readonly" || wipe) return null;
+    throw new Error("Offline storage is unavailable.");
+  }
+  if (!wipe) assertSession(generation);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(names, mode);
+    const first = tx.objectStore(Array.isArray(names) ? names[0] : names);
+    let result, failure;
+    const abort = err => {
+      failure = err;
+      tx.abort();
+    };
+    const read = (request, callback) => {
+      request.onsuccess = () => {
+        try {
+          const value = callback(request.result);
+          if (value !== undefined) result = value;
+        } catch (err) {
+          abort(err);
         }
-        tx.oncomplete = () => resolve(result);
-        tx.onerror = () => resolve(null);
-        tx.onabort = () => resolve(null);
-      } catch (_) {
-        resolve(null);
-      }
-    });
+      };
+    };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = event => { failure ??= event.target.error; };
+    tx.onabort = () => reject(failure || tx.error || new Error("Offline storage transaction aborted."));
+    try {
+      const req = fn(first, tx, read);
+      if (req && typeof req === "object" && "onsuccess" in req) read(req, value => value);
+    } catch (err) {
+      abort(err);
+    }
   });
 }
 
@@ -537,64 +625,82 @@ export async function getAllCachedItems() {
   return [...map.values()];
 }
 
-export async function applyOpAcrossCaches(op) {
-  if (!op || !op.itemId) return;
-  // Update cached reader bundle if present
-  const existing = await txRun("readers", "readonly", (s) => s.get(op.itemId));
-  if (existing?.bundle) {
-    const updatedBundle = applyOpToBundle(existing.bundle, op);
-    await txRun("readers", "readwrite", (s) =>
-      s.put({ ...existing, bundle: updatedBundle, updatedAt: Date.now() })
-    );
-  }
-  // Update any cached list containing this item
-  const lists = (await txRun("lists", "readonly", (s) => s.getAll())) || [];
-  for (const row of lists) {
-    if (!Array.isArray(row?.items)) continue;
-    let changed = false;
-    const nextItems = row.items.map((it) => {
-      if (it?.id === op.itemId) {
-        changed = true;
-        return applyOpToItem(it, op);
-      }
-      return it;
-    });
-    if (changed) {
-      await txRun("lists", "readwrite", (s) => s.put({ ...row, items: nextItems }));
+function patchCaches(tx, read, op) {
+  const readers = tx.objectStore("readers");
+  const lists = tx.objectStore("lists");
+  read(readers.get(op.itemId), row => {
+    if (!row?.bundle) return;
+    if (op.payload?.content_hash && row.bundle.content_hash !== op.payload.content_hash) return;
+    row.bundle = applyOpToBundle(row.bundle, op);
+    row.updatedAt = Date.now();
+    row.revision = (row.revision || 0) + 1;
+    readers.put(row);
+  });
+  read(lists.getAll(), rows => {
+    for (const row of rows) {
+      const item = row.items?.find(it => it.id === op.itemId);
+      if (!item) continue;
+      Object.assign(item, applyOpToItem(item, op));
+      lists.put(row);
     }
-  }
+  });
+}
+
+export function applyOpAcrossCaches(op) {
+  if (!op?.itemId) return;
+  return txRun(["readers", "lists"], "readwrite", (_, tx, read) => patchCaches(tx, read, op));
 }
 
 /* Reader bundle store */
 
 export async function saveReaderCache(id, bundle, opts = {}) {
   if (!id || !bundle) return;
-  const now = Date.now();
-  const prev = await txRun("readers", "readonly", (s) => s.get(id));
-  const pinned = opts.pinned !== undefined ? Boolean(opts.pinned) : Boolean(prev?.pinned);
-  const hasPdf = opts.hasPdf !== undefined ? Boolean(opts.hasPdf) : Boolean(prev?.hasPdf);
-  await txRun("readers", "readwrite", (s) =>
-    s.put({
-      id,
-      bundle,
-      pinned,
-      hasPdf,
-      updatedAt: now,
-      lastAccessedAt: now,
-    })
-  );
-  evictOldReaders().catch(() => {});
+  // Only server reads may install a whole edition. AI jobs and pinning
+  // operate on the current edition and cannot re-create a deleted record.
+  return txRun(["readers", "queue"], "readwrite", (store, tx, read) => {
+    read(store.get(id), prev => {
+      const changed = "expectedRevision" in opts && (prev?.revision ?? null) !== opts.expectedRevision;
+      if (changed) return prev ?? null;
+      if ((opts.field || opts.metadataOnly) && !prev) return null;
+      const row = prev || { id, pinned: false, hasPdf: false };
+      if (opts.field) {
+        if (!sameReaderVersion(prev.bundle, bundle)) return null;
+        row.bundle[opts.field] = bundle[opts.field];
+      } else if (!opts.metadataOnly) {
+        row.bundle = mergeCachedResume(bundle, prev?.bundle);
+      }
+      if (opts.pinned !== undefined) row.pinned = Boolean(opts.pinned);
+      if (opts.hasPdf !== undefined) row.hasPdf = Boolean(opts.hasPdf);
+      row.updatedAt = row.lastAccessedAt = Date.now();
+      row.revision = (row.revision || 0) + 1;
+      read(tx.objectStore("queue").getAll(), ops => {
+        for (const op of ops) {
+          if (op.itemId !== id || (op.payload?.content_hash && op.payload.content_hash !== row.bundle.content_hash)) continue;
+          row.bundle = applyOpToBundle(row.bundle, op);
+        }
+        if (row.pinned) row.mediaUrls = extractBundleImageUrls(row.bundle);
+        else delete row.mediaUrls;
+        store.put(row);
+        if (!prev || opts.pinned === false) evictOldReaders(store, read);
+        return row;
+      });
+    });
+  });
 }
 
 export async function loadReaderCache(id) {
   if (!id) return null;
-  const row = await txRun("readers", "readonly", (s) => s.get(id));
-  if (!row?.bundle) return null;
-  // Touch lastAccessedAt asynchronously
-  txRun("readers", "readwrite", (s) => s.put({ ...row, lastAccessedAt: Date.now() })).catch(
-    () => {}
-  );
-  return row;
+  return txRun("readers", "readwrite", (store, _, read) => {
+    read(store.get(id), row => {
+      if (!row?.bundle) return null;
+      row.lastAccessedAt = Date.now();
+      // Older installations predate revisions and pinned media metadata.
+      row.revision ??= 0;
+      if (row.pinned) row.mediaUrls ??= extractBundleImageUrls(row.bundle);
+      store.put(row);
+      return row;
+    });
+  });
 }
 
 export async function deleteReaderCache(id) {
@@ -614,65 +720,102 @@ export async function getCachedReaderIdSet() {
   return { all, pinned };
 }
 
-async function evictOldReaders() {
-  const rows = (await txRun("readers", "readonly", (s) => s.getAll())) || [];
-  const unpinned = rows.filter((r) => !r.pinned);
-  if (unpinned.length <= MAX_UNPINNED_READERS) return;
-  unpinned.sort((a, b) => (a.lastAccessedAt || a.updatedAt || 0) - (b.lastAccessedAt || b.updatedAt || 0));
-  const toDrop = unpinned.slice(0, unpinned.length - MAX_UNPINNED_READERS);
-  await txRun("readers", "readwrite", (s) => {
-    for (const r of toDrop) s.delete(r.id);
+function evictOldReaders(store, read) {
+  // The same transaction holds the write lock from selection to deletion.
+  read(store.getAll(), rows => {
+    const candidates = rows.filter(r => !r.pinned);
+    candidates.sort((a, b) => (a.lastAccessedAt || a.updatedAt || 0) - (b.lastAccessedAt || b.updatedAt || 0));
+    for (const row of candidates.slice(0, Math.max(0, candidates.length - MAX_UNPINNED_READERS))) {
+      store.delete(row.id);
+    }
   });
 }
 
 /* Offline mutation queue */
 
 export async function loadOfflineQueue() {
-  const rows = (await txRun("queue", "readonly", (s) => s.getAll())) || [];
-  rows.sort((a, b) => (a.seq || 0) - (b.seq || 0));
-  return rows;
+  return (await txRun("queue", "readonly", store => store.getAll())) || [];
 }
 
 export async function enqueueOfflineOp(op) {
-  const current = await loadOfflineQueue();
-  const next = coalesceQueueOp(current, { ...op, createdAt: op.createdAt || Date.now() });
-  await replaceOfflineQueue(next);
-  await applyOpAcrossCaches(op);
-  return next.length;
+  if (!op?.itemId || !["mark", "progress"].includes(op.type)) throw new Error("Invalid offline change.");
+  const next = { ...op, createdAt: op.createdAt || Date.now() };
+  // The existing auto-increment primary key is also the immutable revision.
+  // Coalescing always appends a new key. Retained entries keep theirs.
+  delete next.seq;
+  return txRun(["queue", "readers", "lists"], "readwrite", (store, tx, read) => {
+    read(store.getAll(), rows => {
+      const ops = coalesceQueueOp(rows, next);
+      const kept = new Set(ops.map(entry => entry.seq));
+      for (const row of rows) if (!kept.has(row.seq)) store.delete(row.seq);
+      store.add(ops.at(-1));
+      patchCaches(tx, read, next);
+      return ops.length;
+    });
+  });
 }
 
-export async function replaceOfflineQueue(ops) {
-  const db = await openDb();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction("queue", "readwrite");
-      const store = tx.objectStore("queue");
-      store.clear();
-      for (const op of ops) {
-        const clean = { ...op };
-        delete clean.seq;
-        store.add(clean);
+let localFlush = Promise.resolve();
+
+export function flushOfflineQueue(send, onDrop = () => {}) {
+  const generation = sessionGeneration;
+  const run = async () => {
+    assertSession(generation);
+    let synced = 0;
+    const ops = await loadOfflineQueue();
+    for (const sent of ops) {
+      // Coalescing in another tab may already have superseded this entry.
+      const current = await txRun("queue", "readonly", store => store.get(sent.seq));
+      if (!current) continue;
+      if (current.retryAt > Date.now()) break;
+      assertSession(generation);
+      let retry = false;
+      try {
+        await send(current);
+        synced++;
+      } catch (err) {
+        assertSession(generation);
+        if (err?.name === "UnauthorizedError") throw err;
+        if ([400, 404, 422].includes(err?.httpStatus)) onDrop(current, err);
+        else retry = true;
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch (_) {
-      resolve();
+      assertSession(generation);
+      await txRun("queue", "readwrite", (store, _, read) => {
+        read(store.get(sent.seq), row => {
+          if (!row || row.seq !== sent.seq) return;
+          if (!retry) {
+            store.delete(row.seq);
+          } else {
+            row.attempts = (row.attempts || 0) + 1;
+            row.retryAt = Date.now() + Math.min(1000 * 2 ** (row.attempts - 1), 60000);
+            store.put(row);
+          }
+        });
+      });
+      if (retry) break;
     }
-  });
+    const pending = await loadOfflineQueue();
+    return { synced, pending: pending.length, retryAt: pending[0]?.retryAt || 0 };
+  };
+  if (globalThis.navigator?.locks?.request) return navigator.locks.request("eddy.web.flush", run);
+  const flush = localFlush.then(run);
+  localFlush = flush.catch(() => {});
+  return flush;
 }
 
 /* Media Cache Storage helpers (shared with Service Worker) */
 
+async function openMediaCache() {
+  const name = mediaCacheName(await loadSessionCache());
+  if (!name || typeof caches === "undefined") throw new Error("Offline media storage is unavailable.");
+  return caches.open(name);
+}
+
 export async function cacheMediaUrls(urls, { concurrency = 3, signal } = {}) {
-  if (typeof caches === "undefined" || !Array.isArray(urls) || urls.length === 0) return 0;
-  let cache;
-  try {
-    cache = await caches.open(MEDIA_CACHE);
-  } catch (_) {
-    return 0;
-  }
+  if (!Array.isArray(urls) || !urls.length) return 0;
+  const generation = sessionGeneration;
+  const cache = await openMediaCache();
+  assertSession(generation);
   const unique = [...new Set(urls.filter(Boolean))];
   let cachedCount = 0;
   let idx = 0;
@@ -681,19 +824,15 @@ export async function cacheMediaUrls(urls, { concurrency = 3, signal } = {}) {
     while (idx < unique.length) {
       if (signal?.aborted) return;
       const url = unique[idx++];
-      try {
-        const absUrl = new URL(url, location.origin).href;
-        const existing = await cache.match(absUrl);
-        if (existing) {
-          cachedCount++;
-          continue;
-        }
+      const absUrl = new URL(url, location.origin).href;
+      assertSession(generation);
+      if (!(await cache.match(absUrl))) {
         const res = await fetch(absUrl, { credentials: "same-origin", signal });
-        if (res && res.status === 200) {
-          await cache.put(absUrl, res);
-          cachedCount++;
-        }
-      } catch (_) {}
+        if (res.status !== 200) continue;
+        assertSession(generation);
+        await cache.put(absUrl, res);
+      }
+      cachedCount++;
     }
   }
 
@@ -715,7 +854,7 @@ export async function cacheItemPdf(id, signal) {
 export async function isPdfCached(id) {
   if (!id || typeof caches === "undefined") return false;
   try {
-    const cache = await caches.open(MEDIA_CACHE);
+    const cache = await openMediaCache();
     const absUrl = new URL("/api/items/" + encodeURIComponent(id) + "/file", location.origin).href;
     const hit = await cache.match(absUrl);
     return Boolean(hit);
@@ -732,7 +871,7 @@ export async function getOfflineStats() {
   let mediaEntries = 0;
   if (typeof caches !== "undefined") {
     try {
-      const cache = await caches.open(MEDIA_CACHE);
+      const cache = await openMediaCache();
       const keys = await cache.keys();
       mediaEntries = keys.length;
     } catch (_) {}
@@ -756,15 +895,19 @@ export async function getOfflineStats() {
   };
 }
 
+async function purgeMedia() {
+  if (typeof caches === "undefined") return;
+  const names = await caches.keys();
+  await Promise.all(names.filter(name => name === "eddy-media-v1" || name.startsWith(MEDIA_PREFIX))
+    .map(name => caches.delete(name)));
+}
+
 export async function clearOfflineContentCache() {
-  await txRun("lists", "readwrite", (s) => s.clear());
-  await txRun("readers", "readwrite", (s) => s.clear());
-  if (typeof caches !== "undefined") {
-    await caches.delete(MEDIA_CACHE).catch(() => {});
-  }
-  if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
-    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_PRIVATE_CACHE" });
-  }
+  await txRun(["lists", "readers"], "readwrite", (lists, tx) => {
+    lists.clear();
+    tx.objectStore("readers").clear();
+  });
+  await purgeMedia();
 }
 
 export async function clearAllPrivateData() {
@@ -774,14 +917,9 @@ export async function clearAllPrivateData() {
       if (key.startsWith("eddy.web.display.")) localStorage.removeItem(key);
     }
   }
-  await txRun("kv", "readwrite", (s) => s.clear());
-  await txRun("lists", "readwrite", (s) => s.clear());
-  await txRun("readers", "readwrite", (s) => s.clear());
-  await txRun("queue", "readwrite", (s) => s.clear());
-  if (typeof caches !== "undefined") {
-    await caches.delete(MEDIA_CACHE).catch(() => {});
-  }
-  if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
-    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_PRIVATE_CACHE" });
-  }
+  const names = ["kv", "lists", "readers", "queue"];
+  await txRun(names, "readwrite", (_, tx) => {
+    for (const name of names) tx.objectStore(name).clear();
+  }, { wipe: true });
+  await purgeMedia();
 }

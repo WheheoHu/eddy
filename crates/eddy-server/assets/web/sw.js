@@ -6,7 +6,7 @@
 
 const SW_VERSION = "__EDDY_SW_VERSION__";
 const SHELL_CACHE = "eddy-shell-" + SW_VERSION;
-const MEDIA_CACHE = "eddy-media-v1";
+const MEDIA_PREFIX = "eddy-media-v2-";
 const MAX_MEDIA_ENTRIES = 450;
 
 const SHELL_URLS = [
@@ -46,32 +46,58 @@ function isShellAssetPath(pathname) {
   );
 }
 
-async function trimMediaCache() {
-  try {
-    const cache = await caches.open(MEDIA_CACHE);
-    const keys = await cache.keys();
-    if (keys.length <= MAX_MEDIA_ENTRIES) return;
-    const excess = keys.length - MAX_MEDIA_ENTRIES;
-    for (let i = 0; i < excess; i++) {
-      await cache.delete(keys[i]);
-    }
-  } catch (_) {}
+// Read the same paired device and pinned URL metadata as offline.mjs.
+// A fresh install may race creation of the DB by the page. Never create a
+// schema here, and never serve private cache entries without an identity.
+function privateRows(store, key) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("eddy-web-offline");
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const rows = db.transaction(store).objectStore(store);
+        const request = key ? rows.get(key) : rows.getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      } catch (err) {
+        reject(err);
+      } finally {
+        db.close();
+      }
+    };
+  });
+}
+
+async function mediaCacheName() {
+  const session = (await privateRows("kv", "session"))?.value;
+  return session?.server_id && session?.device_id
+    ? MEDIA_PREFIX + session.server_id + ":" + session.device_id : null;
+}
+
+async function trimMediaCache(cache) {
+  const keys = await cache.keys();
+  let excess = keys.length - MAX_MEDIA_ENTRIES;
+  if (excess <= 0) return;
+  const pinned = new Set();
+  for (const row of await privateRows("readers")) {
+    if (!row.pinned) continue;
+    pinned.add("/api/items/" + encodeURIComponent(row.id) + "/file");
+    for (const path of row.mediaUrls || []) pinned.add(path);
+  }
+  for (const key of keys) {
+    if (excess <= 0) break;
+    const url = new URL(key.url);
+    if (!pinned.has(url.pathname + url.search) && await cache.delete(key)) excess--;
+  }
 }
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
-      await Promise.all(
-        SHELL_URLS.map(async (url) => {
-          try {
-            const res = await fetch(new Request(url, { cache: "reload" }));
-            if (res.ok) {
-              await cache.put(url, res);
-            }
-          } catch (_) {}
-        })
-      );
+      await cache.addAll(SHELL_URLS.map(url => new Request(url, { cache: "reload" })));
       await self.skipWaiting();
     })()
   );
@@ -83,7 +109,7 @@ self.addEventListener("activate", (event) => {
       const names = await caches.keys();
       await Promise.all(
         names
-          .filter((name) => name.startsWith("eddy-shell-") && name !== SHELL_CACHE)
+          .filter(name => name === "eddy-media-v1" || (name.startsWith("eddy-shell-") && name !== SHELL_CACHE))
           .map((name) => caches.delete(name))
       );
       await self.clients.claim();
@@ -97,7 +123,7 @@ self.addEventListener("message", (event) => {
   if (data.type === "SKIP_WAITING") {
     self.skipWaiting();
   } else if (data.type === "CLEAR_PRIVATE_CACHE") {
-    event.waitUntil(caches.delete(MEDIA_CACHE).catch(() => {}));
+    event.waitUntil(caches.delete("eddy-media-v1"));
   }
 });
 
@@ -169,16 +195,19 @@ self.addEventListener("fetch", (event) => {
   if (isMediaPath(pathname)) {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(MEDIA_CACHE);
+        const name = await mediaCacheName().catch(() => null);
+        if (!name) return fetch(request);
+        const cache = await caches.open(name).catch(() => null);
+        if (!cache) return fetch(request);
         const cacheKey = url.href;
         const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        if (cached && name === await mediaCacheName()) return cached;
         const fresh = await fetch(request);
-        if (fresh && fresh.status === 200) {
+        if (fresh && fresh.status === 200 && name === await mediaCacheName().catch(() => null)) {
           event.waitUntil(
             cache
               .put(cacheKey, fresh.clone())
-              .then(() => trimMediaCache())
+              .then(() => trimMediaCache(cache))
               .catch(() => {})
           );
         }

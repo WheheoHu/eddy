@@ -1,5 +1,7 @@
 import {
   LiveSocket,
+  cancelSessionRequests,
+  sessionSignal,
   UnauthorizedError,
   applyFullTextRule,
   cancelItemTranslation,
@@ -25,6 +27,7 @@ import {
 } from "./api.mjs";
 import {
   codeLanguageDisplayName,
+  externalUrl,
   domPointFromUtf16Offset,
   projectThread,
   collapsedReplies,
@@ -89,11 +92,20 @@ import {
   loadOfflineQueue,
   loadReaderCache,
   loadSessionCache,
-  mergeResumePoints,
+  mergeCachedResume,
+  progressOp,
+  SESSION_KEY,
+  activateSession,
+  beginLogout,
+  finishLogout,
+  invalidateSession,
+  logoutPending,
+  sessionCurrent,
+  sessionGeneration,
   sameReaderVersion,
   translationDisplayKey,
   translationAction,
-  replaceOfflineQueue,
+  flushOfflineQueue as drainQueue,
   resolveRestoredSeriesChapter,
   saveAiCache,
   saveLastReadingState,
@@ -250,6 +262,14 @@ const state = {
   pinnedReaderIds: new Set(),
   pendingOpsCount: 0,
   flushingQueue: false,
+  retryTimer: null,
+  syncStatus: "connecting",
+  listRequest: 0,
+  starredOffset: 0,
+  paletteRequest: 0,
+  progressLocked: false,
+  scrollIntentUntil: 0,
+  progressWrites: new Map(),
   autoPrefetch: getAutoPrefetchEnabled(),
   prefetchTimer: null,
   prefetchRunning: false,
@@ -507,7 +527,10 @@ function handleViewportResize(cancelGesture) {
   state.tier = nextTier;
   arrangeToolbars(nextTier === "narrowest");
   applyLayout();
-  if (restoreReader) restoreReader();
+  if (restoreReader) {
+    restoreReader();
+    state.lastReaderScrollTop = $("reader-scroll").scrollTop;
+  }
   if (restoreList) restoreList();
   requestAnimationFrame(() => requestAnimationFrame(() => ws.classList.remove("is-unfitted")));
 }
@@ -576,7 +599,7 @@ function findSeriesIdForCurrent() {
 }
 
 function persistReadingState() {
-  if (!state.session || state.restoring) return;
+  if (!state.session || state.restoring || !sessionCurrent(sessionGeneration)) return;
   saveLastReadingState({
     selection: state.selection,
     listFilter: state.listFilter,
@@ -604,12 +627,19 @@ function setOfflineState(offline) {
   }
 }
 
+function storageError(err) {
+  if (err?.name === "AbortError") return;
+  toast(err?.name === "QuotaExceededError"
+    ? "Offline storage is full. Free space and try again."
+    : "Could not save offline data. Check browser storage.", 6000);
+}
+
 async function refreshCachedReaderSets() {
   const { all, pinned } = await getCachedReaderIdSet();
   state.cachedReaderIds = all;
   state.pinnedReaderIds = pinned;
   const q = await loadOfflineQueue();
-  state.pendingOpsCount = q.length;
+  updatePending(q.length, q[0]?.retryAt);
 }
 
 function updatePwaUi() {
@@ -641,6 +671,7 @@ async function refreshOfflineStatsUi() {
   if (!el) return;
   const stats = await getOfflineStats();
   state.pendingOpsCount = stats.queuedOps;
+  setSyncFooter(state.syncStatus);
   const parts = [`${stats.cachedArticles} ${stats.cachedArticles === 1 ? "article" : "articles"} cached`];
   if (stats.pinnedArticles > 0) parts.push(`${stats.pinnedArticles} pinned`);
   if (stats.mediaEntries > 0) parts.push(`${stats.mediaEntries} media files`);
@@ -676,27 +707,33 @@ function scheduleAutoPrefetch(delayMs = 2500) {
 
 async function prefetchSingleItem(id, { pinned = false, includePdf = false, signal } = {}) {
   if (!id || signal?.aborted) return null;
+  const generation = sessionGeneration;
+  signal = sessionSignal(signal);
   const existing = await loadReaderCache(id);
+  if (signal.aborted || !sessionCurrent(generation)) return null;
   let bundle = existing?.bundle || null;
   if (!bundle || pinned) {
     bundle = await getReader(id, { signal });
     if (signal?.aborted) return null;
-    if (state.reader?.item.id === id) bundle = state.reader;
-    if (existing?.bundle?.resume && sameReaderVersion(bundle, existing.bundle)) {
-      bundle.browserPosition ??= existing.bundle.browserPosition;
-      bundle.resume = mergeResumePoints(bundle.resume, existing.bundle.resume);
-    }
-    let hasPdf = existing?.hasPdf || false;
+    if (!sessionCurrent(generation)) return null;
+    const opts = { expectedRevision: existing?.revision ?? null };
+    if (pinned) opts.pinned = true;
+    const row = await saveReaderCache(id, bundle, opts);
+    if (!row || !sessionCurrent(generation) || (pinned && !row.pinned)) return null;
+    bundle = row.bundle;
     if (includePdf && bundle.item?.format === "pdf" && bundle.has_raw_file) {
-      hasPdf = await cacheItemPdf(id, signal);
+      if (!(await cacheItemPdf(id, signal))) throw new Error("Could not save the PDF offline.");
+      if (!sessionCurrent(generation)) return null;
+      const saved = await saveReaderCache(id, bundle, { hasPdf: true, metadataOnly: true });
+      if (!saved?.pinned || !sessionCurrent(generation)) return null;
     }
-    await saveReaderCache(id, bundle, { pinned: pinned || existing?.pinned, hasPdf });
     state.cachedReaderIds.add(id);
     if (pinned) state.pinnedReaderIds.add(id);
   }
   const imgUrls = extractBundleImageUrls(bundle);
   if (imgUrls.length > 0 && !signal?.aborted) {
-    await cacheMediaUrls(imgUrls, { concurrency: 2, signal });
+    const count = await cacheMediaUrls(imgUrls, { concurrency: 2, signal });
+    if (pinned && count < imgUrls.length) throw new Error("Some images could not be saved offline.");
   }
   return bundle;
 }
@@ -766,6 +803,7 @@ async function runAutoPrefetch({ manual = false } = {}) {
         await prefetchSingleItem(id, { pinned: false, includePdf: false, signal: ac.signal });
         fetchedCount++;
       } catch (err) {
+        if (manual && !isNetworkError(err)) throw err;
         if (err instanceof UnauthorizedError || isNetworkError(err)) break;
       }
       await new Promise((r) => setTimeout(r, 120));
@@ -789,7 +827,7 @@ async function saveItemOffline(id, label = "Article") {
   }
   toast(`Saving "${label}" offline\u2026`);
   try {
-    await prefetchSingleItem(id, { pinned: true, includePdf: true });
+    if (!await prefetchSingleItem(id, { pinned: true, includePdf: true })) return;
     if (isCollectionSelection()) renderCollectionList(currentCollectionView());
     else renderItemList();
     if (isSettingsOpen()) refreshOfflineStatsUi().catch(() => {});
@@ -821,11 +859,11 @@ async function saveSeriesOffline(seriesId, title = "Series") {
     for (const ch of chapters) {
       if (state.isOffline) break;
       try {
-        await prefetchSingleItem(ch.id, { pinned: true, includePdf: true });
+        if (!await prefetchSingleItem(ch.id, { pinned: true, includePdf: true })) return;
         done++;
       } catch (err) {
-        if (err instanceof UnauthorizedError) throw err;
         if (isNetworkError(err)) break;
+        throw err;
       }
     }
     if (isCollectionSelection()) renderCollectionList(currentCollectionView());
@@ -837,62 +875,68 @@ async function saveSeriesOffline(seriesId, title = "Series") {
   }
 }
 
+const QUEUE_KEY = "eddy.web.queueChanged";
+
+function notifyQueueChange() {
+  try { localStorage.setItem(QUEUE_KEY, String(Date.now())); } catch (_) {}
+}
+
+function updatePending(count, retryAt = 0) {
+  state.pendingOpsCount = count;
+  setSyncFooter(state.syncStatus);
+  clearTimeout(state.retryTimer);
+  if (!count || !state.session || navigator.onLine === false) return;
+  state.retryTimer = setTimeout(async () => {
+    if (state.isOffline) {
+      await revalidateOnline();
+      if (state.isOffline && state.session) updatePending(state.pendingOpsCount, Date.now() + 30000);
+    } else {
+      await flushOfflineQueue();
+    }
+  }, Math.max(1000, retryAt - Date.now()));
+}
+
+async function queueChange(op) {
+  const generation = sessionGeneration;
+  try {
+    const count = await enqueueOfflineOp(op);
+    if (!sessionCurrent(generation)) return;
+    updatePending(count);
+    notifyQueueChange();
+  } catch (err) {
+    storageError(err);
+  }
+}
+
 async function flushOfflineQueue() {
   if (state.flushingQueue || !state.session || state.isOffline) return 0;
+  const generation = sessionGeneration;
   state.flushingQueue = true;
-  let synced = 0;
+  let dropped = 0;
   try {
-    const ops = await loadOfflineQueue();
-    if (ops.length === 0) {
-      state.pendingOpsCount = 0;
-      return 0;
-    }
-    const remaining = [];
-    let aborted = false;
-    for (let i = 0; i < ops.length; i++) {
-      const op = ops[i];
-      if (aborted) {
-        remaining.push(op);
-        continue;
-      }
-      try {
-        if (op.type === "mark") {
-          await rpc("items.mark", { ids: [op.itemId], mark: op.mark });
-        } else if (op.type === "progress") {
-          await saveProgress(
-            op.itemId,
-            {
-              block_id: op.payload.block_id,
-              offset: op.payload.offset,
-              at_end: Boolean(op.payload.at_end),
-              force: Boolean(op.payload.force),
-            },
-            false
-          );
-        }
-        synced++;
-      } catch (err) {
-        if (err instanceof UnauthorizedError) {
-          await clearAllPrivateData();
-          showPairView("This browser session was unpaired.");
-          return synced;
-        }
-        if (isNetworkError(err)) {
-          remaining.push(op);
-          aborted = true;
-        }
-        // 404/400 (deleted item, etc.): drop stale op and continue.
-      }
-    }
-    await replaceOfflineQueue(remaining);
-    state.pendingOpsCount = remaining.length;
-    if (synced > 0) {
-      toast(`Synced ${synced} offline ${synced === 1 ? "change" : "changes"}.`);
-    }
-    if (isSettingsOpen()) refreshOfflineStatsUi().catch(() => {});
+    const { synced, pending, retryAt } = await drainQueue(op => {
+      if (op.type === "mark") return rpc("items.mark", { ids: [op.itemId], mark: op.mark });
+      if (op.type === "progress") return saveProgress(op.itemId, op.payload);
+      throw new Error("Unknown offline operation.");
+    }, (op, err) => {
+      dropped++;
+      console.warn("Discarded offline change", op.type, err.httpStatus);
+    });
+    if (!sessionCurrent(generation)) return 0;
+    updatePending(pending, retryAt);
+    if (synced || dropped) notifyQueueChange();
+    if (dropped) toast(`${dropped} offline changes rejected by server. Items may have been deleted.`, 6000);
+    else if (synced) toast(`Synced ${synced} offline ${synced === 1 ? "change" : "changes"}.`);
+    if (isSettingsOpen()) refreshOfflineStatsUi().catch(storageError);
     return synced;
+  } catch (err) {
+    if (sessionCurrent(generation)) {
+      if (err instanceof UnauthorizedError) handleError(err);
+      else storageError(err);
+    }
+    return 0;
   } finally {
-    state.flushingQueue = false;
+    if (generation === sessionGeneration) state.flushingQueue = false;
   }
 }
 
@@ -908,14 +952,22 @@ function checkUpgrade(session) {
 
 async function revalidateOnline() {
   if (!state.session) return;
+  const generation = sessionGeneration;
   try {
     const session = await getSession();
+    if (!sessionCurrent(generation)) return;
+    if (session.device_id !== state.session.device_id || session.server_id !== state.session.server_id) {
+      showPairView("Session changed. Reload to continue.");
+      return;
+    }
     state.session = session;
     checkUpgrade(session);
-    await saveSessionCache(session);
+    await saveSessionCache(session).catch(storageError);
+    if (!sessionCurrent(generation)) return;
     setOfflineState(false);
     updateSessionInfo();
     await flushOfflineQueue();
+    if (!sessionCurrent(generation)) return;
     state.live?.reconnectNow();
     setSyncFooter("live");
     await Promise.all([
@@ -925,8 +977,7 @@ async function revalidateOnline() {
     scheduleAutoPrefetch(1500);
   } catch (err) {
     if (err instanceof UnauthorizedError) {
-      await clearAllPrivateData();
-      showPairView("This browser session was unpaired.");
+      await expireSession("This browser session was unpaired.");
     } else if (isNetworkError(err)) {
       setOfflineState(true);
     }
@@ -935,14 +986,109 @@ async function revalidateOnline() {
 
 /* ---------- Auth & Lifecycle ---------- */
 
+const LOCKED_MESSAGE = "Signed out locally. Server sign-out pending. Reconnect to finish.";
+
+let authTask = Promise.resolve();
+let logoutTimer;
+function withAuthLock(run) {
+  if (navigator.locks?.request) return navigator.locks.request("eddy.web.auth", run);
+  const task = authTask.then(run);
+  authTask = task.catch(() => {});
+  return task;
+}
+
+function retryLogout() {
+  clearTimeout(logoutTimer);
+  return withAuthLock(async () => {
+    if (!logoutPending()) return;
+    const marker = localStorage.getItem(SESSION_KEY);
+    try {
+      const [wipe, logout] = await Promise.allSettled([clearAllPrivateData(), logoutDevice()]);
+      if (wipe.status === "rejected") {
+        storageError(wipe.reason);
+        throw wipe.reason;
+      }
+      if (logout.status === "rejected") throw logout.reason;
+      finishLogout(marker);
+      if (!state.session) $("pair-error").textContent = "";
+    } catch (err) {
+      if (!logoutPending()) return;
+      $("pair-error").textContent = err instanceof UnauthorizedError
+        ? "Session expired. Pair this browser to continue." : LOCKED_MESSAGE;
+      if (!(err instanceof UnauthorizedError) && navigator.onLine !== false) {
+        logoutTimer = setTimeout(retryLogout, 30000);
+      }
+    }
+  });
+}
+
+async function signOut() {
+  const generation = sessionGeneration;
+  const pending = await loadOfflineQueue().catch(() => null);
+  if (pending?.length || !pending) {
+    const result = await showDialog({
+      title: "Sign Out",
+      message: pending ? `Discard ${pending.length} unsynced changes on this browser?`
+        : "Offline storage could not be checked. Sign out and discard unsynced changes?",
+      confirmLabel: "Discard and Sign Out", danger: true,
+    });
+    if (!result.confirmed) return;
+  }
+  if (!sessionCurrent(generation)) return;
+  beginLogout();
+  showPairView(LOCKED_MESSAGE);
+  await retryLogout();
+}
+
+async function expireSession(message = "") {
+  if (!sessionCurrent(sessionGeneration)) return;
+  localStorage.setItem(SESSION_KEY, "expired:" + Date.now());
+  showPairView(message);
+  await withAuthLock(() => clearAllPrivateData()).catch(storageError);
+}
+
 function showPairView(errorMsg = "") {
+  invalidateSession();
+  cancelSessionRequests();
+  state.readerRequest++;
+  state.navigationRequest++;
+  state.listRequest++;
+  clearTimeout(state.progressTimer);
+  clearTimeout(state.retryTimer);
+  clearTimeout(state.syncRefreshTimer);
+  clearTimeout(upgradeCheck);
   abortPrefetch();
+  cancelActiveTranslation({ quiet: true, leave: true });
+  closeSearchPalette();
+  closePopovers();
+  if (state.dialogResolve) finishDialog(false);
+  state.progressWrites.clear();
+  state.readHere.clear();
+  state.cachedReaderIds.clear();
+  state.pinnedReaderIds.clear();
+  Object.assign(state, {
+    session: null, reader: null, activeItemId: null, activeEntryId: null,
+    restoredPoint: null, remoteResume: null, fullTextRequest: null, progressLocked: false,
+    flushingQueue: false, pendingOpsCount: 0, ai: null, summarizingItemId: null,
+    feeds: [], feedFullText: {}, tags: [], folders: [], collection: [], collectionRows: [], items: [],
+    thread: newThread(), showSummary: false, prevReaderTitle: "", total: 0, continueCount: 0,
+    paletteItems: [], searchHits: null, searchQuery: "", readingOrder: null,
+    selection: { type: "smart", smart: "all" }, listFilter: "all",
+  });
+  for (const id of ["reader-article", "item-list", "toc-list", "sidebar-body", "palette-results"]) {
+    $(id).replaceChildren();
+  }
+  $("palette-input").value = "";
+  $("add-modal").hidden = true;
+  $("pdf-frame").removeAttribute("src");
+  $("lightbox").hidden = true;
+  $("lightbox-img").removeAttribute("src");
+  renderReader();
   if (state.live) {
     state.live.stop();
     state.live = null;
   }
   closeAiModal({ fromPopState: true });
-  state.session = null;
   $("workspace").hidden = true;
   $("pair-view").hidden = false;
   updatePwaUi();
@@ -977,6 +1123,7 @@ function validateRestoredSelection() {
 }
 
 async function enterApp(session, opts = {}) {
+  const generation = sessionGeneration;
   const offline = Boolean(opts.offline);
   state.session = session;
   checkUpgrade(session);
@@ -985,7 +1132,8 @@ async function enterApp(session, opts = {}) {
   state.restoring = true;
   setOfflineState(offline);
 
-  await refreshCachedReaderSets();
+  await refreshCachedReaderSets().catch(storageError);
+  if (!sessionCurrent(generation)) return;
   const saved = loadLastReadingState();
   if (saved) {
     state.selection = saved.selection;
@@ -1010,6 +1158,7 @@ async function enterApp(session, opts = {}) {
   }
 
   await loadNavigation().catch(() => {});
+  if (!sessionCurrent(generation)) return;
   validateRestoredSelection();
   renderSidebar();
 
@@ -1019,19 +1168,20 @@ async function enterApp(session, opts = {}) {
       ? loadAiCache()
       : getAiSettings()
           .then((ai) => {
-            saveAiCache(ai).catch(() => {});
+            if (sessionCurrent(generation)) saveAiCache(ai).catch(storageError);
             return ai;
           })
           .catch(() => loadAiCache())
     )
       .then((ai) => {
-        state.ai = ai || null;
+        if (sessionCurrent(generation)) state.ai = ai || null;
       })
       .catch(() => {
         state.ai = null;
       }),
   ]);
 
+  if (!sessionCurrent(generation)) return;
   // Restore last active article / book chapter
   if (saved?.activeItemId) {
     let targetId = saved.activeItemId;
@@ -1060,6 +1210,7 @@ async function enterApp(session, opts = {}) {
     }
   }
 
+  if (!sessionCurrent(generation)) return;
   state.restoring = false;
   persistReadingState();
   if (!state.isOffline) {
@@ -1074,34 +1225,28 @@ function updateSessionInfo() {
 }
 
 function setSyncFooter(status) {
+  state.syncStatus = status;
   const footer = $("status-footer");
   const label = $("sync-label");
   footer.classList.toggle("is-offline", status === "offline");
-  let text = "Sync server offline";
-  if (status === "live") {
-    text =
-      state.pendingOpsCount > 0
-        ? `Syncing (${state.pendingOpsCount} pending)`
-        : "Syncing with server";
-  } else if (status === "refreshing") {
-    text = "Refreshing\u2026";
-  } else if (status === "connecting") {
-    text = "Connecting\u2026";
-  } else {
-    text =
-      state.pendingOpsCount > 0
-        ? `Offline \u00B7 ${state.pendingOpsCount} pending sync`
-        : "Offline \u00B7 cached mode";
-  }
+  let text = "Offline · cached mode";
+  if (status === "live") text = "Syncing with server";
+  else if (status === "refreshing") text = "Refreshing…";
+  else if (status === "connecting") text = "Connecting…";
   if (state.session?.upgrade_pending) text = "Sync paused · update paired devices";
+  // The sidebar truncates long labels. Keep the unsynced count visible.
+  if (state.pendingOpsCount) text = `${state.pendingOpsCount} unsynced · ${text}`;
   label.textContent = text;
+  label.title = text;
   const settingsStatus = $("settings-sync-status");
   if (settingsStatus) settingsStatus.textContent = text;
 }
 
 function startLiveSocket() {
   if (state.live) state.live.stop();
+  const generation = sessionGeneration;
   state.live = new LiveSocket({
+    initialCursor: state.session.cursor,
     onStatus(status) {
       if (status === "live") {
         const wasOffline = state.isOffline;
@@ -1109,6 +1254,7 @@ function startLiveSocket() {
         setSyncFooter("live");
         if (wasOffline || state.pendingOpsCount > 0) {
           flushOfflineQueue().then(() => {
+            if (!sessionCurrent(generation)) return;
             setSyncFooter("live");
             loadNavigation().catch(() => {});
             if (!state.searchQuery) loadList(true, { retainPages: true }).catch(() => {});
@@ -1131,21 +1277,21 @@ function startLiveSocket() {
       }, 350);
     },
     async onUnauthorized() {
-      await clearAllPrivateData();
-      showPairView("This browser session was unpaired.");
+      await expireSession("This browser session was unpaired.");
     },
   });
   state.live.start();
 }
 
 function handleError(err) {
+  if (err?.name === "AbortError") return;
+  if (err?.name === "QuotaExceededError") return storageError(err);
   if (err?.httpStatus === 503 && err.message?.includes("Upgrade pending")) {
     toast(err.message);
     return;
   }
   if (err instanceof UnauthorizedError) {
-    clearAllPrivateData().catch(() => {});
-    showPairView("Session expired. Sign in again.");
+    expireSession("Session expired. Sign in again.");
     return;
   }
   if (isNetworkError(err)) {
@@ -1474,6 +1620,8 @@ function updateListChrome(noteText) {
 }
 
 async function loadList(reset = true, opts = {}) {
+  const request = ++state.listRequest;
+  const stale = () => request !== state.listRequest;
   const footer = $("list-footer");
 
   if (state.searchQuery) {
@@ -1482,15 +1630,18 @@ async function loadList(reset = true, opts = {}) {
     try {
       if (state.isOffline) throw Object.assign(new Error("Offline"), { isNetworkError: true });
       const res = await rpc("search", { query: state.searchQuery, limit: 80, local: true });
+      if (stale()) return;
       state.searchHits = res.hits || [];
       state.items = state.searchHits.map((h) => h.item);
       state.total = state.items.length;
       updateListChrome(`${state.items.length} ${state.items.length === 1 ? "Result" : "Results"}`);
       renderItemList();
     } catch (err) {
+      if (stale()) return;
       if (!isNetworkError(err)) throw err;
       setOfflineState(true);
       const cached = await getAllCachedItems();
+      if (stale()) return;
       const hits = searchCachedItems(state.searchQuery, cached, 80);
       state.searchHits = hits;
       state.items = hits.map((h) => h.item);
@@ -1509,11 +1660,10 @@ async function loadList(reset = true, opts = {}) {
     footer.hidden = true;
     $("list-title").textContent = selectionTitle();
     const kindParam = state.selection.type === "kind" ? { kind: state.selection.kind } : {};
-    const selection = state.selection;
     try {
       if (state.isOffline) throw Object.assign(new Error("Offline"), { isNetworkError: true });
       const res = await rpc("collection", kindParam);
-      if (selection !== state.selection || state.searchQuery) return;
+      if (stale()) return;
       if (!opts.retainPages && !opts.keepReader) state.readingOrder = null;
       const entries = res.entries || [];
       if (state.selection.type === "saved") {
@@ -1522,9 +1672,9 @@ async function loadList(reset = true, opts = {}) {
       updateListChrome(`${entries.length} ${entries.length === 1 ? "Item" : "Items"}`);
       renderCollectionList(entries);
     } catch (err) {
+      if (stale()) return;
       if (!isNetworkError(err)) throw err;
       setOfflineState(true);
-      if (selection !== state.selection || state.searchQuery) return;
       if (!opts.retainPages && !opts.keepReader) state.readingOrder = null;
       const entries = currentCollectionView();
       updateListChrome(`${entries.length} ${entries.length === 1 ? "Item" : "Items"} (Offline)`);
@@ -1547,18 +1697,42 @@ async function loadList(reset = true, opts = {}) {
 
   const { selection, listFilter } = state;
   const cacheKey = selectionKey(selection, listFilter);
-  const offset = reset ? 0 : state.items.length;
+  const scopedStars = starredFilter && queryScope !== "starred";
+  const feedStars = scopedStars && selection.type === "feed";
+  const offset = reset ? 0 : scopedStars ? state.starredOffset :
+    unreadOnly ? state.items.filter(item => !item.read).length : state.items.length;
   const pageSize = opts.retainPages ? Math.max(PAGE_SIZE, state.items.length) : PAGE_SIZE;
   const query = {
-    scope: queryScope,
+    scope: feedStars ? "starred" : queryScope,
     unread: unreadOnly,
-    limit: starredFilter && queryScope !== "starred" ? 200 : pageSize,
+    limit: scopedStars ? 200 : pageSize,
     offset,
   };
 
   try {
     if (state.isOffline) throw Object.assign(new Error("Offline"), { isNetworkError: true });
     const page = await rpc("items.list", query);
+    if (stale()) return;
+    let moreStars = false;
+    if (scopedStars) {
+      // The RPC accepts one scope. Page through the unfiltered source, and
+      // retain its offset separately from the matching rows on screen.
+      const matches = [];
+      let source = page;
+      let cursor = offset;
+      while (source.items?.length) {
+        matches.push(...source.items.filter(item => feedStars ? item.feed_id === selection.feed : item.starred));
+        cursor += source.items.length;
+        if (cursor >= source.total || matches.length >= pageSize) {
+          moreStars = cursor < source.total;
+          break;
+        }
+        source = await rpc("items.list", { ...query, offset: cursor });
+        if (stale()) return;
+      }
+      state.starredOffset = cursor;
+      page.items = matches;
+    }
     // If a full list grew at the top, keep the old tail (including the
     // article currently being read) within the loaded window as well.
     if (
@@ -1566,7 +1740,7 @@ async function loadList(reset = true, opts = {}) {
       page.total > state.total &&
       page.items?.length === query.limit &&
       page.items[0].id !== state.items[0]?.id &&
-      !(starredFilter && queryScope !== "starred")
+      !scopedStars
     ) {
       const start = page.items.findIndex((item) => item.id === state.items[0]?.id);
       const limit = start > 0 ? start : Math.min(page.total - state.total, PAGE_SIZE);
@@ -1575,11 +1749,8 @@ async function loadList(reset = true, opts = {}) {
     }
 
     // The reader can request the next page while the user changes lists.
-    if (state.searchQuery || selection !== state.selection || listFilter !== state.listFilter) return;
+    if (stale()) return;
     let fetched = page.items || [];
-    if (starredFilter && queryScope !== "starred") {
-      fetched = fetched.filter((i) => i.starred);
-    }
 
     const scroll = $("list-scroll");
     const anchor =
@@ -1603,10 +1774,11 @@ async function loadList(reset = true, opts = {}) {
       state.items = state.items.concat(fetched.filter((i) => !existing.has(i.id)));
     }
 
-    state.total = starredFilter && queryScope !== "starred" ? state.items.length : page.total || 0;
+    const retained = unreadOnly ? state.items.filter(item => item.read).length : 0;
+    state.total = scopedStars ? state.items.length + Number(moreStars) : (page.total || 0) + retained;
     footer.hidden = state.items.length >= state.total;
 
-    saveListCache(cacheKey, state.items.slice(0, 200), state.total).catch(() => {});
+    saveListCache(cacheKey, state.items.slice(0, 200), state.total).catch(storageError);
 
     const unreadCount = state.items.filter((i) => !i.read).length;
     updateListChrome(`${unreadCount} ${unreadCount === 1 ? "Unread Item" : "Unread Items"}`);
@@ -1617,6 +1789,7 @@ async function loadList(reset = true, opts = {}) {
     }
     if (reset) scheduleAutoPrefetch();
   } catch (err) {
+    if (stale()) return;
     if (!isNetworkError(err)) throw err;
     setOfflineState(true);
     const cached = await loadListCache(cacheKey);
@@ -1625,7 +1798,7 @@ async function loadList(reset = true, opts = {}) {
       const all = await getAllCachedItems();
       items = filterCachedItemsForCurrentSelection(all, unreadOnly, starredFilter);
     }
-    if (state.searchQuery || selection !== state.selection || listFilter !== state.listFilter) return;
+    if (stale()) return;
     state.items = items;
     state.total = items.length;
     footer.hidden = true;
@@ -1989,7 +2162,7 @@ async function openItem(id, opts = {}) {
   const request = ++state.readerRequest;
   state.fullTextRequest = null;
   flushProgress(true).catch(() => {});
-  const prevId = state.activeItemId;
+  const prevId = state.reader?.item.id ?? null;
   if (state.translatingItemId && state.translatingItemId !== id) {
     cancelActiveTranslation({ quiet: true, leave: true });
   }
@@ -1997,6 +2170,55 @@ async function openItem(id, opts = {}) {
     state.translationStopped = false;
     state.summarizingItemId = null;
   }
+  const cachedRow = await loadReaderCache(id).catch(storageError);
+  if (state.readerRequest !== request) return;
+  let bundle = null;
+  let fromCache = false;
+
+  try {
+    if (state.isOffline) {
+      throw Object.assign(new Error("Offline"), { isNetworkError: true });
+    }
+    bundle = await getReader(id);
+    if (state.readerRequest !== request) return;
+    const saved = await saveReaderCache(id, bundle, {
+      expectedRevision: cachedRow?.revision ?? null,
+    }).catch(storageError);
+    if (state.readerRequest !== request) return;
+    bundle = saved?.bundle || mergeCachedResume(bundle, cachedRow?.bundle);
+    if (saved) state.cachedReaderIds.add(id);
+    // Warm inline images for offline reading in background
+    const imgUrls = extractBundleImageUrls(bundle);
+    if (imgUrls.length > 0) {
+      cacheMediaUrls(imgUrls, { concurrency: 3, signal: sessionSignal() }).catch(() => {});
+    }
+  } catch (err) {
+    if (state.readerRequest !== request) return;
+    if (isNetworkError(err)) {
+      setOfflineState(true);
+      if (cachedRow?.bundle) {
+        bundle = cachedRow.bundle;
+        fromCache = true;
+      } else {
+        if (!prevId && state.place === "reader") go("list");
+        toast(opts.restoring ? "Last article isn't cached offline." : "This article isn't cached for offline reading yet.");
+        return;
+      }
+    } else {
+      if (!prevId && state.place === "reader") go("list");
+      const scroller = $("reader-scroll");
+      if (scroller.classList.contains("is-committing") || scroller.style.transform) springBackReaderScroll();
+      if (!opts.restoring || err instanceof UnauthorizedError) handleError(err);
+      return;
+    }
+  }
+
+  if (!bundle) return;
+  const wantPdf = (opts.pdfMode === undefined || opts.pdfMode === "pdf") &&
+    bundle.item.format === "pdf" && bundle.has_raw_file;
+  const missingPdf = fromCache && wantPdf && !(await isPdfCached(id));
+  if (state.readerRequest !== request) return;
+  // Commit the highlight and the reader together, after the last await.
   const readerWasVisible = state.tier !== "narrowest" || state.place === "reader";
   state.prevReaderTitle = state.reader?.item?.title || "";
   state.nextArrival =
@@ -2014,83 +2236,14 @@ async function openItem(id, opts = {}) {
     applyLayout();
   }
 
-  const cachedRow = await loadReaderCache(id);
-  if (state.readerRequest !== request) return;
-  let bundle = null;
-  let fromCache = false;
-
-  try {
-    if (state.isOffline) {
-      throw Object.assign(new Error("Offline"), { isNetworkError: true });
-    }
-    bundle = await getReader(id);
-    if (state.readerRequest !== request || state.activeItemId !== id) return;
-    if (cachedRow?.bundle?.resume && sameReaderVersion(bundle, cachedRow.bundle)) {
-      const cached = cachedRow.bundle;
-      bundle.resume = mergeResumePoints(bundle.resume, cached.resume);
-      // The server engine is shared. Only offer this browser's own previous
-      // locator for the same content version.
-      if (cached.browserPosition) bundle.browserPosition = cached.browserPosition;
-    }
-    saveReaderCache(id, bundle).catch(() => {});
-    state.cachedReaderIds.add(id);
-    // Warm inline images for offline reading in background
-    const imgUrls = extractBundleImageUrls(bundle);
-    if (imgUrls.length > 0) {
-      cacheMediaUrls(imgUrls, { concurrency: 3 }).catch(() => {});
-    }
-  } catch (err) {
-    if (state.readerRequest !== request || state.activeItemId !== id) return;
-    if (isNetworkError(err)) {
-      setOfflineState(true);
-      if (cachedRow?.bundle) {
-        bundle = cachedRow.bundle;
-        fromCache = true;
-      } else {
-        state.nextArrival = null;
-        if (opts.restoring) {
-          state.activeItemId = null;
-          state.activeEntryId = null;
-          if (state.place === "reader") go("list");
-          toast("Last article isn't cached offline.");
-        } else {
-          if (prevId && prevId !== id) state.activeItemId = prevId;
-          else state.activeItemId = null;
-          if (state.tier === "narrowest" && !state.reader) go("list");
-          toast("This article isn't cached for offline reading yet.");
-        }
-        renderActiveSelection();
-        return;
-      }
-    } else {
-      state.nextArrival = null;
-      const scroller = $("reader-scroll");
-      if (scroller.classList.contains("is-committing") || scroller.style.transform) {
-        springBackReaderScroll();
-      }
-      if (opts.restoring) {
-        state.activeItemId = null;
-        state.activeEntryId = null;
-        if (state.place === "reader") go("list");
-        renderActiveSelection();
-        return;
-      }
-      handleError(err);
-      return;
-    }
-  }
-
-  if (state.activeItemId !== id || !bundle) return;
+  if (prevId !== id) state.progressLocked = false;
   if (!sameReaderVersion(state.reader, bundle)) state.thread = newThread();
   state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
     ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
     : null;
   state.reader = bundle;
   restoreTranslation(bundle);
-  const wantPdf = opts.pdfMode
-    ? opts.pdfMode === "pdf" && bundle.item.format === "pdf" && bundle.has_raw_file
-    : bundle.item.format === "pdf" && bundle.has_raw_file;
-  if (fromCache && wantPdf && !(await isPdfCached(id))) {
+  if (missingPdf) {
     if (bundle.document?.blocks?.length > 0) {
       state.pdfMode = "text";
       toast("PDF file not cached offline \u2014 showing text view.");
@@ -2123,7 +2276,7 @@ async function openItem(id, opts = {}) {
 
 async function markOpenedFeed() {
   const b = state.reader;
-  if (!b || b.item.kind !== "feed" || b.item.read || !b.document?.blocks?.length) return;
+  if (!b || state.progressLocked || b.item.kind !== "feed" || b.item.read || !b.document?.blocks?.length) return;
   const id = b.item.id;
   const existingRow = state.items.find((i) => i.id === id);
   if (existingRow) state.readHere.set(id, { ...existingRow, read: true });
@@ -2253,7 +2406,7 @@ function cancelActiveTranslation({ quiet = false, leave = false } = {}) {
     }
     if (!quiet) {
       state.translationStopped = true;
-      if (state.reader?.translation) saveReaderCache(id, state.reader).catch(() => {});
+      if (state.reader?.translation) saveReaderCache(id, state.reader, { field: "translation" }).catch(storageError);
     }
   }
   updateTranslationBar();
@@ -2271,6 +2424,7 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
   if (!b) return;
   const itemId = b.item.id;
   if (!state.ai?.translation_configured) {
+    if (automatic) return;
     toast("Configure an API key in Translation Settings first.");
     openAiModal("translation");
     return;
@@ -2364,7 +2518,7 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
         segments: done.segments || state.reader.translation?.segments || {},
       };
       state.translationStopped = !done.complete;
-      saveReaderCache(itemId, state.reader).catch(() => {});
+      saveReaderCache(itemId, state.reader, { field: "translation" }).catch(storageError);
       renderReader({ preserveScroll: true });
     } else {
       updateTranslationBar();
@@ -2408,14 +2562,23 @@ function restoreTranslation(b) {
   $("translation-bar-retry").textContent = "Continue";
 }
 
-function applyReaderAI(b) {
+async function applyReaderAI(b) {
   if (!b || b !== state.reader) return;
-  if (b.auto_translate && !rememberedTranslation(b) && !state.translatingItemId) {
+  const autoTranslate = b.auto_translate && !rememberedTranslation(b) && !state.translatingItemId;
+  const autoSummary = b.auto_summarize && !b.summary;
+  if (autoTranslate || autoSummary) {
+    const request = state.readerRequest;
+    const fresh = await getAiSettings().catch(() => null);
+    if (request !== state.readerRequest || !sameReaderVersion(state.reader, b)) return;
+    if (!fresh) return;
+    state.ai = fresh;
+  }
+  if (autoTranslate && state.ai?.translation_configured && !rememberedTranslation(b) && !state.translatingItemId) {
     setReadingMode(preferredTranslation(), true);
   }
   if (b.auto_summarize) {
     if (b.summary) { state.showSummary = true; renderSummaryPanel(b); }
-    else triggerSummarize(false, true);
+    else if (state.ai?.summary_configured) triggerSummarize(false, true);
   }
 }
 
@@ -2465,6 +2628,7 @@ async function triggerSummarize(force = false, automatic = false) {
   if (!b) return;
   const itemId = b.item.id;
   if (!state.ai?.summary_configured) {
+    if (automatic) return;
     toast("Configure an AI provider for Summaries first.");
     openAiModal("summary");
     return;
@@ -2475,9 +2639,9 @@ async function triggerSummarize(force = false, automatic = false) {
   renderSummaryPanel(state.reader);
   try {
     const summary = await summarizeItem(itemId, force, automatic);
-    if (state.activeItemId === itemId && state.reader) {
+    if (state.activeItemId === itemId && sameReaderVersion(b, state.reader)) {
       state.reader.summary = summary;
-      saveReaderCache(itemId, state.reader).catch(() => {});
+      saveReaderCache(itemId, state.reader, { field: "summary" }).catch(storageError);
     }
   } catch (err) {
     handleError(err);
@@ -2497,6 +2661,13 @@ function updateSortMenu() {
     btn.classList.toggle("active", active);
     btn.querySelector(".menu-check").textContent = active ? "\u2713" : "";
   }
+}
+
+function setOriginalLink(link, value) {
+  const url = externalUrl(value);
+  link.hidden = !url;
+  if (url) link.href = url;
+  else link.removeAttribute("href");
 }
 
 function renderReader(opts = {}) {
@@ -2592,12 +2763,7 @@ function renderReader(opts = {}) {
 
   $("btn-delete-item").hidden = item.kind === "feed";
 
-  if (item.url) {
-    $("btn-original").hidden = false;
-    $("btn-original").href = item.url;
-  } else {
-    $("btn-original").hidden = true;
-  }
+  setOriginalLink($("btn-original"), item.url);
 
   // Beside-reader Contents panel + Bottom SequenceBar
   if (b.series) {
@@ -2717,9 +2883,11 @@ function renderReader(opts = {}) {
     }, { once: true });
   }
 
-  state.lastSentBlock = null;
-  state.lastSentOffset = 0;
-  state.restoredPoint = null;
+  if (preserveScrollTop === null) {
+    state.lastSentBlock = null;
+    state.lastSentOffset = 0;
+    state.restoredPoint = null;
+  }
   if (preserveScrollTop !== null) {
     scroller.scrollTop = preserveScrollTop;
     if (savedBlock) {
@@ -2894,7 +3062,9 @@ function scheduleProgressReport() {
 async function flushProgress(force = false, keepalive = false) {
   clearTimeout(state.progressTimer);
   const b = state.reader;
-  if (!b || !state.activeItemId) return;
+  const generation = sessionGeneration;
+  if (!b || !state.session || state.activeItemId !== b.item.id || state.progressLocked ||
+      !sessionCurrent(generation)) return;
   // Merely displaying a remote position must not overwrite the browser's
   // own last stop. Explicitly going back clears the remote prompt first.
   if (state.remoteResume && state.restoredPoint &&
@@ -2917,53 +3087,44 @@ async function flushProgress(force = false, keepalive = false) {
   const approxProgression = pos.at_end
     ? 1
     : Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
-  const localOp = {
-    type: "progress",
-    itemId: b.item.id,
-    payload: { ...pos, force, progression: approxProgression },
-    createdAt: Date.now(),
-  };
+  const id = b.item.id;
+  const op = progressOp(b, pos, force, approxProgression);
+  state.reader = applyOpToBundle(b, op);
+  state.progressWrites.delete(id);
+  if (state.isOffline || state.pendingOpsCount) return queueChange(op);
 
-  // Keep in-memory & cached bundle resume point up to date immediately
-  if (state.reader?.item.id === b.item.id) {
-    state.reader = applyOpToBundle(state.reader, localOp);
-    saveReaderCache(b.item.id, state.reader).catch(() => {});
-  }
-
-  if (state.isOffline) {
-    state.pendingOpsCount = await enqueueOfflineOp(localOp);
-    setSyncFooter("offline");
-    return;
-  }
-
+  // Keep the display responsive. A later unread/reset or progress write
+  // invalidates this request even if it returns after a page turn.
+  state.progressWrites.set(id, op);
+  applyOpAcrossCaches(op).catch(storageError);
+  const current = () => sessionCurrent(generation) && state.progressWrites.get(id) === op;
   try {
-    const updated = await saveProgress(
-      b.item.id,
-      { ...pos, force },
-      keepalive
-    );
-    if (updated && sameReaderVersion(state.reader, b)) {
-      state.reader.item.progress = updated.progress;
-      state.reader.item.finished = updated.finished;
-      state.reader.item.read = updated.read;
-      if (state.reader.resume) {
-        state.reader.resume.progression = updated.progress;
-      }
-      saveReaderCache(b.item.id, state.reader).catch(() => {});
-      const row = state.items.find((i) => i.id === b.item.id);
-      if (row) {
-        row.progress = updated.progress;
-        row.finished = updated.finished;
-        row.read = updated.read;
-      }
+    const updated = await saveProgress(id, op.payload, keepalive);
+    if (!current() || !updated || !sameReaderVersion(state.reader, b)) return;
+    for (const item of [state.reader.item, state.items.find(i => i.id === id)]) {
+      if (!item) continue;
+      item.progress = updated.progress;
+      item.finished = updated.finished;
+      item.read = updated.read;
     }
+    if (state.reader.resume) state.reader.resume.progression = updated.progress;
   } catch (err) {
-    if (isNetworkError(err)) {
-      setOfflineState(true);
-      state.pendingOpsCount = await enqueueOfflineOp(localOp);
-      setSyncFooter("offline");
-    }
+    if (!current()) return;
+    if (isNetworkError(err)) await queueChange(op);
+    else handleError(err);
+  } finally {
+    if (current()) state.progressWrites.delete(id);
   }
+}
+
+function lockUnreadProgress(id) {
+  state.progressWrites.delete(id);
+  if (state.reader?.item.id !== id) return;
+  clearTimeout(state.progressTimer);
+  state.progressLocked = true;
+  state.scrollIntentUntil = 0;
+  state.lastSentBlock = null;
+  state.lastReaderScrollTop = $("reader-scroll").scrollTop;
 }
 
 /* ---------- Item Mutations ---------- */
@@ -2985,6 +3146,7 @@ function applyLocalMark(id, mark, opts = {}) {
       item.read = false;
       item.finished = false;
       item.progress = 0;
+      item.last_read_at = null;
       if (wasRead && item.kind === "feed") {
         feedDelta = 1;
         feedId = item.feed_id;
@@ -2994,6 +3156,7 @@ function applyLocalMark(id, mark, opts = {}) {
     if (mark === "unstar") item.starred = false;
   };
   apply(state.reader?.item);
+  if (mark === "unread") state.readHere.delete(id);
   if (mark === "unread" && state.reader?.item.id === id) {
     state.reader.resume = null;
     state.restoredPoint = null;
@@ -3018,26 +3181,26 @@ function applyLocalMark(id, mark, opts = {}) {
 }
 
 async function markItemState(id, mark, opts = {}) {
+  const generation = sessionGeneration;
   const op = { type: "mark", itemId: id, mark, createdAt: Date.now() };
-  if (state.isOffline) {
+  if (mark === "unread") lockUnreadProgress(id);
+  if (state.isOffline || state.pendingOpsCount) {
     applyLocalMark(id, mark, opts);
-    state.pendingOpsCount = await enqueueOfflineOp(op);
-    setSyncFooter("offline");
-    return;
+    return queueChange(op);
   }
   try {
     await rpc("items.mark", { ids: [id], mark });
+    if (!sessionCurrent(generation)) return;
     applyLocalMark(id, mark, opts);
-    applyOpAcrossCaches(op).catch(() => {});
+    applyOpAcrossCaches(op).catch(storageError);
     loadNavigation().catch(() => {});
   } catch (err) {
+    if (!sessionCurrent(generation)) return;
     if (isNetworkError(err)) {
-      setOfflineState(true);
       applyLocalMark(id, mark, opts);
-      state.pendingOpsCount = await enqueueOfflineOp(op);
-      setSyncFooter("offline");
-      return;
+      return queueChange(op);
     }
+    if (mark === "unread" && state.reader?.item.id === id) state.progressLocked = false;
     throw err;
   }
 }
@@ -3062,6 +3225,8 @@ async function updateFullText(automatic, markIfRecovered = false) {
   const empty = $("doc-body")?.querySelector(".empty-state div");
   if (empty) empty.textContent = "Loading full text…";
   try {
+    const cached = await loadReaderCache(b.item.id).catch(storageError);
+    if (state.readerRequest !== request) return;
     const updated = automatic
       ? await applyFullTextRule(b.item.id)
       : await setFullText(b.item.id, nextOn);
@@ -3076,10 +3241,11 @@ async function updateFullText(automatic, markIfRecovered = false) {
       }
       state.reader = updated;
       restoreTranslation(updated);
-      saveReaderCache(b.item.id, updated).catch(() => {});
-      state.cachedReaderIds.add(b.item.id);
+      saveReaderCache(b.item.id, updated, { expectedRevision: cached?.revision ?? null }).then(row => {
+        if (row && state.readerRequest === request) state.cachedReaderIds.add(b.item.id);
+      }).catch(storageError);
       const images = extractBundleImageUrls(updated);
-      if (images.length) cacheMediaUrls(images, { concurrency: 3 }).catch(() => {});
+      if (images.length) cacheMediaUrls(images, { concurrency: 3, signal: sessionSignal() }).catch(() => {});
       renderReader();
       if (!automatic) applyReaderAI(updated);
       if (markIfRecovered && !b.document?.blocks?.length) await markOpenedFeed();
@@ -3505,7 +3671,13 @@ function setupResizeHandle() {
   handle.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     handle.setPointerCapture(e.pointerId);
-    dragging = { startX: e.clientX, startWidth: state.listWidth };
+    const scroller = $("reader-scroll");
+    dragging = {
+      startX: e.clientX, startWidth: state.listWidth,
+      request: state.readerRequest,
+      restore: state.reader && holdScroll(scroller, $("doc-body")?.querySelectorAll(".doc-block[data-block-id]") ?? [],
+        state.readerAtEnd === state.reader.item.id),
+    };
     ws.classList.add("is-dragging", "is-resizing");
   });
 
@@ -3515,6 +3687,10 @@ function setupResizeHandle() {
     if (next !== state.listWidth) {
       state.listWidth = next;
       applyLayout();
+      if (dragging.restore && dragging.request === state.readerRequest) {
+        dragging.restore();
+        state.lastReaderScrollTop = $("reader-scroll").scrollTop;
+      }
     }
   });
 
@@ -3548,6 +3724,7 @@ function openSearchPalette() {
 }
 
 function closeSearchPalette() {
+  state.paletteRequest++;
   state.paletteOpen = false;
   $("search-modal").hidden = true;
   clearTimeout(state.paletteTimer);
@@ -3580,7 +3757,9 @@ function renderPaletteResults() {
 }
 
 async function runPaletteSearch(query) {
+  const request = ++state.paletteRequest;
   const q = query.trim();
+  const stale = () => request !== state.paletteRequest || !state.paletteOpen || $("palette-input").value.trim() !== q;
   $("palette-pin-btn").hidden = !q;
   if (!q) {
     state.paletteItems = [];
@@ -3618,7 +3797,7 @@ async function runPaletteSearch(query) {
   try {
     if (state.isOffline) throw Object.assign(new Error("Offline"), { isNetworkError: true });
     const res = await rpc("search", { query: q, limit: 30, local: true });
-    if ($("palette-input").value.trim() !== q) return;
+    if (stale()) return;
     const hitItems = (res.hits || []).map((h) => ({
       group: "Full-Text Matches",
       kind: "item",
@@ -3630,10 +3809,11 @@ async function runPaletteSearch(query) {
     state.paletteSelected = 0;
     renderPaletteResults();
   } catch (err) {
+    if (stale()) return;
     if (isNetworkError(err)) {
       setOfflineState(true);
       const cached = await getAllCachedItems();
-      if ($("palette-input").value.trim() !== q) return;
+      if (stale()) return;
       const hitItems = searchCachedItems(q, cached, 30).map((h) => ({
         group: "Cached Offline",
         kind: "item",
@@ -3764,11 +3944,7 @@ function renderMorePopover() {
     dlPdf.href = "/api/items/" + encodeURIComponent(item.id) + "/file";
   }
 
-  const orig = $("more-original");
-  orig.hidden = !item.url;
-  if (item.url) {
-    orig.href = item.url;
-  }
+  setOriginalLink($("more-original"), item.url);
 
   $("more-delete").hidden = item.kind === "feed";
 }
@@ -4367,14 +4543,15 @@ async function markCollectionEntryUnread(entry) {
       const chIds = (detail.chapters || []).map((c) => c.id);
       if (chIds.length > 0) ids = chIds;
     }
+    for (const id of ids) lockUnreadProgress(id);
     await rpc("items.mark", { ids, mark: "unread" });
     if (state.reader && ids.includes(state.reader.item.id)) {
-      state.reader.item.read = false;
-      state.reader.item.finished = false;
-      state.reader.item.progress = 0;
-      syncReaderStatusButtons();
+      applyLocalMark(state.reader.item.id, "unread");
     }
-    if (state.reader?.series?.id === entry.series_id) {
+    for (const id of ids) {
+      if (state.cachedReaderIds.has(id)) applyOpAcrossCaches({ itemId: id, type: "mark", mark: "unread" }).catch(storageError);
+    }
+    if (entry.series_id && state.reader?.series?.id === entry.series_id) {
       for (const ch of state.reader.series.chapters) {
         ch.finished = false;
         ch.progress = 0;
@@ -4866,11 +5043,11 @@ function resolveContextMenu(target) {
           submenu: buildFeedFullTextSubmenu(feed),
         },
       ];
-      if (feed.site_url) {
+      if (externalUrl(feed.site_url)) {
         items.push({ type: "sep" });
         items.push({
           label: "Open Site in Browser",
-          action: () => window.open(feed.site_url, "_blank", "noopener,noreferrer"),
+          action: () => window.open(externalUrl(feed.site_url), "_blank", "noopener,noreferrer"),
         });
         items.push({
           label: "Copy Site Link",
@@ -5039,9 +5216,13 @@ function resolveContextMenu(target) {
             if (isActive) {
               await toggleFullText();
             } else {
+              const generation = sessionGeneration;
+              const cached = await loadReaderCache(item.id);
+              if (!sessionCurrent(generation)) return;
               const updated = await setFullText(item.id, true);
-              await saveReaderCache(item.id, updated);
-              state.cachedReaderIds.add(item.id);
+              if (!sessionCurrent(generation)) return;
+              const row = await saveReaderCache(item.id, updated, { expectedRevision: cached?.revision ?? null });
+              if (row && sessionCurrent(generation)) state.cachedReaderIds.add(item.id);
               toast("Loaded full text.");
             }
           },
@@ -5089,10 +5270,10 @@ function resolveContextMenu(target) {
           action: () => triggerDownload(epubExportUrl(item.id, false)),
         });
       }
-      if (item.url) {
+      if (externalUrl(item.url)) {
         items.push({
           label: "Open in Browser",
-          action: () => window.open(item.url, "_blank", "noopener,noreferrer"),
+          action: () => window.open(externalUrl(item.url), "_blank", "noopener,noreferrer"),
         });
         items.push({
           label: "Copy Link",
@@ -5154,11 +5335,11 @@ function resolveContextMenu(target) {
           action: () => triggerDownload(epubExportUrl(entry.id, false)),
         });
       }
-      if (entry.url) {
+      if (externalUrl(entry.url)) {
         items.push({ type: "sep" });
         items.push({
           label: "Open in Browser",
-          action: () => window.open(entry.url, "_blank", "noopener,noreferrer"),
+          action: () => window.open(externalUrl(entry.url), "_blank", "noopener,noreferrer"),
         });
         items.push({
           label: "Copy Link",
@@ -5192,14 +5373,9 @@ function resolveContextMenu(target) {
           label: "Mark as Unread",
           disabled: !hasBeenRead,
           action: async () => {
-            await rpc("items.mark", { ids: [ch.id], mark: "unread" });
+            await markItemState(ch.id, "unread");
             ch.finished = false;
             ch.progress = 0;
-            if (state.reader?.item.id === ch.id) {
-              state.reader.item.read = false;
-              state.reader.item.finished = false;
-              state.reader.item.progress = 0;
-            }
             renderReader({ preserveScroll: true });
             loadNavigation().catch(() => {});
             toast("Marked chapter as unread.");
@@ -5259,8 +5435,8 @@ function resolveContextMenu(target) {
       });
     } else if (anchor) {
       const rawHref = anchor.getAttribute("href") || "";
-      if (rawHref && !rawHref.startsWith("#")) {
-        const href = anchor.href;
+      if (externalUrl(rawHref)) {
+        const href = externalUrl(rawHref);
         if (items.length > 0) items.push({ type: "sep" });
         items.push({
           label: "Open Link in New Tab",
@@ -5559,13 +5735,16 @@ function wireEvents() {
     errEl.textContent = "";
     btn.disabled = true;
     try {
-      const session = await pairDevice(
-        $("pair-code").value.trim(),
-        $("pair-name").value.trim()
-      );
+      const session = await withAuthLock(async () => {
+        const paired = await pairDevice($("pair-code").value.trim(), $("pair-name").value.trim());
+        clearTimeout(logoutTimer);
+        await clearAllPrivateData();
+        activateSession(paired, true);
+        await saveSessionCache(paired).catch(storageError);
+        return paired;
+      });
       $("pair-code").value = "";
-      await saveSessionCache(session);
-      await enterApp(session, { offline: false });
+      if (sessionCurrent(sessionGeneration)) await enterApp(session, { offline: false });
     } catch (err) {
       errEl.textContent = err.message;
     } finally {
@@ -5687,9 +5866,16 @@ function wireEvents() {
     btn.disabled = true;
     setSyncFooter("refreshing");
     try {
-      state.session = await refreshServer();
+      const generation = sessionGeneration;
+      const session = await refreshServer();
+      if (!sessionCurrent(generation)) return;
+      if (session.device_id !== state.session.device_id || session.server_id !== state.session.server_id) {
+        showPairView("Session changed. Reload to continue.");
+        return;
+      }
+      state.session = session;
       setOfflineState(false);
-      saveSessionCache(state.session).catch(() => {});
+      saveSessionCache(state.session).catch(storageError);
       updateSessionInfo();
       await flushOfflineQueue();
       await Promise.all([loadNavigation(), loadList(true, { retainPages: true })]);
@@ -6058,13 +6244,7 @@ function wireEvents() {
   });
   $("btn-sign-out").addEventListener("click", async () => {
     closeAiModal({ fromPopState: true });
-    closePopovers();
-    try {
-      await logoutDevice();
-    } catch (_) {}
-    await clearAllPrivateData();
-    await refreshCachedReaderSets();
-    showPairView();
+    signOut().catch(handleError);
   });
 
   // PWA Install actions (Sidebar dismissible banner & Settings)
@@ -6107,6 +6287,8 @@ function wireEvents() {
           ? `Cached ${count} ${count === 1 ? "article" : "articles"} offline.`
           : "Recent articles are already cached."
       );
+    } catch (err) {
+      handleError(err);
     } finally {
       btn.disabled = false;
     }
@@ -6300,6 +6482,18 @@ function wireEvents() {
     $("lightbox-img").removeAttribute("src");
   });
 
+  // A resize, image decode or translation reflow can fire scroll events.
+  // Unlock an unread article only on movement following user input.
+  const scrollIntent = () => {
+    if (state.progressLocked) state.scrollIntentUntil = performance.now() + 1000;
+  };
+  for (const type of ["wheel", "touchmove", "pointerdown"]) {
+    $("reader-scroll").addEventListener(type, scrollIntent, { passive: true });
+  }
+  document.addEventListener("keydown", e => {
+    if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(e.key)) scrollIntent();
+  });
+
   // Scroll progress tracking & edge-settle timestamp
   $("reader-stage").addEventListener(
     "scroll",
@@ -6310,11 +6504,12 @@ function wireEvents() {
       // particular article was pinned to the bottom in the old viewport.
       state.readerAtEnd = e.target.scrollHeight - top - e.target.clientHeight < 1 ? state.reader?.item.id : null;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
+        if (performance.now() < state.scrollIntentUntil) state.progressLocked = false;
         state.restoredPoint = null;
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
       }
-      scheduleProgressReport();
+      if (!state.progressLocked) scheduleProgressReport();
     },
     { passive: true, capture: true }
   );
@@ -6331,8 +6526,19 @@ function wireEvents() {
   window.addEventListener("offline", () => {
     setOfflineState(true);
   });
+  window.addEventListener("storage", event => {
+    if (event.key === SESSION_KEY && !sessionCurrent(sessionGeneration)) {
+      showPairView(logoutPending() ? LOCKED_MESSAGE : "Session changed. Reload to continue.");
+    } else if (event.key === QUEUE_KEY && state.session) {
+      loadOfflineQueue().then(q => updatePending(q.length, q[0]?.retryAt)).catch(storageError);
+    }
+  });
+  window.addEventListener("pageshow", () => {
+    if (state.session && !sessionCurrent(sessionGeneration)) showPairView();
+  });
   window.addEventListener("online", () => {
-    if (state.session) {
+    if (logoutPending()) retryLogout();
+    else if (state.session) {
       revalidateOnline().catch(() => {});
     }
   });
@@ -6655,8 +6861,8 @@ function wireEvents() {
       markItemState(it.id, it.starred ? "unstar" : "star").catch(handleError);
     } else if (e.key === "f" && state.reader && !$("btn-fulltext").hidden) {
       toggleFullText();
-    } else if (e.key === "v" && state.reader?.item.url) {
-      window.open(state.reader.item.url, "_blank", "noopener,noreferrer");
+    } else if (e.key === "v" && externalUrl(state.reader?.item.url)) {
+      window.open(externalUrl(state.reader.item.url), "_blank", "noopener,noreferrer");
     } else if (e.key === "[" && state.reader?.series?.prev_item_id) {
       openItem(state.reader.series.prev_item_id, { arrival: "above" });
     } else if (e.key === "]" && state.reader?.series?.next_item_id) {
@@ -6691,19 +6897,34 @@ async function boot() {
     });
   }
 
+  await restoreSession();
+}
+
+async function restoreSession() {
+  if (logoutPending()) {
+    showPairView(LOCKED_MESSAGE);
+    await retryLogout();
+    return;
+  }
+  const generation = sessionGeneration;
   try {
     const session = await getSession();
-    await saveSessionCache(session);
-    await enterApp(session, { offline: false });
+    if (!sessionCurrent(generation)) return;
+    const prev = await loadSessionCache().catch(() => null);
+    if (!sessionCurrent(generation)) return;
+    if (prev && (prev.device_id !== session.device_id || prev.server_id !== session.server_id)) {
+      await clearAllPrivateData();
+    }
+    await saveSessionCache(session).catch(storageError);
+    if (sessionCurrent(generation)) await enterApp(session, { offline: false });
   } catch (err) {
     if (err instanceof UnauthorizedError) {
-      await clearAllPrivateData();
-      showPairView();
+      await expireSession();
       return;
     }
     if (isNetworkError(err)) {
-      const cachedSession = await loadSessionCache();
-      if (cachedSession) {
+      const cachedSession = await loadSessionCache().catch(() => null);
+      if (cachedSession && sessionCurrent(generation)) {
         await enterApp(cachedSession, { offline: true });
         return;
       }
