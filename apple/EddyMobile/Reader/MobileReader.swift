@@ -299,19 +299,15 @@ private struct OpenReader: View {
 
     var body: some View {
         readingSurface
-        .task(id: input.visible ? reload : nil) {
-            guard !Task.isCancelled else { return }
+        .onChange(of: input.visible, initial: true) {
             // An iPad list selection can supersede a turn while its item loads.
             if let target = motion.turn?.target, target != input.item.id || !input.visible {
                 motion.turn = nil
             }
-            if input.visible {
-                await session.open()
-            } else {
-                session.close()
-            }
+            session.setVisible(input.visible)
         }
-        .onDisappear { session.close() }
+        .task(id: reload) { if reload > 0 { await session.open() } }
+        .onDisappear { session.close(erased: store.erased) }
         .onChange(of: phase) { _, phase in
             if phase != .active {
                 completion = .idle
@@ -321,15 +317,13 @@ private struct OpenReader: View {
         .onChange(of: input.item.starred) { _, value in session.starred = value }
         .onChange(of: input.item.read) { _, value in session.read = value }
         .onChange(of: store.aiSettingsChange) { _, change in
-            guard input.visible, !session.loading else { return }
+            guard !session.loading else { return }
             session.refreshAI(role: change?.role)
-            if change?.role == .translation { Task { await session.applyRules() } }
         }
-        .onChange(of: store.readingRules(for: input.item.sourceId)) { old, new in
+        .onChange(of: store.translationCache) { _, next in session.refreshTranslationCache(next) }
+        .onChange(of: store.summaryCache) { _, next in session.refreshSummaryCache(next) }
+        .onChange(of: store.readingRules(for: input.item.sourceId)) {
             guard input.visible, !session.loading else { return }
-            if old.targetLanguage != new.targetLanguage || old.provider != new.provider {
-                session.refreshAI(role: .translation)
-            }
             Task { await session.applyRules() }
         }
         .onChange(of: session.codeMenu) { _, id in
@@ -351,7 +345,13 @@ private struct OpenReader: View {
         .alert("Reader", isPresented: Binding(get: { session.message != nil && sheet == nil }, set: {
             if !$0 { session.message = nil }
         })) {
-            Button("OK") { session.message = nil }
+            if session.needsConfirmation {
+                Button("Continue with New Model") { session.confirmContinuation() }
+                Button("Translate Again") { session.translateAgain() }
+                Button("Cancel", role: .cancel) { session.cancelProviderChange() }
+            } else {
+                Button("OK") { session.message = nil }
+            }
         } message: {
             Text(session.message ?? "")
         }
@@ -758,7 +758,7 @@ private struct OpenReader: View {
                 }
             }
             Button("Translate Again", systemImage: "arrow.clockwise") {
-                session.choose(session.language == .original ? session.preferred : session.language, force: true)
+                session.translateAgain()
             }
         }
         Button("Translation Settings", systemImage: "gearshape") { setup = MobileAIPage(id: .translation) }
@@ -819,8 +819,8 @@ private struct OpenReader: View {
                         }
                         if let failure = session.summaryFailure {
                             if session.paired {
-                                Button("Try Local") { session.summarize(server: false) }
-                                Button("Try Server") { session.summarize(server: true) }
+                                Button("Try Local") { session.summarize(force: true, server: false) }
+                                Button("Try Server") { session.summarize(force: true, server: true) }
                             }
                             Text(failure).foregroundStyle(Theme.danger)
                         } else if session.summary == nil && !session.summarizing {

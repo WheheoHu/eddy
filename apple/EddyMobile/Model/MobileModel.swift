@@ -44,14 +44,31 @@ final class MobileModel {
     var aiSettingsChange: AISettingsChange?
     private var aiSettings: AiSettingsView?
 
+    struct TranslationCache: Equatable {
+        let language: String
+        let glossary: String
+        let paired: Bool
+    }
+
+    struct SummaryCache: Equatable {
+        let language: String
+        let paired: Bool
+    }
+
+    var translationCache: TranslationCache? {
+        aiSettings.map { TranslationCache(language: $0.targetLanguage, glossary: $0.glossary, paired: status?.mode == .server) }
+    }
+
+    var summaryCache: SummaryCache? {
+        aiSettings.map { SummaryCache(language: $0.summaryLanguage, paired: status?.mode == .server) }
+    }
+
     /// Limit live rule updates to the current subscription. Reading progress,
     /// unread counts and changes to other feeds must not restart the reader.
     struct ReadingRules: Equatable {
         let fullText: FullTextModeView?
         let translations: Set<AutoRuleView>
         let dailyLimit: UInt32?
-        let targetLanguage: String?
-        let provider: ProviderView?
     }
 
     func readingRules(for sourceID: String?) -> ReadingRules {
@@ -66,8 +83,7 @@ final class MobileModel {
         })
         let settings = rules.isEmpty ? nil : aiSettings
         return ReadingRules(fullText: source?.fullText, translations: rules,
-                            dailyLimit: settings?.translationDailyLimit, targetLanguage: settings?.targetLanguage,
-                            provider: settings?.translationProvider)
+                            dailyLimit: settings?.translationDailyLimit)
     }
     private(set) var refreshing = false
     var message: String?

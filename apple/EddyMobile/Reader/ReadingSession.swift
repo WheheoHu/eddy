@@ -62,8 +62,8 @@ final class ReadingSession {
     var reflow = false
     var language = ReadingLanguage.original
     private(set) var paired = false
-    private(set) var needsConfirmation = false
-    private var pendingServer: Bool?
+    private(set) var pendingTargetServer: Bool?
+    var needsConfirmation: Bool { pendingTargetServer != nil }
     var preferred: ReadingLanguage {
         UserDefaults.standard.string(forKey: "reader.translationMode") == "Translation" ? .translation : .bilingual
     }
@@ -84,7 +84,17 @@ final class ReadingSession {
     }
 
     func confirmContinuation() {
-        choose(language == .original ? preferred : language, server: pendingServer, acceptChange: true)
+        guard let pendingTargetServer else { return }
+        choose(language == .original ? preferred : language, server: pendingTargetServer, acceptChange: true)
+    }
+
+    func translateAgain() {
+        choose(language == .original ? preferred : language, force: true, server: pendingTargetServer)
+    }
+
+    func cancelProviderChange() {
+        if needsConfirmation { message = nil }
+        pendingTargetServer = nil
     }
 
     func pauseTranslation() {
@@ -160,12 +170,15 @@ final class ReadingSession {
     private let isPDF: Bool
     private let isFeed: Bool
     @ObservationIgnored private var active = false
+    @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var translationTask: Task<Void, Never>?
     @ObservationIgnored private var translationRun = 0
     @ObservationIgnored private var runSegments: [String: String] = [:]
     @ObservationIgnored private var batchUpdate: Task<Void, Never>?
     @ObservationIgnored private var targetLanguage = ""
+    @ObservationIgnored private var translationCache: MobileModel.TranslationCache?
+    @ObservationIgnored private var summaryCache: MobileModel.SummaryCache?
     @ObservationIgnored private var translationFocus: String?
     @ObservationIgnored private var summaryTask: Task<Void, Never>?
     @ObservationIgnored private var lastBlock: (id: String, offset: Int, atEnd: Bool)?
@@ -182,6 +195,18 @@ final class ReadingSession {
         self.read = item.read
         self.progress = item.progress
         self.changed = changed
+    }
+
+    // A compact list can cover the article before even its first load finishes.
+    // Only the item's lifetime owns that load and the translations it starts.
+    func setVisible(_ visible: Bool) {
+        guard visible else { flush(); return }
+        guard !active, opening == nil else { return }
+        opening = Task {
+            guard !Task.isCancelled else { return }
+            await open()
+            if !Task.isCancelled { opening = nil }
+        }
     }
 
     func open() async {
@@ -204,7 +229,7 @@ final class ReadingSession {
                 body = try await engine.document(itemId: itemID)
                 guard current(visit) else { return }
                 canRecoverFullText = isFeed && !isPDF && sourceURL != nil && body?.blocks.isEmpty != false
-            } catch let EddyError.UpgradeRequired(reason) {
+            } catch let EddyError.UpgradeRequired(message: reason) {
                 guard current(visit) else { return }
                 failure = reason
             } catch {
@@ -286,11 +311,20 @@ final class ReadingSession {
         active && visit == generation && !Task.isCancelled
     }
 
-    func close() {
+    func close(erased: Bool = false) {
         active = false
+        opening?.cancel()
+        opening = nil
         pull = nil
         generation += 1
-        flush()
+        if erased {
+            pendingWrite?.cancel()
+            fullTextRequest?.cancel()
+            translationTask?.cancel()
+            translating = false
+        } else {
+            flush()
+        }
         stopTranslation(leaving: true)
         stopSummary()
     }
@@ -308,7 +342,7 @@ final class ReadingSession {
         failure = nil
         thread = ThreadViewOptions()
         language = .original
-        needsConfirmation = false
+        cancelProviderChange()
         document = body
         if body?.origin == .feed {
             emptyFeedVersion = body?.blocks.isEmpty == true
@@ -335,18 +369,31 @@ final class ReadingSession {
         refreshAI()
     }
 
+    // A late initial library snapshot must not interrupt an already matching run.
+    func refreshTranslationCache(_ next: MobileModel.TranslationCache?) {
+        guard active, !loading, let next, next != translationCache else { return }
+        refreshAI(role: .translation)
+    }
+
+    func refreshSummaryCache(_ next: MobileModel.SummaryCache?) {
+        guard active, !loading, let next, next != summaryCache else { return }
+        refreshAI(role: .summary)
+    }
+
     // Saving one provider while the other is generating must not cancel it.
     func refreshAI(role: AiRoleView? = nil) {
         paired = (try? engine.status().mode) == .server
         let ai = try? engine.aiSettings()
         if role != .translation {
+            summaryCache = ai.map { .init(language: $0.summaryLanguage, paired: paired) }
             stopSummary()
             summaryFailure = nil
             canGenerateSummary = paired || ai?.summaryProvider != nil && engine.hasAiRoleKey(role: .summary)
             summary = try? engine.cachedSummary(itemId: itemID)
         }
         guard role != .summary else { return }
-        stopTranslation()
+        translationCache = ai.map { .init(language: $0.targetLanguage, glossary: $0.glossary, paired: paired) }
+        stopTranslation(leaving: true)
         targetLanguage = ai?.targetLanguage ?? ""
         canGenerateTranslation = paired || ai?.translationProvider != nil && engine.hasAiRoleKey(role: .translation)
         let cached = try? engine.cachedTranslation(itemId: itemID)
@@ -555,9 +602,10 @@ final class ReadingSession {
             if let pdf {
                 _ = try engine.recordPageProgress(itemId: itemID, page: UInt32(page),
                                                   pageCount: UInt32(pdf.pageCount), force: force)
-            } else if let lastBlock {
-                _ = try engine.recordProgress(itemId: itemID, blockId: lastBlock.id,
-                                              offset: UInt32(clamping: lastBlock.offset), atEnd: lastBlock.atEnd, force: force)
+            } else if let lastBlock, let hash = document?.contentHash {
+                _ = try engine.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: lastBlock.id,
+                                                       offset: UInt32(clamping: lastBlock.offset),
+                                                       atEnd: lastBlock.atEnd, force: force)
             }
         } catch {
             if active { message = "Unable to save your reading position." }
@@ -571,7 +619,7 @@ final class ReadingSession {
             remember(mode)
             if mode != .original { UserDefaults.standard.set(mode.rawValue, forKey: "reader.translationMode") }
         }
-        needsConfirmation = false
+        cancelProviderChange()
         language = mode
         if mode == .original {
             stopTranslation()
@@ -585,7 +633,11 @@ final class ReadingSession {
         let run = translationRun
         // Continue may keep a partial translation. A forced retry must not
         // mix paragraphs left by a previous model with the incoming batches.
-        runSegments = force ? [:] : translation?.segments ?? [:]
+        if force {
+            translation = nil
+            translationRevision += 1
+        }
+        runSegments = translation?.segments ?? [:]
         translationFocus = lastBlock?.id ?? textTarget?.block
         if let translationFocus { engine.setTranslationFocus(itemId: itemID, blockId: translationFocus) }
         let batches = ReadingBatches { [weak self] segments in
@@ -622,10 +674,10 @@ final class ReadingSession {
                 guard current(visit), run == translationRun else { return }
                 displayBatches(hash: hash)
                 if translation?.segments.isEmpty != false { language = .original }
-                needsConfirmation = String(describing: error).contains("provider changed")
-                if needsConfirmation {
-                    pendingServer = server
-                    message = "The model changed. Hold Translate to continue with the new model or translate again."
+                guard !automatic else { return }
+                if case let EddyError.ProviderChanged(targetServer: targetServer, message: _) = error {
+                    pendingTargetServer = targetServer
+                    message = "The model changed. Continue with the new model or translate again from the beginning?"
                     return
                 }
                 message = "Translation stopped. Check your provider and connection, then try again from Translate."
@@ -666,13 +718,15 @@ final class ReadingSession {
     }
 
     private func stopTranslation(leaving: Bool = false) {
+        cancelProviderChange()
         translationRun += 1
         clearBatches()
         // Keep the UniFFI future alive until it sends the explicit Stop
         // and persists the last batch. Leaving a paired job never sends Stop.
         if leaving { translationTask = nil }
         if translating {
-            if !leaving || !paired { engine.cancelTranslation(itemId: itemID) }
+            if leaving { engine.leaveTranslation(itemId: itemID) }
+            else { engine.cancelTranslation(itemId: itemID) }
             if translation == nil { language = .original }
         }
         translating = false

@@ -689,12 +689,24 @@ extension MobileTests {
 extension MobileTests {
     private class ReaderEngine: EddyEngine, @unchecked Sendable {
         var modes = [String: String]()
+        var leaves = [String]()
+        var translationError: EddyError?
+        var routes = [(server: Bool?, force: Bool, accepted: Bool)]()
+        var progressHash: String?
+        override func leaveTranslation(itemId: String) { leaves.append(itemId) }
+        override func recordProgressVersioned(itemId: String, expectedHash: String, blockId: String,
+                                              offset: UInt32, atEnd: Bool, force: Bool) throws -> Double? {
+            progressHash = expectedHash
+            return nil
+        }
         override func readingMode(itemId: String, hash: String) -> String? { modes[itemId + hash] }
         override func rememberMode(itemId: String, hash: String, mode: String) throws { modes[itemId + hash] = mode }
         override func status() throws -> StatusView { throw CancellationError() }
         override func translateRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?, acceptChange: Bool,
                                       listener: TranslationListener?) async throws -> TranslationView {
-            try await translate(itemId: itemId, force: force, listener: listener)
+            routes.append((server, force, acceptChange))
+            if let translationError { throw translationError }
+            return try await translate(itemId: itemId, force: force, listener: listener)
         }
         override func summarizeRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?) async throws -> SummaryView {
             try await summarize(itemId: itemId, force: force)
@@ -789,9 +801,6 @@ extension MobileTests {
         override func translatedRuns(text: String) -> [RunView] {
             [RunView(text: text, style: 0, link: nil, math: false, image: nil)]
         }
-        override func recordProgress(itemId: String, blockId: String, offset: UInt32,
-                                     atEnd: Bool, force: Bool) throws -> Double? { nil }
-
         override func document(itemId: String) async throws -> DocumentView? {
             let blocks = (0..<60).map { i in
                 let run = RunView(text: "Paragraph \(i) " + String(repeating: "reading ", count: 15),
@@ -1007,6 +1016,174 @@ extension MobileTests {
             XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 1), 280)
             XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 0), columns.listWidth)
         }
+    }
+
+    @MainActor
+    func testCompactOcclusionKeepsLiveTranslationAndItemSwitchLeaves() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.keyed = true
+        defer { engine.translationGate.continuation.finish() }
+        let reader = makeReader(engine)
+        await reader.open()
+        reader.choose(.bilingual)
+        for _ in 0..<100 where engine.requests == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        reader.atTextEnd = true
+        reader.report(block: "first", offset: 4)
+        engine.backgroundFinished = true
+        reader.setVisible(false)
+        XCTAssertEqual(engine.progressHash, "v1")
+        for _ in 0..<100 where reader.translation == nil { try await Task.sleep(for: .milliseconds(10)) }
+        reader.setVisible(true)
+        XCTAssertTrue(reader.translating)
+        XCTAssertEqual(reader.translation?.segments["first"], "Partial")
+        XCTAssertEqual(engine.requests, 1)
+        XCTAssertEqual(engine.leaves, [])
+        XCTAssertEqual(engine.cancellations, 0)
+        reader.close()
+        XCTAssertEqual(engine.leaves, [readerItem.id])
+        XCTAssertEqual(engine.cancellations, 0)
+        let next = makeReader(engine, linkOnly: true)
+        await next.open()
+        next.choose(.bilingual)
+        for _ in 0..<100 where engine.requests == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        next.pauseTranslation()
+        XCTAssertEqual(engine.cancellations, 1)
+        next.close()
+    }
+
+    @MainActor
+    func testMountedReaderOnlyLeavesWhenItemIdentityChanges() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.settings = aiDefaults
+        engine.keyed = true
+        engine.autoTranslate = true
+        defer { engine.translationGate.continuation.finish() }
+        let store = MobileModel(engine: engine)
+        let next = ItemView(id: "second", kind: .feed, format: .article, title: "Next", url: nil,
+                            author: nil, sourceId: nil, sourceTitle: nil, publishedAt: 0, read: true,
+                            starred: false, progress: 0, finished: false, excerpt: nil, lang: nil,
+                            textLen: 1000, seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+        func surface(_ item: ItemView, visible: Bool) -> some View {
+            MobileReader(engine: engine, reading: MobileReading(item: item, contents: [readerItem, next]),
+                         visible: visible, track: nil, back: nil, navigate: { _ in }, changed: {})
+                .environment(store)
+                .frame(width: 390, height: 660)
+        }
+        let host = UIHostingController(rootView: surface(readerItem, visible: true))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        for _ in 0..<100 where engine.requests == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(engine.requests, 1)
+        for visible in [false, true] {
+            host.rootView = surface(readerItem, visible: visible)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(engine.leaves, [])
+            XCTAssertEqual(engine.requests, 1)
+        }
+        engine.autoTranslate = false
+        host.rootView = surface(next, visible: true)
+        for _ in 0..<100 where engine.leaves.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(engine.leaves, [readerItem.id])
+        XCTAssertEqual(engine.cancellations, 0)
+    }
+
+    @MainActor
+    func testProviderConfirmationRoutesBothChoicesToTypedTarget() async throws {
+        for target in [true, false] {
+            for restart in [true, false] {
+                let engine = ReaderEngine(noHandle: .init())
+                engine.keyed = true
+                let reader = makeReader(engine)
+                await reader.open()
+                engine.translationError = .ProviderChanged(targetServer: target, message: "Different executor")
+                reader.choose(.bilingual, server: !target)
+                for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(reader.pendingTargetServer, target)
+                engine.translationError = nil
+                if restart { reader.translateAgain() } else { reader.confirmContinuation() }
+                for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(engine.routes.count, 2)
+                XCTAssertEqual(engine.routes.last?.server, target)
+                XCTAssertEqual(engine.routes.last?.force, restart)
+                XCTAssertEqual(engine.routes.last?.accepted, !restart)
+                XCTAssertNil(reader.pendingTargetServer)
+                reader.close()
+            }
+        }
+    }
+
+    @MainActor
+    func testPendingProviderChangeIsDiscardedWhenCancelledOrSwitchingVersion() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.keyed = true
+        engine.translationError = .ProviderChanged(targetServer: false, message: "Change")
+        let reader = makeReader(engine)
+        await reader.open()
+        defer { reader.close() }
+        for attempt in 0...1 {
+            reader.choose(.bilingual)
+            for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(reader.pendingTargetServer)
+            if attempt == 0 {
+                reader.cancelProviderChange()
+            } else {
+                await reader.switchVersion()
+                XCTAssertEqual(reader.document?.contentHash, "v2")
+            }
+            XCTAssertNil(reader.pendingTargetServer)
+            XCTAssertNil(reader.message)
+        }
+    }
+
+    @MainActor
+    func testFailedForceDoesNotBlockRetryAndAutomaticFailuresStaySilent() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.keyed = true
+        engine.cached = true
+        let reader = makeReader(engine)
+        await reader.open()
+        XCTAssertTrue(reader.translation?.complete == true)
+        engine.translationError = .Failed(message: "Unavailable")
+        reader.translateAgain()
+        for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotEqual(reader.translation?.complete, true)
+        reader.message = nil
+        reader.choose(.bilingual, automatic: true)
+        for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(engine.routes.count, 2)
+        XCTAssertNil(reader.message)
+        reader.close()
+    }
+
+    @MainActor
+    func testCacheSignaturesInvalidateRolesIndependentlyWithoutRunningRules() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        let reader = makeReader(engine)
+        engine.cached = true
+        let settings = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "English",
+                                      glossary: "", syncTranslations: false, translationDailyLimit: 1,
+                                      summaryProvider: nil, summaryLanguage: "English", syncSummaries: false,
+                                      summaryDailyLimit: 1, rules: [])
+        engine.settings = settings
+        await reader.open()
+        XCTAssertNotNil(reader.translation)
+        XCTAssertNotNil(reader.summary)
+        engine.cached = false
+        var draft = MobileAIDraft(role: .translation, settings: settings)
+        draft.glossary = "changed"
+        engine.settings = draft.merged(into: settings)
+        reader.refreshTranslationCache(.init(language: "English", glossary: "changed", paired: false))
+        XCTAssertNil(reader.translation)
+        XCTAssertNotNil(reader.summary)
+        reader.refreshSummaryCache(.init(language: "English", paired: true))
+        XCTAssertNil(reader.summary)
+        XCTAssertEqual(engine.ruleRuns, 1)
+        XCTAssertTrue(engine.routes.isEmpty)
+        reader.close()
     }
 
     @MainActor
