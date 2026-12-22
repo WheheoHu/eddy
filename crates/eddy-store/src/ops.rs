@@ -507,7 +507,16 @@ fn apply(
     {
         return Ok(false);
     }
-    effect(tx, op)?;
+    // Pull can immediately echo an older upload. Its log entry still
+    // advances the clock, but must not replace a newer pending generation.
+    let pending_artifact = origin == OpOrigin::Remote
+        && op.entity == Entity::Artifact
+        && tx
+            .prepare_cached("SELECT 1 FROM ai_artifacts WHERE key=? AND sync=1 AND uploaded=0")?
+            .exists([&op.entity_id])?;
+    if !pending_artifact {
+        effect(tx, op)?;
+    }
     // Compact in place: only the winning change per (entity, entity_id, field)
     // stays in the log. On the server the new row gets a strictly higher `seq`,
     // so incremental pulls never miss the latest value.

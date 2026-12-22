@@ -118,8 +118,8 @@ impl HubUpstream {
             let mut ops = Vec::new();
             let mut keys = Vec::new();
             let mut bytes = 0;
-            while let Some((key, item_id, kind, content_hash, lang, model, payload)) = artifacts
-                .next_if(|a| {
+            while let Some((key, item_id, kind, content_hash, lang, model, payload, revision)) =
+                artifacts.next_if(|a| {
                     ops.is_empty()
                         || (ops.len() < ARTIFACT_BATCH && bytes + a.6.len() <= ARTIFACT_BATCH_BYTES)
                 })
@@ -133,7 +133,7 @@ impl HubUpstream {
                     field: fields::CREATE.into(),
                     value: serde_json::json!({ "item_id": item_id, "kind": kind, "content_hash": content_hash, "lang": lang, "model": model, "payload": payload }),
                 });
-                keys.push(key);
+                keys.push((key, revision));
             }
             self.client.push(ops).await?;
             inner.store.mark_ai_artifacts_uploaded(&keys)?;

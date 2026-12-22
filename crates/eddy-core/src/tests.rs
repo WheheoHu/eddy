@@ -4331,3 +4331,33 @@ async fn sync_blocks_are_distinct_from_reachability_and_clear_after_sync() {
     let status = engine.status().unwrap();
     assert!(status.server_online && status.sync_block.is_none());
 }
+
+#[tokio::test]
+async fn forced_translation_preserves_other_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let llm = mock_llm().await;
+    configure_ai(&engine, &llm, vec![]);
+    let id = engine
+        .save_text(
+            None,
+            "A paragraph of text for both translations.",
+            TextFormat::Markdown,
+            None,
+        )
+        .await
+        .unwrap()
+        .item
+        .id;
+    let original = engine.ai_settings().unwrap();
+    let first = engine.translate(&id, false, None).await.unwrap();
+    let mut french = original.clone();
+    french.target_language = "French".into();
+    engine.set_ai_settings(french).unwrap();
+    let second = engine.translate(&id, true, None).await.unwrap();
+    assert_ne!(first.target_language, second.target_language);
+    engine.set_ai_settings(original).unwrap();
+    let cached = engine.cached_translation(&id).unwrap().unwrap();
+    assert!(cached.complete);
+    assert_eq!(cached.segments, first.segments);
+}

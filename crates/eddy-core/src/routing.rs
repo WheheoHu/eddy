@@ -438,11 +438,9 @@ impl Engine {
             let mut r = client.reader_ai(&req).await?;
             if reset && r.error.is_none() && !r.job.is_empty() {
                 self.inner.store.meta_delete(&remainder_key)?;
-                self.inner.store.delete_ai_artifacts(
-                    &p.item,
-                    &p.hash,
-                    &["translation", "translation_partial", "translation_batch"],
-                )?;
+                self.inner
+                    .store
+                    .delete_translation(&p.item, &p.hash, &p.language, &p.key)?;
                 reset = false;
             }
             if mixed {

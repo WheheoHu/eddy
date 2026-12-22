@@ -783,11 +783,8 @@ impl Inner {
             // Clear cached translation, partial progress and batch results for
             // this version so cancelling and continuing a retry never mixes
             // stale cached batches back in.
-            self.store.delete_ai_artifacts(
-                item_id,
-                &doc.version.hash,
-                &["translation", "translation_partial", "translation_batch"],
-            )?;
+            self.store
+                .delete_translation(item_id, &doc.version.hash, &target, &item_key)?;
         }
         if !force
             && let Some(payload) = self.store.ai_artifact(&item_key)?
