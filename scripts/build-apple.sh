@@ -67,6 +67,16 @@ for target in "${TARGETS[@]}"; do
 done
 xcodebuild -create-xcframework "${LIBRARIES[@]}" -output "$STAGE/EddyFFI.xcframework"
 
+# Xcode lists the slices in a different order across identical builds.
+xcrun python3 - "$STAGE/EddyFFI.xcframework/Info.plist" <<'PY'
+import pathlib, plistlib, sys
+
+path = pathlib.Path(sys.argv[1])
+info = plistlib.loads(path.read_bytes())
+info["AvailableLibraries"].sort(key=lambda lib: lib["LibraryIdentifier"])
+path.write_bytes(plistlib.dumps(info))
+PY
+
 # Never remove the framework from under an open project. Publish only
 # changed files so the second build leaves the first one's inputs alone.
 KIT=apple/EddyKit
