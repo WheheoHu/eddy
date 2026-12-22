@@ -30,6 +30,24 @@ final class WebTranslator {
     @ObservationIgnored private var done: Set<String> = []
     @ObservationIgnored private var run: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var page: Page?
+
+    /// A navigation, including a same-URL reload, gets a new token. WebKit
+    /// may change documents between submitting a script and executing it.
+    private struct Page {
+        weak var view: WKWebView?
+        let url: URL?
+        let token = UUID().uuidString
+
+        func script(_ call: String) -> String {
+            "window.__eddy?.matches('\(token)') && window.__eddy.\(call)"
+        }
+    }
+
+    private func isCurrent(_ page: Page, _ generation: Int) -> Bool {
+        guard self.generation == generation, let webView else { return false }
+        return webView === page.view && webView.url == page.url && self.page?.token == page.token
+    }
 
     #if os(macOS)
     convenience init(model: AppModel, itemID: String) {
@@ -49,36 +67,46 @@ final class WebTranslator {
     /// rest.
     func show(_ mode: ReadingMode) {
         self.mode = mode
-        Task { await setPageMode() }
         if mode == .original {
             cancel()
         } else if !translating {
             start()
         }
+        if let page { setPageMode(page, generation: generation) }
     }
 
-    /// A page finished loading: its paragraphs are new. Scripted pages
-    /// still rebuild their text just after loading, so the paragraphs are
-    /// collected a moment later.
-    func pageLoaded() {
+    /// Invalidate pending collection and batches immediately. A history
+    /// change can reuse the document without a subsequent didFinish.
+    func pageWillNavigate(clearDOM: Bool = true) {
         generation += 1
-        done = []
-        cancel()
-        #if os(iOS)
-        mode = .original
+        if translating { model?.cancelTranslation(key) }
+        translating = false
         stopped = false
-        Task { await setPageMode() }
-        #endif
-        guard mode != .original else { return }
-        Task { await setPageMode() }
-        start(after: .milliseconds(600))
+        done = []
+        mode = .original
+        page = nil
+        guard clearDOM, let webView else { return }
+        let page = Page(view: webView, url: webView.url)
+        self.page = page
+        // Submit synchronously so a prompt manual translation follows cleanup.
+        webView.evaluateJavaScript("window.__eddy?.navigate('\(page.token)')", in: nil, in: Self.world)
+    }
+
+    /// A newly loaded or restored document always starts in the original.
+    func pageLoaded() {
+        pageWillNavigate()
+    }
+
+    /// URL observation also sees same-document history changes.
+    func pageURLChanged() {
+        if webView?.url != page?.url { pageWillNavigate() }
     }
 
     /// Stops after the batch in flight; what is translated stays shown.
     func cancel() {
         guard translating else { return }
-        model?.cancelTranslation(key)
         generation += 1
+        model?.cancelTranslation(key)
         translating = false
         stopped = true
     }
@@ -87,93 +115,94 @@ final class WebTranslator {
     func retry(_ mode: ReadingMode) {
         guard mode != .original else { return }
         self.mode = mode
-        if translating { model?.cancelTranslation(key) }
-        Task { await setPageMode() }
+        cancel()
         start(reset: true)
     }
 
-    private func start(after delay: Duration = .zero, reset: Bool = false) {
-        guard let webView, let model else { return }
+    private func start(reset: Bool = false) {
+        guard let page, let webView, let model, isCurrent(page, generation) else { return }
         generation += 1
         let generation = generation
         translating = true
         stopped = false
         let previous = run
-        run = Task {
+        run = Task { [self] in
             await previous?.value
-            if delay > .zero { try? await Task.sleep(for: delay) }
-            guard self.generation == generation else { return }
+            guard isCurrent(page, generation) else { return }
             if reset {
                 done = []
-                _ = try? await webView.evaluateJavaScript("window.__eddy && window.__eddy.reset(); 0")
+                _ = try? await webView.evaluateJavaScript(page.script("reset()"), in: nil, contentWorld: Self.world)
+                guard isCurrent(page, generation) else { return }
+                setPageMode(page, generation: generation)
             }
             // Paragraphs the page added while the first ones were being
             // translated (a script filling in the article) get a second
             // pass; it stops when a pass finds nothing new.
             for _ in 0..<3 {
-                guard self.generation == generation else { return }
-                let segments = (await collect(from: webView)).filter { !done.contains($0.id) }
+                let collected = await collect(from: webView, page: page, generation: generation)
+                guard isCurrent(page, generation) else { return }
+                let segments = collected.filter { !done.contains($0.id) }
                 guard !segments.isEmpty else { break }
                 do {
                     let all = try await model.translateText(key, segments) { [weak self] batch in
-                        guard let self, self.generation == generation else { return }
-                        Task { if self.generation == generation { await self.write(batch) } }
+                        self?.write(batch, page: page, generation: generation)
                     }
                     // Not every batch reaches the page when the run is
                     // cancelled mid-way; the translation keeps what did.
-                    guard self.generation == generation else { return }
-                    await write(all)
+                    guard isCurrent(page, generation) else { return }
+                    write(all, page: page, generation: generation)
                     if all.count < segments.count {
                         translating = false
                         stopped = true
                         return
                     }
                 } catch {
-                    guard self.generation == generation else { return }
+                    guard isCurrent(page, generation) else { return }
                     model.report(error)
                     translating = false
                     stopped = true
                     return
                 }
             }
-            if self.generation == generation { translating = false }
+            translating = false
         }
     }
 
-    private func collect(from webView: WKWebView) async -> [SegmentView] {
-        // The async evaluate wants a value back, not `undefined`.
-        guard let result = try? await webView.evaluateJavaScript("window.__eddy ? window.__eddy.collect() : []"),
-              let list = result as? [[String: Any]] else { return [] }
+    private func collect(from webView: WKWebView, page: Page, generation: Int) async -> [SegmentView] {
+        let result = try? await webView.evaluateJavaScript(page.script("collect()"), in: nil, contentWorld: Self.world)
+        guard isCurrent(page, generation), let list = result as? [[String: Any]] else { return [] }
         return list.compactMap { entry in
             guard let id = entry["id"] as? String, let text = entry["text"] as? String else { return nil }
             return SegmentView(id: id, text: text)
         }
     }
 
-    private func write(_ batch: [String: String]) async {
-        guard let webView, !batch.isEmpty,
+    private func write(_ batch: [String: String], page: Page, generation: Int) {
+        guard isCurrent(page, generation), let webView, !batch.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: batch),
               let json = String(data: data, encoding: .utf8) else { return }
         done.formUnion(batch.keys)
-        _ = try? await webView.evaluateJavaScript("window.__eddy && window.__eddy.apply(\(json)); 0")
+        webView.evaluateJavaScript(page.script("apply(\(json))"), in: nil, in: Self.world)
     }
 
-    private func setPageMode() async {
+    private func setPageMode(_ page: Page, generation: Int) {
+        guard isCurrent(page, generation), let webView else { return }
         let name = switch mode {
         case .original: "off"
         case .bilingual: "bilingual"
         case .translation: "only"
         }
-        _ = try? await webView?.evaluateJavaScript("window.__eddy && window.__eddy.mode('\(name)'); 0")
+        webView.evaluateJavaScript(page.script("mode('\(name)')"), in: nil, in: Self.world)
     }
 
     /// Runs in every page: finds the paragraphs, writes translations in,
     /// switches how they show. Injected at the end of the document.
-    static let script = WKUserScript(source: pageScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+    private static let world = WKContentWorld.world(name: "dev.eddy.web-translation")
+    static let script = WKUserScript(source: pageScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world)
 
     private static let pageScript = #"""
     (function () {
-      if (window.__eddy) return;
+      let token, href;
       const BLOCK_SEL = 'p, div, section, article, main, header, footer, aside, nav, address, center, ul, ol, li, dl, dd, dt, table, thead, tbody, tfoot, tr, td, th, blockquote, pre, h1, h2, h3, h4, h5, h6, figure, figcaption, form, fieldset, details, summary, hr';
       const BLOCK_TAGS = new Set(BLOCK_SEL.toUpperCase().split(', '));
       const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'CODE', 'PRE', 'KBD', 'SAMP', 'TEXTAREA', 'INPUT', 'BUTTON', 'SELECT', 'OPTION', 'LABEL', 'NAV', 'SVG', 'MATH', 'IFRAME', 'VIDEO', 'AUDIO', 'CANVAS', 'OBJECT', 'EMBED', 'TIME']);
@@ -182,15 +211,14 @@ final class WebTranslator {
 
       // The translation reads like the reader's: the page's own text,
       // dimmed the way a secondary label is. Alone, it shows in full.
-      const style = document.createElement('style');
-      style.textContent = [
+      let style;
+      const css = [
         '.eddy-src{display:contents}',
         '.eddy-tr{display:block;margin-top:.35em;opacity:.6}',
         'html.eddy-only [data-eddy-seg]:has(> .eddy-tr) > .eddy-src{display:none}',
         'html.eddy-only .eddy-tr{display:inline;margin:0;opacity:1}',
         'html.eddy-off .eddy-tr{display:none}',
       ].join('\n');
-      document.documentElement.appendChild(style);
 
       function skipped(el) {
         if (SKIP.has(el.tagName) || el.classList.contains('eddy-tr')) return true;
@@ -220,7 +248,8 @@ final class WebTranslator {
 
       // A child that is a block, or holds one, ends a paragraph.
       function boundary(node) {
-        return node.nodeType === 1 && (BLOCK_TAGS.has(node.tagName) || node.classList.contains('eddy-tr') || node.querySelector(BLOCK_SEL) !== null);
+        return node.nodeType === 1 && (BLOCK_TAGS.has(node.tagName) || node.hasAttribute('data-eddy-wrap') ||
+          node.classList.contains('eddy-tr') || node.querySelector(BLOCK_SEL) !== null);
       }
 
       // Walks down to the paragraphs: an element with no blocks inside is
@@ -238,6 +267,7 @@ final class WebTranslator {
           const text = run.map(n => n.textContent).join('').trim();
           if (text.length >= 2) {
             const wrap = document.createElement('span');
+            wrap.setAttribute('data-eddy-wrap', '');
             wrap.style.display = 'contents';
             el.insertBefore(wrap, run[0]);
             run.forEach(n => wrap.appendChild(n));
@@ -304,6 +334,13 @@ final class WebTranslator {
       }
 
       function mode(name) {
+        if (!style) {
+          if (name === 'off') return;
+          style = document.createElement('style');
+          style.setAttribute('data-eddy-style', '');
+          style.textContent = css;
+        }
+        if (!style.isConnected) document.documentElement.appendChild(style);
         const c = document.documentElement.classList;
         c.remove('eddy-only', 'eddy-off');
         if (name === 'only') c.add('eddy-only');
@@ -311,10 +348,32 @@ final class WebTranslator {
       }
 
       function reset() {
+        if (!style && !document.querySelector('style[data-eddy-style], [data-eddy-seg], [data-eddy-wrap]')) return;
+        document.documentElement.classList.remove('eddy-only', 'eddy-off');
         document.querySelectorAll('.eddy-tr').forEach(el => el.remove());
+        document.querySelectorAll('[data-eddy-seg]').forEach(el => el.removeAttribute('data-eddy-seg'));
+        // Preserve the source nodes, including handlers and edits made by
+        // the site while the translation was visible.
+        document.querySelectorAll('.eddy-src, [data-eddy-wrap]').forEach(el => {
+          while (el.firstChild) el.before(el.firstChild);
+          el.remove();
+        });
+        document.querySelectorAll('style[data-eddy-style]').forEach(el => el.remove());
+        style = null;
+        next = 0;
       }
 
-      window.__eddy = { collect, apply, mode, reset };
+      function navigate(id) {
+        reset();
+        token = id;
+        href = location.href;
+      }
+
+      function matches(id) {
+        return token === id && href === location.href;
+      }
+
+      window.__eddy = { navigate, matches, collect, apply, mode, reset };
     })();
     """#
 }

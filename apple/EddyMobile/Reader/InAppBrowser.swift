@@ -41,7 +41,7 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         view.navigationDelegate = self
         location = view.observe(\.url, options: [.new]) { [weak self] _, change in
             guard let url = change.newValue ?? nil, BrowserLink(url) != nil else { return }
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, url != self.url else { return }
                 self.resetPage()
                 self.url = url
@@ -78,6 +78,8 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         busy = true
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { translator.pageWillNavigate() }
+
     func resetPage() {
         revision += 1
         needsSetup = nil
@@ -86,7 +88,7 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         message = nil
         language = .original
         reader = false
-        translator.pageLoaded()
+        translator.pageWillNavigate()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
