@@ -64,6 +64,7 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Fixed
 
+- The web reader keeps its single-column layout, navigation controls and reading position when you rotate a phone.
 - Saved articles now keep illustrations and equations embedded as lazy-loaded images, including those on LinkedIn. Eddy rebuilds previously saved articles from their stored pages when opened.
 
 - Large libraries reopen faster after syncing. Eddy remembers how far it has checked the local change log between launches.

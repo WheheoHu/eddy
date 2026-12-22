@@ -46,6 +46,7 @@ import {
   createWheelTracker,
   edgePullTravel,
   firstVisibleBlock,
+  holdScroll,
   fitTier,
   resolveSwipeTarget,
   resolveTouchPull,
@@ -197,6 +198,7 @@ const state = {
   listWidth: clampListWidth(localStorage.getItem("eddy.web.listWidth") || DEFAULT_LIST_WIDTH),
   drag: null,
   fitted: false,
+  viewport: null,
   layout: null,
   suppressNextPop: false,
 
@@ -228,6 +230,7 @@ const state = {
   wheelIdleTimer: null,
   lastScrollTopChangeAt: 0,
   lastReaderScrollTop: 0,
+  readerAtEnd: null,
   cancelActiveGesture: null,
 
   // Offline, prefetch & PWA state
@@ -453,30 +456,49 @@ function syncTocClasses() {
   $("btn-toc").classList.toggle("on", open);
 }
 
-function handleViewportResize() {
+function handleViewportResize(cancelGesture) {
+  const ws = $("workspace");
   const vw = viewportWidth();
+  const nextTier = tierAt(vw, state.fitted ? state.tier : "wide",
+    Math.min(window.innerWidth, window.innerHeight), window.matchMedia("(pointer: coarse)").matches);
+  // WebKit can change safe areas before reporting the new viewport width.
+  // Keep the old text insets until we have measured the reading position.
+  const style = getComputedStyle(ws);
+  const left = style.paddingLeft;
+  const right = style.paddingRight;
+  const previous = state.viewport;
+  if (state.fitted && vw === previous.width && nextTier === state.tier &&
+      left === previous.left && right === previous.right) return;
+  if (state.fitted) {
+    cancelGesture?.();
+    closePopovers();
+  }
+
+  const restoreReader = state.fitted && state.reader && holdScroll(
+    $("reader-scroll"), $("doc-body")?.querySelectorAll(".doc-block[data-block-id]") ?? [],
+    state.readerAtEnd === state.reader.item.id
+  );
+  const restoreList = state.fitted && holdScroll($("list-scroll"), $("item-list").children);
+  // Fit the new viewport in one layout pass. Animating through intermediate
+  // widths rewraps the text repeatedly and can leave a pane off screen.
+  ws.classList.add("is-unfitted");
+  state.drag = null;
   if (!state.fitted) {
-    state.tier = tierAt(vw, "wide");
-    if (state.tier !== "wide") {
-      state.place = state.activeItemId ? "reader" : "list";
-    }
+    if (nextTier !== "wide") state.place = state.activeItemId ? "reader" : "list";
     state.fitted = true;
-    applyLayout();
-    requestAnimationFrame(() => {
-      $("workspace").classList.remove("is-unfitted");
-    });
-    return;
-  }
-  const nextTier = tierAt(vw, state.tier);
-  if (nextTier !== state.tier) {
+  } else if (nextTier !== state.tier) {
     state.place = fitTier(state.tier, nextTier, state.place, Boolean(state.activeItemId));
-    state.tier = nextTier;
-    state.drag = null;
-    if (nextTier === "narrowest") {
-      state.tocOpen = false;
-    }
+    if (nextTier === "narrowest") state.tocOpen = false;
   }
+  state.viewport = { width: vw, left, right };
+  ws.style.setProperty("--content-left", left);
+  ws.style.setProperty("--content-right", right);
+  state.tier = nextTier;
+  arrangeToolbars(nextTier === "narrowest");
   applyLayout();
+  if (restoreReader) restoreReader();
+  if (restoreList) restoreList();
+  requestAnimationFrame(() => requestAnimationFrame(() => ws.classList.remove("is-unfitted")));
 }
 
 function go(newPlace, opts = {}) {
@@ -3290,6 +3312,11 @@ function setupGestures() {
     touch = null;
   }
 
+  // The layout viewport and the workspace can resize in separate frames
+  // on iOS. Also observe the final column container after rotation.
+  const resize = () => handleViewportResize(() => finishTouch(true));
+  window.addEventListener("resize", resize);
+  new ResizeObserver(resize).observe(ws);
   ws.addEventListener("touchend", (e) => finishTouch(false, e.changedTouches[0]), { passive: true });
   ws.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
   document.addEventListener("visibilitychange", () => {
@@ -3486,7 +3513,7 @@ function closePopovers() {
 }
 
 function positionPopover(pop, anchor) {
-  if (window.innerWidth <= 700) {
+  if (state.tier === "narrowest") {
     $("popover-backdrop").hidden = false;
     pop.style.left = "";
     pop.style.top = "";
@@ -4260,7 +4287,7 @@ function buildCodeLanguageSubmenu(itemId, blockId, currentLang) {
 /* ---------- Global Context Menu & Mobile Long-Press Action Sheet ---------- */
 
 function isMobileMenuViewport() {
-  return window.innerWidth <= 700;
+  return state.tier === "narrowest";
 }
 
 function closeContextMenu(hideBackdrop = true) {
@@ -5209,31 +5236,24 @@ function setupLongPressContextMenus() {
 /* ---------- Event Wiring ---------- */
 
 // Reuse the same controls and listeners when crossing the mobile breakpoint.
-function setupPhoneToolbars() {
-  const mobile = window.matchMedia("(max-width: 700px)");
+function arrangeToolbars(phone) {
+  const root = document.documentElement;
+  if (root.classList.contains("is-phone") === phone) return;
+  root.classList.toggle("is-phone", phone);
   const settings = $("btn-settings");
   const filter = $("list-filter-switch");
   const clear = $("btn-clear-search");
-  function arrange() {
-    if (mobile.matches) {
-      document.querySelector(".sidebar-strip").append(settings);
-      document.querySelector(".list-strip .strip-right").before(filter, clear);
-    } else {
-      $("sidebar-mode-bar").append(settings);
-      $("list-filter-bar").append(filter);
-      $("list-title").after(clear);
-    }
+  if (phone) {
+    document.querySelector(".sidebar-strip").append(settings);
+    document.querySelector(".list-strip .strip-right").before(filter, clear);
+  } else {
+    $("sidebar-mode-bar").append(settings);
+    $("list-filter-bar").append(filter);
+    $("list-title").after(clear);
   }
-  if (mobile.matches) arrange();
-  mobile.addEventListener("change", arrange);
 }
 
 function wireEvents() {
-  setupPhoneToolbars();
-  window.addEventListener("resize", () => {
-    closeContextMenu();
-    handleViewportResize();
-  });
   window.addEventListener("popstate", () => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
@@ -6069,6 +6089,9 @@ function wireEvents() {
     (e) => {
       if (e.target.id !== "reader-scroll") return;
       const top = e.target.scrollTop;
+      // Height can change before the resize event. Remember whether this
+      // particular article was pinned to the bottom in the old viewport.
+      state.readerAtEnd = e.target.scrollHeight - top - e.target.clientHeight < 1 ? state.reader?.item.id : null;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
@@ -6430,6 +6453,7 @@ async function boot() {
   applyPrefs();
   wireEvents();
   setupGestures();
+  handleViewportResize();
   setupLongPressContextMenus();
   setupResizeHandle();
 

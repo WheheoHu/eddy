@@ -21,6 +21,7 @@ import {
   createWheelTracker,
   edgePullTravel,
   firstVisibleBlock,
+  holdScroll,
   fitTier,
   resolveSwipeTarget,
   resolveTouchPull,
@@ -259,9 +260,14 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(tierAt(1164, "wide"), "wide", "keeps wide down to 1164 (16px slack)");
   assertEq(tierAt(1163, "wide"), "medium", "drops to medium at 1163");
   assertEq(tierAt(940, "narrow"), "medium", "enters medium at 940");
-  assertEq(tierAt(700, "narrowest"), "narrow", "enters narrow at 700");
-  assertEq(tierAt(684, "narrow"), "narrow", "keeps narrow down to 684");
-  assertEq(tierAt(683, "narrow"), "narrowest", "drops to narrowest at 683");
+  for (const from of ["wide", "narrow", "narrowest"]) {
+    assertEq(tierAt(700, from), "narrowest", "phone controls at the boundary");
+    assertEq(tierAt(701, from), "narrow", "desktop controls above the boundary");
+    assertEq(tierAt(844, from, 390, true), "narrowest", "landscape phone keeps its track");
+    assertEq(tierAt(956, from, 440, true), "narrowest", "large landscape phone");
+    assertEq(tierAt(844, from, 390, false), "narrow", "short desktop window");
+    assertEq(tierAt(820, from, 820, true), "narrow", "tablet portrait");
+  }
 
   // fitTier rules
   assertEq(fitTier("wide", "narrow", "list", true), "reader", "wide->narrow keeps reader when open");
@@ -382,6 +388,36 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(firstVisibleBlock(blocks, 3), blocks[0], "first block partly visible");
   assertEq(firstVisibleBlock(blocks, 15), blocks[1], "second block partly visible");
   assertEq(firstVisibleBlock(blocks, 10400), blocks[1023], "footer keeps progress at the end");
+}
+
+// Rotation reflows rows even when both orientations use the phone tier.
+{
+  let height = 100;
+  const scroll = {
+    scrollTop: 4028, clientHeight: 750, offsetHeight: 750,
+    get scrollHeight() { return height * 100; },
+    getBoundingClientRect() { return { top: 60, height: this.offsetHeight }; },
+  };
+  const blocks = Array.from({ length: 100 }, (_, i) => ({
+    getBoundingClientRect() {
+      const top = 60 + i * height - scroll.scrollTop;
+      return { top, bottom: top + height, height };
+    },
+  }));
+  for (const next of [50, 100, 50, 100]) {
+    const restore = holdScroll(scroll, blocks);
+    height = next;
+    restore();
+    assertEq(scroll.scrollTop, height * 40 + height * 0.4 - 12, "keeps position within block");
+  }
+  scroll.scrollTop = 0;
+  assertEq(holdScroll(scroll, blocks), null, "leave the title at the top");
+  scroll.scrollTop = scroll.scrollHeight - scroll.clientHeight;
+  scroll.clientHeight = 320; // The height changed before the resize event.
+  const restoreEnd = holdScroll(scroll, blocks, true);
+  height = 50;
+  restoreEnd();
+  assert(scroll.scrollTop >= scroll.scrollHeight - scroll.clientHeight, "stay at the end after reflow");
 }
 
 // Touch page turns need a distinct hold, even after a long, fast flick.

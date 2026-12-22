@@ -409,6 +409,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
    Three-Pane Sinking & Sliding Stage (PaneContainer.swift)
    ================================================================ */
 .workspace {
+  /* Absolute panes cover the whole viewport. Measure the safe area here
+     so the content insets can change together with the pane widths. */
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
   position: fixed;
   inset: 0;
   width: 100%;
@@ -538,7 +541,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
 .compact-only { display: none; }
 #reader-col[data-compact="true"] .compact-hide { display: none !important; }
-@media (min-width: 701px) {
+:where(html:not(.is-phone)) {
   #reader-col[data-compact="true"] .compact-ai { display: none; }
 }
 #reader-col[data-compact="true"] .compact-only { display: inline-flex; }
@@ -996,6 +999,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   box-shadow: 8px 0 18px rgba(0, 0, 0, 0.14);
 }
 #reader-col[data-tier="narrowest"] .toc-inner { width: 100%; }
+/* Switching between drawer and column must not reflow the article again
+   after its reading position has been restored. */
+.workspace.is-unfitted #reader-col .toc-panel { transition: none; }
 
 .toc-head {
   height: calc(var(--strip) + env(safe-area-inset-top, 0px));
@@ -1185,7 +1191,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .reader-scroll.is-committing {
   transition: transform 0.22s ease-out;
 }
-@media (min-width: 701px) {
+:where(html:not(.is-phone)) {
   .reader-scroll.is-pulling { box-shadow: 0 0 24px rgba(0, 0, 0, 0.10); }
   .is-page-from-below {
     box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.14), 0 -1px 0 var(--line);
@@ -2102,12 +2108,12 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   gap: 4px;
 }
 
-@media (max-width: 700px) {
-  :root {
-    --strip: 50px;
-    --bottom-bar: 58px;
-  }
-
+/* The same viewport tier drives column geometry and toolbar placement. */
+:root.is-phone {
+  --strip: 50px;
+  --bottom-bar: 58px;
+}
+:where(html.is-phone) {
   /* Prevent iOS Safari / WebView auto-zoom on form field focus */
   .input,
   textarea.input,
@@ -2143,8 +2149,17 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
     height: 48px;
     min-height: 48px;
     padding-bottom: 0;
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
   }
   #list-scroll { touch-action: pan-y pinch-zoom; }
+  .sidebar-surface, .toc-inner { padding-left: var(--content-left); }
+  .list-surface, .summary-panel-inner {
+    padding-inline: var(--content-left) var(--content-right);
+  }
+  .sidebar-strip, .list-strip { padding-inline: 8px; }
+  .translation-bar {
+    padding-inline: calc(18px + var(--content-left)) calc(18px + var(--content-right));
+  }
   .icon-btn { width: 42px; min-width: 42px; height: 42px; border-radius: 9px; }
   .icon-btn svg { width: 18px; height: 18px; }
   .icon-btn-aa { width: 42px; min-width: 42px; font-size: 14px; }
@@ -2212,7 +2227,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .coll-thumb { width: 42px; height: 54px; }
 
   .reader-scroll {
-    padding: 18px calc(18px + env(safe-area-inset-right, 0px)) 64px calc(18px + env(safe-area-inset-left, 0px));
+    padding: 18px calc(18px + var(--content-right)) 64px calc(18px + var(--content-left));
     overscroll-behavior-y: none;
   }
   .reader-scroll:has(.article-links:not([hidden])) { padding-bottom: 12px; }
@@ -2229,8 +2244,8 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .typography-popover,
   .more-popover,
   .context-menu {
-    left: 12px !important;
-    right: 12px !important;
+    left: calc(12px + env(safe-area-inset-left, 0px)) !important;
+    right: calc(12px + env(safe-area-inset-right, 0px)) !important;
     bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
     top: auto !important;
     width: auto;

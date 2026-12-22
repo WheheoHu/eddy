@@ -58,17 +58,21 @@ export function sidebarWidthFor(tier, vw) {
 
 /**
  * Returns the PaneTier for a viewport `width` given `currentTier`,
- * applying 16px hysteresis slack so a window resting on a boundary
- * does not flicker.
+ * keeping short touch screens on the phone track in landscape. Only
+ * desktop column changes use hysteresis. The phone boundary also changes
+ * toolbar placement, gestures and navigation history.
  */
-export function tierAt(width, currentTier = "wide") {
+export function tierAt(width, currentTier = "wide", shortEdge = Infinity, coarsePointer = false) {
+  if (width <= TIER_FLOOR.narrow || (coarsePointer && shortEdge <= 500 && width <= 1024)) {
+    return "narrowest";
+  }
   const curRank = TIER_RANK[currentTier] ?? TIER_RANK.wide;
-  for (const tier of ["wide", "medium", "narrow"]) {
+  for (const tier of ["wide", "medium"]) {
     const threshold =
       TIER_FLOOR[tier] - (curRank >= TIER_RANK[tier] ? SLACK : 0);
     if (width >= threshold) return tier;
   }
-  return "narrowest";
+  return "narrow";
 }
 
 /**
@@ -508,6 +512,28 @@ export function firstVisibleBlock(blocks, top) {
     else lo = mid + 1;
   }
   return blocks[lo];
+}
+
+// Read the old column geometry before changing its explicit width. Preserve
+// the paragraph (or list row) and the fraction already above the reading edge.
+export function holdScroll(scroller, blocks, wasAtEnd = false) {
+  if (scroller.hidden || scroller.scrollTop <= 0 || !blocks.length) return null;
+  if (wasAtEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 1) {
+    return () => { scroller.scrollTop = scroller.scrollHeight; };
+  }
+  const edge = () => scroller.getBoundingClientRect().top + 12;
+  const block = firstVisibleBlock(blocks, edge());
+  const before = block.getBoundingClientRect();
+  if (!before.height) return null;
+  const offset = edge() - before.top;
+  return () => {
+    const after = block.getBoundingClientRect();
+    const scale = scroller.getBoundingClientRect().height / scroller.offsetHeight;
+    if (after.height && scale) {
+      const next = offset > 0 ? offset * after.height / before.height : offset;
+      scroller.scrollTop += (after.top + next - edge()) / scale;
+    }
+  };
 }
 
 /**
