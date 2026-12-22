@@ -4149,6 +4149,79 @@ async fn always_recovers_a_link_only_feed_from_cache_then_refetches_after_evicti
 }
 
 #[tokio::test]
+async fn cached_translation_removes_source_echoes_offline_and_on_resume() {
+    let llm = mock_llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    configure_ai(&engine, &llm, vec![]);
+    let row = engine
+        .save_text(
+            Some("Travel"),
+            "The train is late.",
+            TextFormat::Markdown,
+            None,
+        )
+        .await
+        .unwrap();
+    let id = &row.item.id;
+    let plan = engine.ai_plan(id, false).unwrap();
+    let doc = engine.document(id).await.unwrap().unwrap().document;
+    let block = &doc.blocks[0].id;
+    let payload = json!({
+        "title": "出行\nTravel",
+        (block): "Original: The train is late.\nTranslation: 列车晚点了。"
+    })
+    .to_string();
+    let partial = format!("{}.partial", plan.key);
+    engine
+        .inner
+        .store
+        .put_ai_artifact(
+            &partial,
+            id,
+            "translation_partial",
+            &plan.hash,
+            Some(&plan.language),
+            Some("test-model"),
+            &payload,
+            false,
+        )
+        .unwrap();
+
+    let cached = engine.cached_translation(id).unwrap().unwrap();
+    assert!(!cached.complete);
+    assert_eq!(cached.segments["title"], "出行");
+    assert_eq!(cached.segments[block], "列车晚点了。");
+    assert_eq!(
+        engine.inner.store.ai_artifact(&partial).unwrap().unwrap(),
+        payload
+    );
+    let resumed = engine.translate(id, false, None).await.unwrap();
+    assert!(resumed.complete);
+    assert_eq!(resumed.segments, cached.segments);
+
+    // An old complete result arriving through sync gets the same treatment.
+    engine
+        .inner
+        .store
+        .put_ai_artifact(
+            &plan.key,
+            id,
+            "translation",
+            &plan.hash,
+            Some(&plan.language),
+            Some("test-model"),
+            &payload,
+            false,
+        )
+        .unwrap();
+    let complete = engine.translate(id, false, None).await.unwrap();
+    assert!(complete.complete && complete.cached);
+    assert_eq!(complete.segments, cached.segments);
+    assert!(llm.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn force_translate_clears_cached_batches_and_retranslates() {
     let llm = mock_llm().await;
     let dir = tempfile::tempdir().unwrap();

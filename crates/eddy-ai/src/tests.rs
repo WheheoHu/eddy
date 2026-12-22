@@ -195,6 +195,84 @@ fn translation_markers_are_exact_and_bad_replies_fail_closed() {
 }
 
 #[tokio::test]
+async fn translation_retries_an_echo_then_recovers_a_persistent_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Echo {
+        calls: AtomicUsize,
+        second: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl Provider for Echo {
+        fn cache_identity(&self) -> String {
+            "echo".into()
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        async fn complete(&self, messages: &[ChatMessage]) -> Result<String, AiError> {
+            assert!(messages[0].content.contains("Never include the source"));
+            assert_eq!(messages[1].content, "<<<s0>>>\nhello\n<<<s1>>>\nworld\n");
+            let body = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "hello\n错误"
+            } else {
+                self.second
+            };
+            Ok(format!("<<<s0>>>\n{body}\n<<<s1>>>\n世界"))
+        }
+    }
+    for second in [
+        "你好",
+        "hello\n你好",
+        "你好\nhello",
+        "原文：hello\n译文：你好",
+    ] {
+        let provider = Echo {
+            calls: AtomicUsize::new(0),
+            second,
+        };
+        let out = translate_batch(&provider, &segs(), "简体中文", "")
+            .await
+            .unwrap();
+        assert_eq!(out["s0"], "你好");
+        assert_eq!(out["s1"], "世界");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn echoed_source_must_be_complete_and_separate() {
+    for text in [
+        "hello\n你好",
+        "你好\r\n\r\nhello",
+        "Original: hello\nTranslation: 你好",
+        "原文：hello 译文：你好",
+        "Translation: 你好\nSource: hello",
+    ] {
+        assert!(
+            validate_translations(&format!("<<<s0>>>\n{text}\n<<<s1>>>\n世界"), &segs()).is_err()
+        );
+    }
+    for (source, text) in [
+        ("hello", "hello"),
+        ("hello", "保留 hello\n这个说法"),
+        ("Rust", "Rust 是一门\n编程语言。"),
+        ("hello", "你好\n保留 hello"),
+        ("hello", "hello!\n你好"),
+        ("Read the manual.", "阅读说明。\n请仔细阅读。"),
+        ("$x$", "公式 $x$\n与其他项"),
+        ("https://example.org", "访问 https://example.org\n获取详情"),
+        ("foo()", "调用 foo()\n返回结果"),
+    ] {
+        let segments = [Segment {
+            id: "s".into(),
+            text: source.into(),
+        }];
+        let out = validate_translations(&format!("<<<s>>>\n{text}"), &segments).unwrap();
+        assert_eq!(out["s"], text);
+    }
+}
+
+#[tokio::test]
 async fn malformed_batch_replies_are_retried_then_split() {
     use std::sync::Mutex;
     struct Flaky {

@@ -139,6 +139,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On Mac, iPhone and iPad, translations no longer repeat the original paragraph on a separate line. This also applies to saved translations.
+
 - On iPhone Duo, the entire side bar matches the reading page in Comfort mode. Translate and reading progress use the same round buttons as the other controls. Tap progress to hide or show extra actions, or hold to mark the article as read.
 - On Mac, folding a branch while showing only the original poster’s replies no longer hides replies in another branch.
 - Reading positions on Mac, iPhone and iPad no longer send offsets within a translation as though they were offsets in the original paragraph.

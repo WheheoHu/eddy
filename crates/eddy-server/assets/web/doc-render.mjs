@@ -259,8 +259,19 @@ export function imageProxyUrl(src, pageUrl) {
   return url;
 }
 
-function renderTranslationHtml(text) {
-  if (!text) return "";
+function renderTranslationHtml(text, original = []) {
+  if (!text?.trim()) return "";
+  // Match runs_plain_text in eddy-model. Unchanged segments keep their
+  // original links, emphasis, images and formulas in either reading mode.
+  const source = original.map((run) => {
+    if (run.math) return `$${run.text}$`;
+    if (run.image) {
+      const alt = run.text.trim().replace(/^[\[\]]+|[\[\]]+$/g, "");
+      return alt ? `[${alt}]` : "";
+    }
+    return run.text;
+  }).join("").trim();
+  if (text.trim() === source) return "";
   const runs = parseTranslatedRuns(text);
   return `<div class="block-translation">${renderRunsHtml(runs)}</div>`;
 }
@@ -355,7 +366,7 @@ export function renderBlocksHtml(blocks, options = {}) {
     const qAttr = (quoteDepth > 0 ? ` data-quote-depth="${quoteDepth}"` : "") +
       (depth ? ` data-comment-depth="${depth}"` : "");
     const kind = block.kind;
-    const tr = showTr && segs[block.id] ? renderTranslationHtml(segs[block.id]) : "";
+    const tr = showTr ? renderTranslationHtml(segs[block.id], kind.runs) : "";
     const trCls = tr ? " has-translation" : "";
 
     switch (kind.type) {
@@ -413,8 +424,8 @@ export function renderBlocksHtml(blocks, options = {}) {
             ? ` width="${Number(kind.width)}" height="${Number(kind.height)}"`
             : "";
         const capRuns = renderRunsHtml(kind.caption, options.pageUrl);
-        const capTr = showTr && segs[`${block.id}#caption`]
-          ? renderTranslationHtml(segs[`${block.id}#caption`])
+        const capTr = showTr
+          ? renderTranslationHtml(segs[`${block.id}#caption`], kind.caption)
           : "";
         let capHtml = "";
         if (capRuns || capTr) {
@@ -439,8 +450,8 @@ export function renderBlocksHtml(blocks, options = {}) {
             const tag = cell.header ? "th" : "td";
             const cs = cell.colspan > 1 ? ` colspan="${Number(cell.colspan)}"` : "";
             const rs = cell.rowspan > 1 ? ` rowspan="${Number(cell.rowspan)}"` : "";
-            const cellTr = showTr && segs[`${block.id}#r${r}c${c}`]
-              ? renderTranslationHtml(segs[`${block.id}#r${r}c${c}`])
+            const cellTr = showTr
+              ? renderTranslationHtml(segs[`${block.id}#r${r}c${c}`], cell.runs)
               : "";
             const images = (cell.images || []).filter(img => img.src)
               .map(img => readerImage(img.src, img.alt, options.pageUrl, "cell-image")).join("");

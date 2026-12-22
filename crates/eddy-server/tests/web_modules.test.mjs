@@ -190,6 +190,23 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assert(html.includes("图 1"), "caption bilingual translation");
 }
 
+// Unchanged translations keep the original formatting and appear only once.
+{
+  const runs = [{ text: " Eddy", style: 1 }, { text: " 中文 " }];
+  const blocks = [
+    { id: "p", kind: { type: "paragraph", runs } },
+    { id: "h", kind: { type: "heading", runs: [{ text: "公式 " }, { text: "x", math: true }] } },
+    { id: "l", kind: { type: "list_item", runs: [{ text: "图", image: "https://example.org/a" }] } },
+    { id: "i", kind: { type: "image", caption: runs } },
+    { id: "t", kind: { type: "table", rows: [{ cells: [{ runs }] }] } },
+  ];
+  const segments = { p: " Eddy 中文 ", h: "公式 $x$", l: "[图]", "i#caption": "Eddy 中文", "t#r0c0": "Eddy 中文" };
+  for (const readingMode of ["bilingual", "translation"]) {
+    assertEq(renderBlocksHtml(blocks, { readingMode, segments }), renderBlocksHtml(blocks),
+      "identical segments preserve the original once in " + readingMode);
+  }
+}
+
 // 6. UTF-16 offset round-trip on mock DOM tree with atomic inline math
 {
   const textA = { nodeType: 3, nodeValue: "AB" };
