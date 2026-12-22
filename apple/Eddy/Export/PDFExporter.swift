@@ -45,24 +45,129 @@ enum PDFExporter {
     }
 
     enum ExportRenderError: LocalizedError {
-        case cancelled
         case contextCreationFailed
 
         var errorDescription: String? {
             switch self {
-            case .cancelled: "Export canceled."
             case .contextCreationFailed: "Could not create PDF file at the chosen destination."
             }
         }
     }
 
+    struct Assets: Sendable {
+        let images: [String: Data]
+        let translations: [String: [RunView]]
+        let formulas: [Formula: Snapshot]
+    }
+
+    struct Formula: Hashable, Sendable {
+        let tex: String
+        let display: Bool
+    }
+
+    /// A single high-resolution rendering serves headings, body and captions.
+    struct Snapshot: Sendable {
+        static let pointSize: CGFloat = 18
+        let image: CGImage
+        let size: CGSize
+        let descent: CGFloat
+
+        func scaled(to points: CGFloat, width: CGFloat) -> (size: CGSize, descent: CGFloat) {
+            let scale = min(points / Self.pointSize, width / max(1, size.width))
+            return (CGSize(width: size.width * scale, height: size.height * scale), descent * scale)
+        }
+    }
+
+    @MainActor
+    static func prepareAssets(
+        for payload: PreparedPdfExportView, engine: EddyEngine, isCancelled: () -> Bool
+    ) async throws -> Assets {
+        var sources = Set<String>()
+        var formulas = Set<Formula>()
+        var translations: [String: [RunView]] = [:]
+
+        func collect(_ runs: [RunView]) {
+            for run in runs {
+                if let src = run.image { sources.insert(src) }
+                if run.math { formulas.insert(Formula(tex: run.text, display: false)) }
+            }
+        }
+
+        func collectText(_ text: String) {
+            guard translations[text] == nil else { return }
+            let runs = engine.translatedRuns(text: text)
+            translations[text] = runs
+            collect(runs)
+        }
+
+        for chapter in payload.chapters {
+            if isCancelled() { throw CancellationError() }
+            if let summary = chapter.summary {
+                collectText(summary.tldr)
+                summary.points.forEach(collectText)
+            }
+            if payload.mode != .original {
+                for (index, text) in chapter.translations.values.enumerated() {
+                    if index.isMultiple(of: 64) {
+                        await Task.yield()
+                        if isCancelled() { throw CancellationError() }
+                    }
+                    collectText(text)
+                }
+            }
+            for (index, block) in chapter.blocks.enumerated() {
+                if index.isMultiple(of: 256) {
+                    await Task.yield()
+                    if isCancelled() { throw CancellationError() }
+                }
+                switch block.kind {
+                case let .image(src, _, _, _, caption):
+                    sources.insert(src)
+                    collect(caption)
+                case let .heading(_, runs), let .paragraph(runs), let .listItem(_, _, _, _, runs):
+                    collect(runs)
+                case let .table(rows):
+                    for row in rows {
+                        for cell in row.cells {
+                            sources.formUnion(cell.images.map(\.src))
+                            collect(cell.runs)
+                        }
+                    }
+                case let .math(tex):
+                    formulas.insert(Formula(tex: tex, display: true))
+                default: break
+                }
+            }
+        }
+
+        var images: [String: Data] = [:]
+        for src in sources {
+            if isCancelled() { throw CancellationError() }
+            if let img = try? await engine.image(url: src, page: nil) {
+                images[src] = img.bytes
+            }
+        }
+        var snapshots: [Formula: Snapshot] = [:]
+        let aqua = NSAppearance(named: .aqua) ?? NSAppearance.currentDrawing()
+        for formula in formulas {
+            await Task.yield()
+            if isCancelled() { throw CancellationError() }
+            aqua.performAsCurrentDrawingAppearance {
+                let attachment = MathRenderer.attachment(formula.tex, size: Snapshot.pointSize, display: formula.display)
+                if let cg = attachment.image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    snapshots[formula] = Snapshot(image: cg, size: attachment.naturalSize, descent: attachment.descent)
+                }
+            }
+        }
+        if isCancelled() { throw CancellationError() }
+        return Assets(images: images, translations: translations, formulas: snapshots)
+    }
+
     static func render(
         payload: PreparedPdfExportView,
-        images: [String: Data],
+        assets: Assets,
         destination: URL,
-        fonts: ReaderFonts,
-        translatedRuns: @escaping (String) -> [RunView],
-        isCancelled: @escaping () -> Bool
+        fonts: ReaderFonts
     ) throws {
         var caught: Error?
         let aqua = NSAppearance(named: .aqua) ?? NSAppearance.currentDrawing()
@@ -70,11 +175,9 @@ enum PDFExporter {
             do {
                 try renderInLightAppearance(
                     payload: payload,
-                    images: images,
+                    assets: assets,
                     destination: destination,
-                    fonts: fonts,
-                    translatedRuns: translatedRuns,
-                    isCancelled: isCancelled
+                    fonts: fonts
                 )
             } catch {
                 caught = error
@@ -85,14 +188,13 @@ enum PDFExporter {
 
     private static func renderInLightAppearance(
         payload: PreparedPdfExportView,
-        images: [String: Data],
+        assets: Assets,
         destination: URL,
-        fonts: ReaderFonts,
-        translatedRuns: @escaping (String) -> [RunView],
-        isCancelled: @escaping () -> Bool
+        fonts: ReaderFonts
     ) throws {
-        let style = PrintStyle(fonts: fonts)
-        let decodedImages = decodeImages(images)
+        try Task.checkCancellation()
+        let style = PrintStyle(fonts: fonts, formulas: assets.formulas)
+        let decodedImages = decodeImages(assets.images)
 
         var mediaBox = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
         var auxInfo: [CFString: Any] = [
@@ -113,11 +215,10 @@ enum PDFExporter {
         let multiChapter = payload.chapters.count > 1
 
         for (chapterIdx, chapter) in payload.chapters.enumerated() {
-            if isCancelled() {
+            if Task.isCancelled {
                 writer.finishCurrentPageIfOpen()
                 ctx.closePDF()
-                try? FileManager.default.removeItem(at: destination)
-                throw ExportRenderError.cancelled
+                throw CancellationError()
             }
 
             if chapterIdx > 0 {
@@ -130,15 +231,14 @@ enum PDFExporter {
                 multiChapter: multiChapter,
                 style: style,
                 images: decodedImages,
-                translatedRuns: translatedRuns
+                translatedRuns: { assets.translations[$0] ?? [] }
             )
 
             for item in items {
-                if isCancelled() {
+                if Task.isCancelled {
                     writer.finishCurrentPageIfOpen()
                     ctx.closePDF()
-                    try? FileManager.default.removeItem(at: destination)
-                    throw ExportRenderError.cancelled
+                    throw CancellationError()
                 }
                 writer.layout(item)
             }
@@ -147,8 +247,9 @@ enum PDFExporter {
         writer.finishCurrentPageIfOpen()
         ctx.closePDF()
 
+        try Task.checkCancellation()
         if !writer.bookmarks.isEmpty {
-            attachBookmarks(writer.bookmarks, to: destination)
+            try attachBookmarks(writer.bookmarks, to: destination)
         }
     }
 
@@ -159,6 +260,7 @@ enum PDFExporter {
         let lineHeight: CGFloat = 1.44
         /// The reader's typefaces.
         let fonts: ReaderFonts
+        let formulas: [Formula: Snapshot]
 
         let textPrimary = NSColor(calibratedWhite: 0.11, alpha: 1.0)
         let textSecondary = NSColor(calibratedWhite: 0.36, alpha: 1.0)
@@ -416,8 +518,9 @@ enum PDFExporter {
                 items.append(.codeBox(language: language, lines: lines, quoteDepth: quote))
 
             case let .math(tex):
-                if let (cg, ptSize) = renderMathImage(tex, fontSize: style.baseSize * 1.15, display: true) {
-                    items.append(.displayMath(image: cg, size: ptSize))
+                if let formula = style.formulas[Formula(tex: tex, display: true)] {
+                    let size = formula.scaled(to: style.baseSize * 1.15, width: columnWidth).size
+                    items.append(.displayMath(image: formula.image, size: size))
                 }
 
             case let .image(src, _, width, height, caption):
@@ -455,6 +558,7 @@ enum PDFExporter {
                 let cellFont = style.font(size: style.baseSize * 0.88)
                 let headerFont = style.font(size: style.baseSize * 0.88, weight: .semibold)
                 let cellPara = style.paragraph(lineHeight: 1.3)
+                let columnCount = max(1, rows.map { $0.cells.reduce(0) { $0 + max(1, Int($1.colspan)) } }.max() ?? 1)
                 let builtRows: [[TableCellSpec]] = rows.enumerated().map { rIdx, row in
                     row.cells.enumerated().map { cIdx, cell in
                         let f = cell.header ? headerFont : cellFont
@@ -470,7 +574,20 @@ enum PDFExporter {
                                 attr.append(inlineAttributed(translatedRuns(tr), font: cellFont, color: style.textSecondary, p: cellPara, style: style, images: images))
                             }
                         }
-                        return TableCellSpec(header: cell.header, colspan: max(1, Int(cell.colspan)), attr: attr)
+                        let span = max(1, Int(cell.colspan))
+                        let width = max(1, columnWidth * CGFloat(span) / CGFloat(columnCount) - 16)
+                        let figures = NSMutableAttributedString()
+                        for image in cell.images {
+                            guard let (cg, pixels) = images[image.src] else { continue }
+                            let scale = min(1, width / pixels.width, 120 / pixels.height)
+                            let size = CGSize(width: pixels.width * scale, height: pixels.height * scale)
+                            figures.append(makeInlineMathRun(cg: cg, size: size, descent: 0, font: f, p: cellPara))
+                        }
+                        if figures.length > 0, attr.length > 0 {
+                            figures.append(NSAttributedString(string: "\n", attributes: [.font: f, .paragraphStyle: cellPara]))
+                        }
+                        figures.append(attr)
+                        return TableCellSpec(header: cell.header, colspan: span, attr: figures)
                     }
                 }
                 if !builtRows.isEmpty {
@@ -545,8 +662,9 @@ enum PDFExporter {
                 continue
             }
             if run.math {
-                if let (cg, ptSize, descent) = renderInlineMath(run.text, fontSize: font.pointSize) {
-                    out.append(makeInlineMathRun(cg: cg, size: ptSize, descent: descent, font: font, p: p))
+                if let formula = style.formulas[Formula(tex: run.text, display: false)] {
+                    let (size, descent) = formula.scaled(to: font.pointSize, width: columnWidth * 0.92)
+                    out.append(makeInlineMathRun(cg: formula.image, size: size, descent: descent, font: font, p: p))
                 } else {
                     out.append(NSAttributedString(
                         string: run.text,
@@ -646,35 +764,6 @@ enum PDFExporter {
         return NSAttributedString(string: "\u{FFFC}", attributes: attrs)
     }
 
-    private static func renderInlineMath(_ tex: String, fontSize: CGFloat) -> (CGImage, CGSize, CGFloat)? {
-        let attachment = MathRenderer.attachment(tex, size: fontSize, display: false)
-        guard let nsImage = attachment.image,
-              let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else { return nil }
-        let maxW = columnWidth * 0.92
-        var size = attachment.naturalSize
-        var descent = attachment.descent
-        if size.width > maxW, size.width > 0 {
-            let scale = maxW / size.width
-            size = CGSize(width: maxW, height: size.height * scale)
-            descent *= scale
-        }
-        return (cg, size, descent)
-    }
-
-    private static func renderMathImage(_ tex: String, fontSize: CGFloat, display: Bool) -> (CGImage, CGSize)? {
-        let attachment = MathRenderer.attachment(tex, size: fontSize, display: display)
-        guard let nsImage = attachment.image,
-              let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else { return nil }
-        var size = attachment.naturalSize
-        if size.width > columnWidth, size.width > 0 {
-            let scale = columnWidth / size.width
-            size = CGSize(width: columnWidth, height: size.height * scale)
-        }
-        return (cg, size)
-    }
-
     private static func buildCodeLines(
         text: String,
         highlights: [HighlightView],
@@ -733,8 +822,8 @@ enum PDFExporter {
         return out
     }
 
-    private static func attachBookmarks(_ bookmarks: [Bookmark], to url: URL) {
-        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return }
+    private static func attachBookmarks(_ bookmarks: [Bookmark], to url: URL) throws {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { throw ExportRenderError.contextCreationFailed }
         let root = PDFOutline()
         var stack: [(level: Int, node: PDFOutline)] = [(0, root)]
 
@@ -753,7 +842,7 @@ enum PDFExporter {
         }
 
         doc.outlineRoot = root
-        doc.write(to: url)
+        guard doc.write(to: url) else { throw ExportRenderError.contextCreationFailed }
     }
 
     // MARK: - Page Layout Engine

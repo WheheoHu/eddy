@@ -411,7 +411,11 @@ struct CommandPalette: View {
     }
 
     private func reveal(_ id: String) {
-        model.revealedItem = PaletteRequest(value: id)
+        if mode == .gallery, let item = model.item(id), model.inGallery(item) {
+            model.revealedItem = PaletteRequest(value: id)
+        } else {
+            model.reveal(itemID: id)
+        }
     }
 
     private func searchText(_ text: String) {

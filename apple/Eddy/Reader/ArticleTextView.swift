@@ -2,15 +2,21 @@ import AppKit
 import EddyKit
 import SwiftUI
 
-/// Where to scroll: a block and an offset in it, with a token so the same
-/// target can be requested twice.
-struct ScrollTarget: Equatable {
-    var blockID: String
-    var offset: Int = 0
-    /// The end of the text instead of a block.
-    var toEnd = false
-    var token = UUID()
+/// Each resume or outline jump is a distinct request, even for the same block.
+/// The parent keeps it across reader rebuilds, including a new NSView.
+final class ScrollTarget: Equatable {
+    let blockID: String
+    let offset: Int
+    let toEnd: Bool
+    @MainActor fileprivate var lastPosition: (block: String, offset: Int)?
 
+    init(blockID: String, offset: Int = 0, toEnd: Bool = false) {
+        self.blockID = blockID
+        self.offset = offset
+        self.toEnd = toEnd
+    }
+
+    static func == (lhs: ScrollTarget, rhs: ScrollTarget) -> Bool { lhs === rhs }
     static var end: ScrollTarget { ScrollTarget(blockID: "", toEnd: true) }
 }
 
@@ -137,11 +143,16 @@ struct ArticleTextView: NSViewRepresentable {
             // The first target after opening is the resume point: jump there.
             let animated = c.lastTarget != nil
             c.lastTarget = target
-            c.scroll(to: target, animated: animated)
+            if let position = target.lastPosition {
+                c.scroll(to: ScrollTarget(blockID: position.block, offset: position.offset), animated: false)
+            } else {
+                c.scroll(to: target, animated: animated)
+            }
         }
     }
 
     static func dismantleNSView(_ container: GestureContainer, coordinator: Coordinator) {
+        coordinator.detach()
         container.tracker.cancel()
     }
 
@@ -194,9 +205,32 @@ struct ArticleTextView: NSViewRepresentable {
             NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         }
 
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            if anchor == nil, let position = currentPosition() { lastTarget?.lastPosition = position }
+            imageTasks.forEach { $0.cancel() }
+            imageTasks.removeAll()
+            pendingImages.removeAll()
+            reportTask?.cancel()
+            reportTask = nil
+            onPosition = nil
+            loadImage = nil
+            textView?.onPlaced = nil
+            textView?.onReflow = nil
+            textView = nil
+            scroll = nil
+        }
+
         func show(_ article: BuiltArticle, version: String, keepPosition: Bool) {
             guard let textView else { return }
             let held = keepPosition ? holdPosition() : nil
+            if !keepPosition {
+                reportTask?.cancel()
+                reportTask = nil
+                lastReported = nil
+                anchor = nil
+                anchorPending = false
+            }
             self.article = article
             self.version = version
             imageTasks.forEach { $0.cancel() }
@@ -430,7 +464,10 @@ struct ArticleTextView: NSViewRepresentable {
 
         @objc func scrolled() {
             if article?.tables.isEmpty == false { textView?.needsLayout = true }
-            if !scrollingProgrammatically { anchor = nil }
+            if !scrollingProgrammatically {
+                anchor = nil
+                anchorPending = false
+            }
             report(onlyAtEnd: false)
         }
 
@@ -445,10 +482,14 @@ struct ArticleTextView: NSViewRepresentable {
         /// scrolls reports from `show` and image loads, but only when its
         /// end is on screen: opening an article is not reading it.
         private func report(onlyAtEnd: Bool) {
+            // Image completion can't downgrade or delay a pending scroll report.
+            if onlyAtEnd, reportTask != nil { return }
             reportTask?.cancel()
             reportTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !Task.isCancelled, !self.anchorPending else { return }
+                guard let self, !Task.isCancelled else { return }
+                self.reportTask = nil
+                guard !self.anchorPending else { return }
                 // Where the app put the view is the position until the
                 // reader scrolls: the block it was asked to show, not the
                 // one whose last line is still in view above it, or every
@@ -457,6 +498,7 @@ struct ArticleTextView: NSViewRepresentable {
                 guard let position = placed ?? self.currentPosition() else { return }
                 let atEnd = self.atEnd
                 if onlyAtEnd, !atEnd { return }
+                if self.anchor == nil { self.lastTarget?.lastPosition = position }
                 if let last = self.lastReported, last.0 == position.0, last.1 == position.1, last.2 == atEnd { return }
                 self.lastReported = (position.0, position.1, atEnd)
                 self.onPosition?(position.0, position.1, atEnd)
@@ -476,8 +518,9 @@ struct ArticleTextView: NSViewRepresentable {
                 if !settlingEnd {
                     settlingEnd = true
                     DispatchQueue.main.async { [weak self] in
-                        self?.scroll(to: target, animated: false, report: report)
-                        self?.settlingEnd = false
+                        guard let self else { return }
+                        if self.anchor == target { self.scroll(to: target, animated: false, report: report) }
+                        self.settlingEnd = false
                     }
                 }
             } else {
@@ -556,19 +599,21 @@ struct ArticleTextView: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL ?? (link as? String).flatMap(URL.init(string:)) {
-                if url.scheme == "epub" {
-                    onBookLink?(url)
-                } else if url.scheme == "eddy-media" {
-                    onMediaLink?(url)
-                } else if let onWebLink, url.isWebLink, !(NSApp.currentEvent?.modifierFlags.contains(.command) ?? false) {
+            // Consume unsupported links too so AppKit can't open them by default.
+            guard let url = link as? URL ?? (link as? String).flatMap(URL.init(string:)) else { return true }
+            switch url.scheme?.lowercased() {
+            case "epub": onBookLink?(url)
+            case "eddy-media": onMediaLink?(url)
+            case "http", "https":
+                guard url.host?.isEmpty == false else { return true }
+                if let onWebLink, !(NSApp.currentEvent?.modifierFlags.contains(.command) ?? false) {
                     onWebLink(url)
                 } else {
                     NSWorkspace.shared.open(url)
                 }
-                return true
+            default: break
             }
-            return false
+            return true
         }
     }
 }

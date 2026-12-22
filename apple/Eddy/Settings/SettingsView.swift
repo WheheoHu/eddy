@@ -748,6 +748,11 @@ private struct SignInSite: Identifiable {
     let sessionCookie: String
     var id: String { name }
 
+    func matches(_ host: String) -> Bool {
+        let host = host.lowercased()
+        return host == domain || host.hasSuffix("." + domain)
+    }
+
     static let all = [
         SignInSite(name: "Reddit", loginURL: URL(string: "https://www.reddit.com/login/")!, domain: "reddit.com", sessionCookie: "reddit_session"),
     ]
@@ -788,7 +793,7 @@ private struct WebSignInSection: View {
     private func refresh() async {
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
         signedIn = Set(SignInSite.all.filter { site in
-            cookies.contains { $0.name == site.sessionCookie && $0.domain.hasSuffix(site.domain) }
+            cookies.contains { $0.name == site.sessionCookie && site.matches($0.domain) }
         }.map(\.id))
     }
 
@@ -796,7 +801,7 @@ private struct WebSignInSection: View {
         Task {
             let store = WKWebsiteDataStore.default()
             let records = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
-            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: records.filter { $0.displayName.hasSuffix(site.domain) })
+            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: records.filter { site.matches($0.displayName) })
             await refresh()
         }
     }

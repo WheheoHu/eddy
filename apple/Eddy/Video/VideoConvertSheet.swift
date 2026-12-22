@@ -37,7 +37,7 @@ struct VideoConvertSheet: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    TextField("https://www.youtube.com/watch?v=… or local video path", text: $source)
+                    TextField("Paste a video URL or enter a local video path", text: $source)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: source) { _, newValue in
                             if capabilityLoaded {
@@ -194,12 +194,7 @@ struct VideoConvertSheet: View {
         let lang = vs?.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         targetLanguage = lang.isEmpty ? (ai?.summaryLanguage ?? "English") : lang
 
-        if !request.source.isEmpty {
-            source = request.source
-        } else if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  isVideoUrl(url: clip) {
-            source = clip
-        }
+        source = request.source
 
         Task {
             await model.refreshServerCapability()
