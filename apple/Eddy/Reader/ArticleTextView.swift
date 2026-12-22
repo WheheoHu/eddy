@@ -52,6 +52,7 @@ struct ArticleTextView: NSViewRepresentable {
     /// nil goes back to the declared or guessed one.
     var onCodeLanguage: ((CodeBlockMark, String?) -> Void)?
     /// Clicking a comment header toggles collapsing that reply's subtree.
+    var onSaveSelection: ((String) -> Void)?
     var onToggleComment: ((String) -> Void)?
     /// The side the item's text comes in from, the first time it is shown.
     var arrival: ArrivalSide = .below
@@ -119,6 +120,7 @@ struct ArticleTextView: NSViewRepresentable {
         textView.wantsFocus = focused
         textView.codeLanguages = codeLanguages
         textView.onCodeLanguage = onCodeLanguage
+        textView.onSaveSelection = onSaveSelection
         textView.onToggleComment = onToggleComment
         textView.lineStep = style.fontSize * style.lineHeight
         if textView.maxWidth != style.maxWidth {
@@ -210,6 +212,7 @@ struct ArticleTextView: NSViewRepresentable {
                 table.loadImage = loadImage
             }
             textView.textStorage?.setAttributedString(article.text)
+            textView.needsLayout = true
             textView.updateInsets()
             hasShown = true
             if let held {
@@ -419,11 +422,14 @@ struct ArticleTextView: NSViewRepresentable {
             guard let scroll, let textView, let tlm = textView.textLayoutManager, let article else { return nil }
             let y = scroll.contentView.bounds.minY - textView.textContainerOrigin.y + 2
             guard let fragment = tlm.textLayoutFragment(for: CGPoint(x: 0, y: max(0, y))) else { return nil }
-            let location = tlm.offset(from: tlm.documentRange.location, to: fragment.rangeInElement.location)
-            return article.block(at: location)
+            let start = tlm.offset(from: tlm.documentRange.location, to: fragment.rangeInElement.location)
+            let within = y - fragment.layoutFragmentFrame.minY
+            let line = fragment.textLineFragments.last { $0.typographicBounds.minY <= within }
+            return article.block(at: start + (line?.characterRange.location ?? 0))
         }
 
         @objc func scrolled() {
+            if article?.tables.isEmpty == false { textView?.needsLayout = true }
             if !scrollingProgrammatically { anchor = nil }
             report(onlyAtEnd: false)
         }
@@ -594,6 +600,17 @@ final class ReaderScrollView: NSScrollView {
 /// at the edge it points past pulls to the previous or next item, Cmd+Left
 /// and Cmd+Right go there at once.
 final class ReaderTextView: NSTextView {
+    private lazy var tables = VisibleTables()
+
+    func updateTables() {
+        tables.update(in: self, manager: textLayoutManager, origin: textContainerOrigin)
+    }
+
+    override func layout() {
+        super.layout()
+        updateTables()
+    }
+
     var maxWidth: CGFloat = 700
     /// One line of text.
     var lineStep: CGFloat = 24
@@ -608,6 +625,35 @@ final class ReaderTextView: NSTextView {
     /// Takes keyboard focus when this turns on or the view reaches a window.
     var wantsFocus = false {
         didSet { if wantsFocus, !oldValue { claimFocus(self) } }
+    }
+
+    var onSaveSelection: ((String) -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        if selectedRange().length > 0, onSaveSelection != nil {
+            let action = NSMenuItem(title: "Save Selection as Note", action: #selector(saveSelection), keyEquivalent: "")
+            action.target = self
+            menu.insertItem(action, at: 0)
+        }
+        if let code = codeFragment(at: event)?.codeMark {
+            let action = NSMenuItem(title: "Copy Code", action: #selector(copyBlock(_:)), keyEquivalent: "")
+            action.target = self
+            action.representedObject = code
+            menu.insertItem(action, at: 0)
+        }
+        return menu
+    }
+
+    @objc private func saveSelection() {
+        guard let textStorage, selectedRange().length > 0 else { return }
+        onSaveSelection?(textStorage.noteText(in: selectedRange()))
+    }
+
+    @objc private func copyBlock(_ sender: NSMenuItem) {
+        guard let mark = sender.representedObject as? CodeBlockMark else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mark.source, forType: .string)
     }
 
     // MARK: Code block languages

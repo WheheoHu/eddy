@@ -8,6 +8,9 @@ options:
 packages:
   EddyKit:
     path: EddyKit
+  SwiftMath:
+    url: https://github.com/mgriebling/SwiftMath
+    from: 1.7.3
 configFiles:
   Debug: Mobile.xcconfig
   Release: Mobile.xcconfig
@@ -27,8 +30,10 @@ targets:
     platform: iOS
     sources:
       - EddyMobile
+      - ReaderShared
     dependencies:
       - package: EddyKit
+      - package: SwiftMath
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(EDDY_MOBILE_BUNDLE_ID)

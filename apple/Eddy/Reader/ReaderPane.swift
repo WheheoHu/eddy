@@ -102,6 +102,7 @@ struct ReaderPane: View {
     /// rebuilt from the re-highlighted document.
     @State private var codeEdits = 0
     /// Discussion threads: show only main post + OP's replies.
+    @State private var showTags = false
     @State private var opOnly = false
     /// Discussion threads: block IDs of collapsed `CommentHeader`s.
     @State private var collapsedComments: Set<String> = []
@@ -311,6 +312,9 @@ struct ReaderPane: View {
                     scrollTarget: scrollTarget,
                     loadImage: { [page = item.url] url in await model.image(url, page: page) },
                     onPosition: { block, offset, atEnd in
+                        // A filter can make even the first reply look like the end of a long thread.
+                        let filtered = opOnly || !collapsedComments.isEmpty
+                        if filtered && (atEnd || block == document.blocks.last?.id) { return }
                         lastPosition = (block, offset, atEnd)
                         model.recordProgress(itemID, blockID: block, offset: offset, atEnd: atEnd)
                         if translating { model.setTranslationFocus(itemID, blockID: block) }
@@ -330,6 +334,16 @@ struct ReaderPane: View {
                     appearance: appearance.nsAppearance,
                     codeLanguages: model.codeLanguages,
                     onCodeLanguage: setCodeLanguage,
+                    onSaveSelection: { text in
+                        Task {
+                            do {
+                                guard let engine = model.engine else { return }
+                                _ = try await engine.saveSelection(body: text, sourceUrl: item.url)
+                                model.reloadSoon()
+                                model.message = "Selection saved as note."
+                            } catch { model.report(error) }
+                        }
+                    },
                     onToggleComment: toggleComment,
                     arrival: arrival,
                     arriving: arriving
@@ -524,6 +538,8 @@ struct ReaderPane: View {
             if let note = resumeNote, note.fromOtherDevice, let local = note.localBlockId {
                 Banner(icon: "arrow.triangle.2.circlepath", text: "Continued where you left off on another device.") {
                     Button("Back to This Mac’s Position") {
+                        opOnly = false
+                        collapsedComments.removeAll()
                         scrollTarget = ScrollTarget(blockID: local, offset: Int(note.localOffset))
                         resumeNote = nil
                     }
@@ -654,6 +670,15 @@ struct ReaderPane: View {
                     .help(showingFullText ? "Showing the full article from the original page; turn off for the feed’s version" : "Show the full article from the original page")
                 }
             }
+            Button { showTags.toggle() } label: { Label("Tags", systemImage: "tag") }
+                .buttonStyle(FlatButtonStyle(on: showTags))
+                .help("Tags")
+                .popover(isPresented: $showTags) {
+                    if let engine = model.engine {
+                        ReaderTags(engine: engine, itemID: item.id, changed: model.reloadSoon)
+                            .frame(width: 310, height: 350)
+                    }
+                }
             Button { model.setStarred(item, !item.starred) } label: {
                 Label(item.starred ? "Unstar" : "Star", systemImage: item.starred ? "star.fill" : "star")
                     .foregroundStyle(item.starred ? Theme.star : Theme.text1)
@@ -729,16 +754,14 @@ struct ReaderPane: View {
     @ViewBuilder
     private var threadMenuItems: some View {
         let opLabel = opReplyCount > 0 ? "OP Only (\(opReplyCount))" : "OP Only"
-        Toggle(opLabel, isOn: $opOnly)
+        Toggle(opLabel, isOn: $opOnly).disabled(opReplyCount == 0)
         Divider()
-        if collapsedComments.isEmpty {
-            Button("Collapse All Replies") { collapseAllReplies() }
-        } else {
+        if !collapsedComments.isEmpty {
             Button("Expand All Replies") { collapsedComments.removeAll() }
-            Button("Collapse All Replies") { collapseAllReplies() }
         }
+        Button("Collapse All Replies") { collapseReplies(nestedOnly: false) }
         if hasNestedComments {
-            Button("Collapse Nested Replies") { collapseNestedReplies() }
+            Button("Collapse Nested Replies") { collapseReplies(nestedOnly: true) }
         }
     }
 
@@ -750,20 +773,11 @@ struct ReaderPane: View {
         }
     }
 
-    private func collapseAllReplies() {
+    private func collapseReplies(nestedOnly: Bool) {
         guard let blocks = document?.blocks else { return }
-        collapsedComments = Set(blocks.compactMap { block in
-            if case .commentHeader = block.kind, block.commentDepth == 1 { return block.id }
-            return nil
-        })
-    }
-
-    private func collapseNestedReplies() {
-        guard let blocks = document?.blocks else { return }
-        collapsedComments = Set(blocks.compactMap { block in
-            if case .commentHeader = block.kind, block.commentDepth == 2 { return block.id }
-            return nil
-        })
+        var thread = ThreadViewOptions(opOnly: opOnly)
+        thread.collapse(blocks, nestedOnly: nestedOnly)
+        collapsedComments = thread.collapsed
     }
 
     /// Original, both, or the translation alone, plus a force-retranslate action.

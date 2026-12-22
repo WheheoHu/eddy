@@ -26,6 +26,8 @@ import {
 import {
   codeLanguageDisplayName,
   domPointFromUtf16Offset,
+  projectThread,
+  collapsedReplies,
   renderBlocksHtml,
   utf16OffsetFromDomPoint,
 } from "./doc-render.mjs";
@@ -139,7 +141,13 @@ function loadCollapsedFolders() {
   return new Set();
 }
 
+function newThread() {
+  return { opOnly: false, collapsed: new Set() };
+}
+
 const state = {
+  thread: newThread(),
+  remoteResume: null,
   session: null,
   selection: { type: "smart", smart: "all" },
   listFilter: "all", // "starred" | "unread" | "all"
@@ -221,6 +229,7 @@ const state = {
   // Sync & timers
   live: null,
   progressTimer: null,
+  restoredPoint: null,
   lastSentBlock: null,
   lastSentOffset: 0,
   toastTimer: null,
@@ -672,6 +681,7 @@ async function prefetchSingleItem(id, { pinned = false, includePdf = false, sign
     if (signal?.aborted) return null;
     if (state.reader?.item.id === id) bundle = state.reader;
     if (existing?.bundle?.resume && sameReaderVersion(bundle, existing.bundle)) {
+      bundle.browserPosition ??= existing.bundle.browserPosition;
       bundle.resume = mergeResumePoints(bundle.resume, existing.bundle.resume);
     }
     let hasPdf = existing?.hasPdf || false;
@@ -1996,7 +2006,11 @@ async function openItem(id, opts = {}) {
     bundle = await getReader(id);
     if (state.readerRequest !== request || state.activeItemId !== id) return;
     if (cachedRow?.bundle?.resume && sameReaderVersion(bundle, cachedRow.bundle)) {
-      bundle.resume = mergeResumePoints(bundle.resume, cachedRow.bundle.resume);
+      const cached = cachedRow.bundle;
+      bundle.resume = mergeResumePoints(bundle.resume, cached.resume);
+      // The server engine is shared. Only offer this browser's own previous
+      // locator for the same content version.
+      if (cached.browserPosition) bundle.browserPosition = cached.browserPosition;
     }
     saveReaderCache(id, bundle).catch(() => {});
     state.cachedReaderIds.add(id);
@@ -2047,6 +2061,10 @@ async function openItem(id, opts = {}) {
   }
 
   if (state.activeItemId !== id || !bundle) return;
+  if (!sameReaderVersion(state.reader, bundle)) state.thread = newThread();
+  state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
+    ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
+    : null;
   state.reader = bundle;
   const wantPdf = opts.pdfMode
     ? opts.pdfMode === "pdf" && bundle.item.format === "pdf" && bundle.has_raw_file
@@ -2418,6 +2436,7 @@ function updateSortMenu() {
 
 function renderReader(opts = {}) {
   const b = state.reader;
+  $("resume-banner").hidden = true;
   if (!b) {
     cancelPageTurn();
     $("reader-empty").hidden = false;
@@ -2435,6 +2454,7 @@ function renderReader(opts = {}) {
 
   const previous = $("reader-scroll");
   const preserveScrollTop = opts.preserveScroll ? previous.scrollTop : null;
+  const savedBlock = preserveScrollTop > 0 ? holdReaderBlock(previous) : null;
   const arrival = state.nextArrival;
   state.nextArrival = null;
   const pdfContainer = $("pdf-container");
@@ -2570,13 +2590,17 @@ function renderReader(opts = {}) {
         .join("")}</div>`
     : "";
 
-  const resumeBanner =
-    b.resume && b.resume.from_other_device && b.resume.block_id
-      ? `<div class="resume-banner"><span>Continued where you left off on another device (${Math.round((b.resume.progression || 0) * 100)}%)</span></div>`
-      : "";
+  if (state.remoteResume && hasBlocks) {
+    $("resume-banner").hidden = false;
+    $("resume-message").textContent =
+      `Continued from another device · ${Math.round((state.remoteResume.progress || 0) * 100)}%`;
+    $("back-local").hidden = !state.remoteResume.previous;
+  }
 
+  const projection = hasBlocks ? projectThread(b.document.blocks, state.thread) : null;
   const bodyHtml = hasBlocks
     ? renderBlocksHtml(b.document.blocks, {
+        projection,
         readingMode: effectiveReadingMode,
         segments: b.translation?.segments || {},
         pageUrl: item.url || "",
@@ -2611,19 +2635,36 @@ function renderReader(opts = {}) {
       <div class="article-meta">${metaParts.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
       ${tagsHtml}
     </header>
-    ${resumeBanner}
     <div id="doc-body" class="doc-body">${bodyHtml}</div>
     ${navigation}`;
   syncArticleNext();
 
   for (const img of articleEl.querySelectorAll("img.reader-img")) {
-    img.addEventListener("error", () => img.classList.add("broken"));
+    img.addEventListener("error", () => {
+      img.classList.add("broken");
+      if (img.matches(".inline-image, .cell-image")) {
+        const missing = document.createElement("span");
+        missing.className = "image-missing";
+        missing.dataset.utf16Len = "1";
+        missing.textContent = img.alt ? `[${img.alt}]` : "[Image unavailable]";
+        img.replaceWith(missing);
+      }
+    }, { once: true });
   }
 
   state.lastSentBlock = null;
   state.lastSentOffset = 0;
+  state.restoredPoint = null;
   if (preserveScrollTop !== null) {
     scroller.scrollTop = preserveScrollTop;
+    if (savedBlock) {
+      const fallback = projection?.fallback.get(savedBlock.id);
+      const target = readerBlock(fallback || savedBlock.id);
+      if (target) {
+        const top = relativeReaderTop(scroller, target.getBoundingClientRect());
+        scroller.scrollTop += top - (fallback ? 8 : savedBlock.top);
+      }
+    }
     state.lastReaderScrollTop = scroller.scrollTop;
   } else if (state.landAtEndId === item.id) {
     state.landAtEndId = null;
@@ -2631,7 +2672,7 @@ function renderReader(opts = {}) {
     state.lastReaderScrollTop = scroller.scrollTop;
     state.lastScrollTopChangeAt = 0;
   } else {
-    restoreResumePosition(b.resume);
+    restoreResumePosition(b.resume, projection?.fallback);
   }
 
   if (shouldTurnPage) {
@@ -2639,7 +2680,47 @@ function renderReader(opts = {}) {
   }
 }
 
-function restoreResumePosition(resume) {
+function readerBlock(id) {
+  return $("doc-body")?.querySelector(`[data-block-id="${CSS.escape(id)}"]`);
+}
+
+function holdReaderBlock(scroller) {
+  const blocks = $("doc-body")?.querySelectorAll(".doc-block[data-block-id]");
+  if (!blocks?.length) return null;
+  const y = scroller.getBoundingClientRect().top;
+  const block = firstVisibleBlock(blocks, y + 12);
+  return { id: block.dataset.blockId, top: relativeReaderTop(scroller, block.getBoundingClientRect()) };
+}
+
+// The pane scales while the list slides away. DOM rects include that
+// transform, whereas scrollTop always measures unscaled CSS pixels.
+function relativeReaderTop(scroller, targetRect) {
+  const rect = scroller.getBoundingClientRect();
+  const scale = scroller.offsetHeight ? rect.height / scroller.offsetHeight : 1;
+  return (targetRect.top - rect.top) / (scale || 1);
+}
+
+function changeThread(control) {
+  const { thread, reader } = state;
+  const action = control.dataset.threadAction;
+  const id = control.closest(".reply-header")?.dataset.blockId;
+  if (id) {
+    if (!thread.collapsed.delete(id)) thread.collapsed.add(id);
+  } else if (action === "op") {
+    thread.opOnly = !thread.opOnly;
+  } else {
+    thread.collapsed.clear();
+    if (action !== "expand") {
+      thread.collapsed = collapsedReplies(reader.document.blocks, thread.opOnly, action === "nested");
+    }
+  }
+  renderReader({ preserveScroll: true });
+  const next = id ? readerBlock(id)?.querySelector(".reply-toggle") :
+    $("doc-body").querySelector(`[data-thread-action="${action}"]`);
+  next?.focus({ preventScroll: true });
+}
+
+function restoreResumePosition(resume, fallback) {
   const scroller = $("reader-scroll");
   if (!resume || !resume.block_id) {
     scroller.scrollTop = 0;
@@ -2647,16 +2728,20 @@ function restoreResumePosition(resume) {
     state.lastScrollTopChangeAt = 0;
     return;
   }
-  const blockEl = $("doc-body")?.querySelector(
-    `[data-block-id="${CSS.escape(resume.block_id)}"]`
-  );
+  const parent = fallback?.get(resume.block_id);
+  const blockEl = readerBlock(parent || resume.block_id);
   if (!blockEl) {
     scroller.scrollTop = 0;
     state.lastReaderScrollTop = 0;
     state.lastScrollTopChangeAt = 0;
     return;
   }
-  const point = domPointFromUtf16Offset(blockEl, resume.offset || 0);
+  // Keep the exact logical target until the reader moves. The preceding
+  // line is often still visible in the 20px of context above this one.
+  if (!parent) state.restoredPoint = { block_id: resume.block_id, offset: resume.offset || 0 };
+  const point = parent || blockEl.matches(".reply-header, .doc-table, .doc-image") ||
+    (scroller.dataset.readingMode === "translation" && blockEl.classList.contains("has-translation")) ? null :
+    domPointFromUtf16Offset(blockEl, resume.offset || 0);
   if (point && point.node) {
     try {
       const range = document.createRange();
@@ -2669,17 +2754,15 @@ function restoreResumePosition(resume) {
         range.setEnd(point.node, Math.min(maxOff, off + 1));
       }
       const rect = range.getBoundingClientRect();
-      const scrollerRect = scroller.getBoundingClientRect();
       if (rect.height > 0 || rect.top !== 0) {
-        scroller.scrollTop += rect.top - scrollerRect.top - 24;
+        scroller.scrollTop += relativeReaderTop(scroller, rect) - 24;
         state.lastReaderScrollTop = scroller.scrollTop;
         state.lastScrollTopChangeAt = 0;
         return;
       }
     } catch (_) {}
   }
-  blockEl.scrollIntoView({ block: "start" });
-  scroller.scrollTop = Math.max(0, scroller.scrollTop - 20);
+  scroller.scrollTop += relativeReaderTop(scroller, blockEl.getBoundingClientRect()) - 20;
   state.lastReaderScrollTop = scroller.scrollTop;
   state.lastScrollTopChangeAt = 0;
 }
@@ -2699,12 +2782,18 @@ function measureCurrentReadingPosition() {
   const atEnd =
     scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
 
+  const filtered = state.thread.opOnly || state.thread.collapsed.size > 0;
+  if (!filtered && state.restoredPoint && Math.abs(scroller.scrollTop - state.lastReaderScrollTop) <= 0.5) {
+    return { ...state.restoredPoint, at_end: atEnd };
+  }
   const topBlock = firstVisibleBlock(blocks, sRect.top + 12);
   const blockId = topBlock.dataset.blockId;
+  if (filtered && (atEnd || blockId === b.document.blocks.at(-1)?.id)) return null;
   let offset = 0;
 
   const bRect = topBlock.getBoundingClientRect();
-  if (bRect.top < sRect.top + 8) {
+  if (bRect.top < sRect.top + 8 && !topBlock.matches(".reply-header, .doc-table, .doc-image") &&
+      !(scroller.dataset.readingMode === "translation" && topBlock.classList.contains("has-translation"))) {
     const x = Math.min(bRect.left + 20, sRect.right - 20);
     const y = sRect.top + 16;
     let node = null;
@@ -2741,6 +2830,10 @@ async function flushProgress(force = false, keepalive = false) {
   clearTimeout(state.progressTimer);
   const b = state.reader;
   if (!b || !state.activeItemId) return;
+  // Merely displaying a remote position must not overwrite the browser's
+  // own last stop. Explicitly going back clears the remote prompt first.
+  if (state.remoteResume && state.restoredPoint &&
+      Math.abs($("reader-scroll").scrollTop - state.lastReaderScrollTop) <= 0.5) return;
   const pos = measureCurrentReadingPosition();
   if (!pos) return;
   if (
@@ -2836,6 +2929,13 @@ function applyLocalMark(id, mark, opts = {}) {
     if (mark === "unstar") item.starred = false;
   };
   apply(state.reader?.item);
+  if (mark === "unread" && state.reader?.item.id === id) {
+    state.reader.resume = null;
+    state.restoredPoint = null;
+    delete state.reader.browserPosition;
+    state.remoteResume = null;
+    $("resume-banner").hidden = true;
+  }
   for (const it of state.items) apply(it);
   if (feedId && feedDelta !== 0) {
     const feed = state.feeds.find((f) => f.id === feedId);
@@ -2905,6 +3005,10 @@ async function updateFullText(automatic, markIfRecovered = false) {
       if (state.translatingItemId === b.item.id) cancelActiveTranslation({ quiet: true });
       state.translationStopped = false;
       if (!updated.summary) state.showSummary = false;
+      if (!sameReaderVersion(state.reader, updated)) {
+        state.thread = newThread();
+        state.remoteResume = null;
+      }
       state.reader = updated;
       saveReaderCache(b.item.id, updated).catch(() => {});
       state.cachedReaderIds.add(b.item.id);
@@ -5929,6 +6033,19 @@ function wireEvents() {
     toast("Offline cache cleared.");
   });
 
+  $("dismiss-resume").addEventListener("click", () => {
+    state.remoteResume = null;
+    $("resume-banner").hidden = true;
+  });
+  $("back-local").addEventListener("click", () => {
+    if (!state.remoteResume?.previous || !state.reader) return;
+    state.thread = newThread();
+    state.reader.resume = state.remoteResume.previous;
+    state.remoteResume = null;
+    renderReader();
+    flushProgress(true).catch(handleError);
+  });
+
   // Compact reader More actions sheet
   $("popover-backdrop").addEventListener("click", closePopovers);
   $("btn-reader-more").addEventListener("click", (e) => {
@@ -6006,6 +6123,11 @@ function wireEvents() {
   // Reader article interactions
   $("reader-stage").addEventListener("click", async (e) => {
     if (!e.target.closest("#reader-article")) return;
+    const threadAction = e.target.closest(".reply-toggle, [data-thread-action]");
+    if (threadAction) {
+      changeThread(threadAction);
+      return;
+    }
     const langBtn = e.target.closest("[data-pick-code-lang]");
     if (langBtn && state.reader?.item?.id) {
       e.stopPropagation();
@@ -6093,6 +6215,7 @@ function wireEvents() {
       // particular article was pinned to the bottom in the old viewport.
       state.readerAtEnd = e.target.scrollHeight - top - e.target.clientHeight < 1 ? state.reader?.item.id : null;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
+        state.restoredPoint = null;
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
       }

@@ -528,6 +528,18 @@ impl EddyEngine {
         Ok(self.engine.save_url(&url).await?.into())
     }
 
+    /// Save selected reader text as an independent note, like Web's add.text.
+    pub async fn save_selection(&self, body: String, source_url: Option<String>) -> R<ItemView> {
+        let source = source_url
+            .as_deref()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+        Ok(self
+            .engine
+            .save_text(None, &body, eddy_core::TextFormat::Markdown, source)
+            .await?
+            .into())
+    }
+
     pub fn spool_dir(&self) -> String {
         self.engine.spool_dir().to_string_lossy().into_owned()
     }

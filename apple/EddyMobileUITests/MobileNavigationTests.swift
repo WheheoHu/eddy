@@ -2,6 +2,29 @@ import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
+    func testLibrarySearchKeepsQueryOnRotationAndCloses() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launch()
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let search = app.buttons["Search"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 15))
+        search.tap()
+        let field = app.textFields["Search all articles and books"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("lighthouse")
+        XCTAssertTrue(app.staticTexts["No matches"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "lighthouse")
+        let close = app.buttons["Close Search"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+    }
+
     func testRotationKeepsListFilterAndControls() {
         continueAfterFailure = false
         let device = XCUIDevice.shared

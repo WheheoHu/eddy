@@ -78,21 +78,16 @@ extension NSAttributedString.Key {
     static let eddyCommentHeader = NSAttributedString.Key("eddy.commentHeader")
 }
 
-/// Interactive view state for discussion threads.
-struct ThreadViewOptions: Equatable {
-    var opOnly = false
-    var collapsed: Set<String> = []
-}
-
 /// The article as one attributed string plus where each source block lives
 /// in it (UTF-16 ranges), for reading positions and outline jumps.
 struct BuiltArticle {
     let text: NSAttributedString
     let blocks: [(id: String, range: NSRange)]
-    /// Translations shown after their block (bilingual), by segment ID.
+    /// Rendered translations, by segment ID. Their offsets are local to this view.
     var translations: [(id: String, range: NSRange)] = []
     let images: [ImageAttachment]
     let tables: [TableAttachment]
+    var fallback: [String: String] = [:]
 
     /// A place in the text: a block, or the translation shown after one.
     enum Spot: Equatable {
@@ -107,7 +102,7 @@ struct BuiltArticle {
         return block(at: location).map { (.block($0.id), $0.offset) }
     }
 
-    /// A translation no longer shown stands in for the end of its block.
+    /// A translation has no exact text offset in the original. Use the block start.
     func location(of spot: Spot, offset: Int) -> Int? {
         switch spot {
         case let .block(id):
@@ -117,7 +112,7 @@ struct BuiltArticle {
                 return t.range.location + min(offset, t.range.length)
             }
             let blockID = String(id.split(separator: "#").first ?? Substring(id))
-            return location(of: blockID, offset: .max)
+            return location(of: blockID, offset: 0)
         }
     }
 
@@ -129,11 +124,16 @@ struct BuiltArticle {
         }
         guard let i = found else { return blocks.first.map { ($0.id, 0) } }
         let b = blocks[i]
+        if translations.contains(where: { $0.id == b.id && NSLocationInRange(location, $0.range) }) {
+            return (b.id, 0)
+        }
         return (b.id, max(0, min(location - b.range.location, b.range.length)))
     }
 
     func location(of blockID: String, offset: Int) -> Int? {
-        guard let b = blocks.first(where: { $0.id == blockID }) else { return nil }
+        let actual = fallback[blockID] ?? blockID
+        guard let b = blocks.first(where: { $0.id == actual }) else { return nil }
+        if actual != blockID { return b.range.location }
         return b.range.location + min(offset, b.range.length)
     }
 }
@@ -150,15 +150,8 @@ enum ArticleBuilder {
     ) -> BuiltArticle {
         var b = Builder(style: style, translations: mode == .original ? [:] : translations, mode: mode, translatedRuns: translatedRuns)
         if let item { b.header(item, translatedTitle: mode == .original ? nil : b.translation("title", original: item.title)) }
-        let totalReplies = doc.blocks.reduce(0) { count, block in
-            if case .commentHeader = block.kind { return count + 1 }
-            return count
-        }
-        let opReplies = doc.blocks.reduce(0) { count, block in
-            if case let .commentHeader(_, isOp, _, _, _) = block.kind, isOp { return count + 1 }
-            return count
-        }
-        let visible = filterVisibleBlocks(doc.blocks, thread: thread)
+        let projection = thread.project(doc.blocks)
+        let visible = projection.entries
         var seenReplies = false
         for (i, entry) in visible.enumerated() {
             let block = entry.block
@@ -167,7 +160,7 @@ enum ArticleBuilder {
             if commentDepth > 0, !seenReplies {
                 seenReplies = true
                 isFirstReply = true
-                let shownCount = thread.opOnly ? opReplies : totalReplies
+                let shownCount = thread.opOnly ? projection.opReplies : projection.replies
                 let label = thread.opOnly
                     ? (shownCount == 1 ? "1 OP REPLY" : "\(shownCount) OP REPLIES")
                     : (shownCount == 1 ? "1 REPLY" : "\(shownCount) REPLIES")
@@ -190,65 +183,7 @@ enum ArticleBuilder {
                 b.out.addAttributes([.eddyCommentDepth: commentDepth, .eddyCommentNextDepth: nextComment], range: range)
             }
         }
-        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, tables: b.tables)
-    }
-
-    private struct VisibleBlock {
-        let block: EddyKit.BlockView
-        /// Non-nil when this block is a collapsed `CommentHeader` (value is skipped descendant replies).
-        let hiddenReplies: Int?
-    }
-
-    /// Applies OP-only filtering and branch folding while keeping stable block IDs.
-    private static func filterVisibleBlocks(_ blocks: [EddyKit.BlockView], thread: ThreadViewOptions) -> [VisibleBlock] {
-        var afterOpFilter: [EddyKit.BlockView]
-        if thread.opOnly {
-            afterOpFilter = []
-            var inOpReply = false
-            for block in blocks {
-                if block.commentDepth == 0 {
-                    inOpReply = false
-                    afterOpFilter.append(block)
-                } else if case let .commentHeader(_, isOp, _, _, _) = block.kind {
-                    inOpReply = isOp
-                    if inOpReply { afterOpFilter.append(block) }
-                } else if inOpReply {
-                    afterOpFilter.append(block)
-                }
-            }
-        } else {
-            afterOpFilter = blocks
-        }
-
-        guard !thread.collapsed.isEmpty else {
-            return afterOpFilter.map { VisibleBlock(block: $0, hiddenReplies: nil) }
-        }
-
-        var result: [VisibleBlock] = []
-        var i = 0
-        while i < afterOpFilter.count {
-            let block = afterOpFilter[i]
-            if case .commentHeader = block.kind, thread.collapsed.contains(block.id) {
-                let depth = block.commentDepth
-                var j = i + 1
-                var hiddenReplies = 0
-                while j < afterOpFilter.count {
-                    let next = afterOpFilter[j]
-                    if next.commentDepth == 0 { break }
-                    if case .commentHeader = next.kind {
-                        if next.commentDepth <= depth { break }
-                        hiddenReplies += 1
-                    }
-                    j += 1
-                }
-                result.append(VisibleBlock(block: block, hiddenReplies: hiddenReplies))
-                i = j
-            } else {
-                result.append(VisibleBlock(block: block, hiddenReplies: nil))
-                i += 1
-            }
-        }
-        return result
+        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, tables: b.tables, fallback: projection.fallback)
     }
 }
 
@@ -387,7 +322,9 @@ private struct Builder {
             }
         case let .table(rows):
             let start = out.length
-            let attachment = TableAttachment(rows: rows, style: style)
+            let displayed = readerRows(rows, id: block.id, translations: translations,
+                                       translationOnly: mode == .translation, parse: translatedRuns)
+            let attachment = TableAttachment(rows: displayed, style: style)
             tables.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
             s.addAttributes([.paragraphStyle: paragraph(spacing: style.fontSize, indent: baseIndent)], range: NSRange(location: 0, length: s.length))
@@ -508,7 +445,7 @@ private struct Builder {
         style.fonts.typeset(line)
         let start = out.length
         out.append(line)
-        ranges.append((id, NSRange(location: start, length: out.length - start)))
+        ranges.append((id, NSRange(location: start, length: 0)))
         out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: p, .eddyCommentHeader: mark]))
     }
 
@@ -540,7 +477,12 @@ private struct Builder {
             out.append(inline(runs, font: font, color: .labelColor, p: p))
         }
         let range = NSRange(location: start, length: out.length - start)
-        ranges.append((id, range))
+        if mode == .translation, translated != nil {
+            translationRanges.append((id, range))
+            ranges.append((id, NSRange(location: start, length: 0)))
+        } else {
+            ranges.append((id, range))
+        }
         out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: p]))
         if mode == .bilingual, let translated {
             translation(translated, for: id, font: font, p: p)
@@ -567,7 +509,7 @@ private struct Builder {
         p.tailIndent = -CodeBlockMark.inset
         // Lines keep their length; the block scrolls sideways instead.
         p.lineBreakMode = .byClipping
-        let mark = CodeBlockMark(blockID: id, language: language, indent: indent)
+        let mark = CodeBlockMark(blockID: id, language: language, source: text, indent: indent)
         // One paragraph for the whole block, so its background draws as one.
         let joined = text.replacingOccurrences(of: "\n", with: "\u{2028}")
         let s = NSMutableAttributedString(string: joined, attributes: [

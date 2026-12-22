@@ -50,6 +50,8 @@ struct MobilePanes: View {
     @State private var readHere = Set<String>()
     @State private var markAllRequest: MobileMarkAllRequest?
     @State private var markingAll = false
+    @State private var searching = false
+    @State private var searchState = MobileSearchState()
     @State private var reading: MobileReading?
     @State private var lastItemID: String?
     private var selectedItemID: String? { reading?.item.id }
@@ -362,7 +364,7 @@ struct MobilePanes: View {
             }
             return sidebarRow(title: target.title(in: surfaceMode, sources: store.sourcesByID),
                               symbol: target.symbol(in: surfaceMode), sourceID: sourceID,
-                              count: count, chosen: scope == target, indent: indent) {
+                              count: count, chosen: !searching && scope == target, indent: indent) {
                 choose(target)
                 onPick()
             }
@@ -379,6 +381,14 @@ struct MobilePanes: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(spacing: 2) {
+                    if !gallery {
+                        sidebarRow(title: "Search & Tags", symbol: "magnifyingglass", count: nil,
+                                   chosen: searching, indent: 0) {
+                            cancelMarkAll()
+                            searching = true
+                            onPick()
+                        }
+                    }
                     row(.all)
                     if gallery {
                         row(.media)
@@ -570,7 +580,9 @@ struct MobilePanes: View {
 
     private func collectionColumn(visible: Bool = true, onSidebar: (() -> Void)? = nil) -> some View {
         Group {
-            if surfaceMode == .gallery {
+            if searching {
+                MobileSearch(selectedID: selectedItemID, open: read, state: searchState)
+            } else if surfaceMode == .gallery {
                 MobileGallery(engine: store.engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
                               rowHeight: galleryHeight, revision: store.revision, changed: store.changed)
             } else if surfaceMode == .library || scope.isCollection || scope == .reading {
@@ -592,7 +604,12 @@ struct MobilePanes: View {
         .onScrollPhaseChange { _, phase in
             if phase == .interacting { cancelMarkAll() }
         }
-        .modifier(PaneColumnBars(title: columnTitle, visible: visible, isList: true, onSidebar: onSidebar))
+        .modifier(PaneColumnBars(title: columnTitle, visible: visible, isList: true, onSidebar: onSidebar,
+                                 searching: searching, toggleSearch: surfaceMode == .gallery ? nil : {
+            cancelMarkAll()
+            opening?.cancel()
+            searching.toggle()
+        }))
         .background(Theme.list)
     }
 
@@ -607,6 +624,7 @@ struct MobilePanes: View {
             // The mode switch lives in the sidebar. Keep it open while its rows change.
             opening?.cancel()
             reading = nil
+            searching = false
             browsing.switchMode(mode)
             if place == .reader { place = .list }
             sidebarOpenWide = true
@@ -614,7 +632,7 @@ struct MobilePanes: View {
     }
 
     private var hasListPicker: Bool {
-        surfaceMode != .feeds || (scope != .unread && scope != .starred)
+        !searching && (surfaceMode != .feeds || (scope != .unread && scope != .starred))
     }
 
     @ViewBuilder private var listPicker: some View {
@@ -678,7 +696,7 @@ struct MobilePanes: View {
     }
 
     private var markAllFilter: PaneBrowsing.ReadList? {
-        browsing.markAllReadFilter(starred: filter == .starred)
+        searching ? nil : browsing.markAllReadFilter(starred: filter == .starred)
     }
 
     private func cancelMarkAll() {
@@ -820,6 +838,7 @@ struct MobilePanes: View {
     }
 
     private var columnTitle: String {
+        if searching { return "Search" }
         if scope == .all {
             switch surfaceMode {
             case .library: return "Library"
@@ -831,6 +850,7 @@ struct MobilePanes: View {
     }
 
     private func choose(_ next: PaneScope) {
+        searching = false
         guard next != scope else { return }
         browsing.choose(next, sources: store.feeds)
         opening?.cancel()
@@ -869,7 +889,7 @@ struct MobilePanes: View {
 
     private func read(_ next: MobileReading) {
         cancelMarkAll()
-        if surfaceMode == .feeds && (filter == .unread || scope == .unread) {
+        if !searching && surfaceMode == .feeds && (filter == .unread || scope == .unread) {
             readHere.insert(next.item.id)
         }
         lastItemID = next.item.id

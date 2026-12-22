@@ -11,6 +11,8 @@ enum ReadingLanguage: String, CaseIterable {
 struct ReadingTarget {
     let block: String
     var offset = 0
+    /// Used only for local reflow. Only original UTF-16 offsets are synced.
+    var translationOffset: Int?
     let token = UUID()
 }
 
@@ -58,6 +60,41 @@ final class ReadingSession {
     var atTextEnd = false
     var reflow = false
     var language = ReadingLanguage.original
+    var thread = ThreadViewOptions()
+    var findRequest = 0
+    var localPosition: ReadingTarget?
+    var resumedRemotely = false
+    var codeMenu: String?
+
+    func saveSelection(_ text: String) async {
+        do {
+            _ = try await engine.saveSelection(body: text, sourceUrl: sourceURL?.absoluteString)
+            changed()
+            message = "Selection saved as note."
+        } catch { message = "Could not save this selection." }
+    }
+
+    func setLanguage(_ language: String?, for blockID: String) async {
+        do {
+            try engine.setCodeLanguage(itemId: itemID, blockId: blockID, language: language)
+            if let latest = try await engine.document(itemId: itemID), latest.contentHash == document?.contentHash {
+                document = latest
+                translationRevision += 1
+            }
+        } catch { message = "Could not update code highlighting." }
+    }
+
+    func returnToLocalPosition() {
+        guard let localPosition else { return }
+        thread = ThreadViewOptions()
+        textTarget = ReadingTarget(block: localPosition.block, offset: localPosition.offset)
+        resumedRemotely = false
+        // The viewport may still point at the remote block until TextKit
+        // finishes rebuilding. Do not let a pending write save that instead.
+        atTextEnd = false
+        report(block: localPosition.block, offset: localPosition.offset)
+    }
+
     private(set) var translation: TranslationView?
     private(set) var summary: SummaryView?
     private(set) var translating = false
@@ -237,6 +274,7 @@ final class ReadingSession {
         atTextEnd = false
         canRecoverFullText = false
         failure = nil
+        thread = ThreadViewOptions()
         document = body
         if body?.origin == .feed {
             emptyFeedVersion = body?.blocks.isEmpty == true
@@ -246,6 +284,11 @@ final class ReadingSession {
             emptyFeedVersion = (try? engine.hasFeedContent(itemId: itemID)) != true
         }
         let resume = try? engine.resumePoint(itemId: itemID)
+        resumedRemotely = pdf == nil && resume?.fromOtherDevice == true && resume?.blockId != nil
+        localPosition = resume?.localBlockId.flatMap { id in
+            guard body?.blocks.contains(where: { $0.id == id }) == true else { return nil }
+            return ReadingTarget(block: id, offset: Int(resume?.localOffset ?? 0))
+        }
         if let pdf {
             page = min(pdf.pageCount - 1, Int(resume?.page ?? 0))
             pageTarget = PageTarget(page: page)
@@ -394,6 +437,7 @@ final class ReadingSession {
     }
 
     func jump(to block: String) {
+        if let blocks = document?.blocks, thread.project(blocks).fallback[block] != nil { thread = ThreadViewOptions() }
         if pdf != nil { reflow = true }
         textTarget = ReadingTarget(block: block)
     }
@@ -442,6 +486,9 @@ final class ReadingSession {
         // The original PDF page is authoritative. Reading reflowed text must
         // never overwrite a page locator with an article position.
         guard !isPDF, !switching else { return }
+        // Reaching the last source block also finishes an item in the engine.
+        // A collapsed view can put it on screen before any of the replies are read.
+        if (thread.opOnly || !thread.collapsed.isEmpty) && (atTextEnd || block == document?.blocks.last?.id) { return }
         if lastBlock?.id == block, lastBlock?.offset == offset, lastBlock?.atEnd == atTextEnd { return }
         lastBlock = (block, offset, atTextEnd)
         scheduleWrite()
