@@ -619,6 +619,117 @@ async fn web_ai_keys_are_origin_bound_and_saved_together() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn chapters_require_a_protected_prepare_and_export_announces_partial_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let engine = &server.state.engine;
+    let site = MockServer::start().await;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Browser").await;
+    let chapters = (1..=4)
+        .map(|n| eddy_core::ChapterLink {
+            url: format!("{}/chapter-{n}", site.uri()),
+            title: format!("Chapter {n}"),
+            level: 0,
+        })
+        .collect::<Vec<_>>();
+    for chapter in 1..=3 {
+        Mock::given(method("GET"))
+            .and(path(format!("/chapter-{chapter}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/html")
+                    .set_body_string(format!(
+                        "<article><h1>Chapter {chapter}</h1><p>{}</p></article>",
+                        "The old man walked down to the river in the morning. ".repeat(20)
+                    )),
+            )
+            .mount(&site)
+            .await;
+    }
+    let series = engine
+        .create_series("Novel", Some(&site.uri()), &chapters)
+        .unwrap();
+    let id = engine
+        .series_info(&series)
+        .unwrap()
+        .unwrap()
+        .next_item_id
+        .unwrap();
+    let reader = format!("reader/{id}");
+    let prepare = format!("{reader}/prepare");
+    let export = format!("export/{series}/epub");
+    let before = engine.server_cursor().unwrap();
+    let mut rx = server.state.changes.subscribe();
+    let placeholder: Value = web.get(&reader).await.json().await.unwrap();
+    assert_eq!(placeholder["needs_prepare"], true);
+    assert!(placeholder["document"].is_null());
+    assert_eq!(
+        web.get(&export).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        web.post(&export, json!({"html":"unexpected"}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    server
+        .state
+        .store
+        .add_device("legacy", "Legacy", "pending-token")
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE devices SET client_kind='pending' WHERE id='legacy'",
+        [],
+    )
+    .unwrap();
+    for route in [&prepare, &export] {
+        assert_eq!(
+            web.http
+                .post(format!("{}/api/{route}", server.url))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            web.post(route, json!({})).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert!(site.received_requests().await.unwrap().is_empty());
+    assert_eq!(engine.server_cursor().unwrap(), before);
+    assert!(rx.try_recv().is_err());
+    server.state.store.remove_device("legacy").unwrap();
+    let ready = web.post_json(&prepare, json!({})).await;
+    assert_eq!(ready["needs_prepare"], false);
+    assert!(ready["document"].is_object());
+    assert_eq!(ready["item"]["read"], false);
+    assert!(rx.try_recv().unwrap() > before);
+    web.post_json(&prepare, json!({})).await;
+    assert_eq!(site.received_requests().await.unwrap().len(), 1);
+    let second = ready["series"]["next_item_id"].as_str().unwrap();
+    let before = engine.server_cursor().unwrap();
+    let result = web
+        .post(
+            &format!("export/{second}/epub"),
+            json!({"from_reader":true,"mode":"original","include_summary":false}),
+        )
+        .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(rx.try_recv().unwrap() > before);
+    // Chapter three succeeds, then four fails.
+    let before = engine.server_cursor().unwrap();
+    assert!(!web.post(&export, json!({})).await.status().is_success());
+    assert!(rx.try_recv().unwrap() > before);
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_full_text_rules_apply_to_reader_opens_only() {
     let (fresh, state) = stateful_freshrss().await;
@@ -845,6 +956,20 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(bundle["item"]["title"], "New post");
     assert!(!bundle["document"]["blocks"].as_array().unwrap().is_empty());
 
+    web.rpc(
+        "items.mark",
+        Some(json!({"ids":[&new_post_id],"mark":"opened"})),
+    )
+    .await;
+    let opened = server
+        .state
+        .engine
+        .item(&new_post_id)
+        .unwrap()
+        .unwrap()
+        .item;
+    assert!(opened.read && !opened.finished);
+
     // 2. Web refuses server filesystem commands on /api/rpc.
     let bad_file = web
         .post(
@@ -925,6 +1050,27 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         Some(json!({ "id": &saved_id, "names": ["Rendering"], "on": true })),
     )
     .await;
+    let cursor = server.state.engine.server_cursor().unwrap();
+    let progress = format!("items/{saved_id}/progress");
+    let stale = web
+        .post_json(
+            &progress,
+            json!({
+                "block_id":target_block, "content_hash":"old", "force":true, "at_end":true,
+                "client_timestamp":100, "progression":1.0
+            }),
+        )
+        .await;
+    assert_eq!(stale["finished"], false);
+    assert_eq!(stale["progress"], 0.0);
+    assert_eq!(server.state.engine.server_cursor().unwrap(), cursor);
+    assert_eq!(
+        web.post(&progress, json!({"block_id":target_block,"html":"text"}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
     let prog_res = web
         .post(
             &format!("items/{saved_id}/progress"),
@@ -1113,7 +1259,9 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     );
 
     // Streaming EPUB export returns valid ZIP/EPUB bytes.
-    let epub_res = web.get(&format!("export/{saved_id}/epub")).await;
+    let epub_res = web
+        .post(&format!("export/{saved_id}/epub"), json!({}))
+        .await;
     assert_eq!(epub_res.status(), StatusCode::OK);
     assert_eq!(epub_res.headers()["content-type"], "application/epub+zip");
     assert!(

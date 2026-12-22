@@ -1242,7 +1242,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1294,6 +1294,63 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await offline.saveSessionCache(session);
     return { saved, cache };
   }
+
+  test("opening a subscription offline preserves progress and replays opened", async t => {
+    const previous = globalThis.CSS;
+    globalThis.CSS = { escape: id => id };
+    t.after(() => { globalThis.CSS = previous; state.isOffline = false; state.pendingOpsCount = 0; });
+    state.reader = bundle("feed");
+    state.reader.document.blocks = [{}];
+    Object.assign(state.reader.item, { kind: "feed", read: false, finished: false });
+    state.isOffline = true;
+    await app.markOpenedFeed();
+    const [op] = await offline.loadOfflineQueue();
+    assert.equal(op.mark, "opened");
+    const opened = applyOpToBundle(bundle("feed"), op);
+    assert.equal(opened.item.read, true);
+    assert.equal(opened.item.progress, 0.5);
+    assert.equal(state.reader.item.finished, false);
+    assert.equal(applyOpToItem(opened.item, mark("feed", "read")).finished, true);
+    assert.deepEqual(coalesceQueueOp([mark("feed", "unread")], op).map(m => m.mark), ["unread", "opened"]);
+    const replay = [];
+    await offline.flushOfflineQueue(change => replay.push(change.mark));
+    assert.deepEqual(replay, ["opened"]);
+  });
+
+  test("prefetch prepares only missing chapters and never pins an upgrade placeholder", async t => {
+    const calls = [];
+    let blocked = true;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      calls.push([url, options.method]);
+      if (url.endsWith("/prepare")) {
+        assert.equal(options.headers["x-eddy-web"], "4");
+        if (blocked) return Response.json({}, { status: 503 });
+        return Response.json(bundle("chapter"));
+      }
+      return Response.json({ needs_prepare: true, document: null });
+    });
+    await assert.rejects(app.prefetchSingleItem("chapter", { pinned: true }), { httpStatus: 503 });
+    assert(!state.cachedReaderIds.has("chapter"));
+    assert(!(await offline.loadReaderCache("chapter")));
+    blocked = false;
+    await app.prefetchSingleItem("chapter", { pinned: true });
+    assert(state.pinnedReaderIds.has("chapter"));
+    assert.deepEqual(calls.slice(2), [["/api/reader/chapter", "GET"], ["/api/reader/chapter/prepare", "POST"]]);
+  });
+
+  test("EPUB export posts original mode and returns the named Blob", async t => {
+    const { exportEpub } = await import("../assets/web/api.mjs");
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      assert.equal(url, "/api/export/chapter/epub");
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["x-eddy-web"], "4");
+      assert.deepEqual(JSON.parse(options.body), { from_reader: true, mode: "original", include_summary: false });
+      return new Response("PK", { headers: { "content-disposition": "attachment; filename*=UTF-8''book%201.epub" } });
+    });
+    const { blob, filename } = await exportEpub("chapter", true);
+    assert.equal(filename, "book 1.epub");
+    assert.equal(await blob.text(), "PK");
+  });
 
   test("pinning repeated images saves one copy and still reports missing images", async t => {
     const { saved } = await mediaFixture(t);

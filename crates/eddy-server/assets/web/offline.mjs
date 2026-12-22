@@ -90,6 +90,8 @@ export function coalesceQueueOp(existingOps, newOp) {
     const isStarGroup = newOp.mark === "star" || newOp.mark === "unstar";
     const filtered = ops.filter((op) => {
       if (op.type !== "mark" || op.itemId !== newOp.itemId) return true;
+      // Opening preserves a preceding unread reset or explicit finish.
+      if (op.mark === "opened" && (isReadGroup || newOp.mark === "opened")) return false;
       if (isReadGroup && (op.mark === "read" || op.mark === "unread")) return false;
       if (isStarGroup && (op.mark === "star" || op.mark === "unstar")) return false;
       return true;
@@ -106,8 +108,9 @@ export function applyOpToItem(item, op) {
   if (!item || !op || item.id !== op.itemId) return item;
   const next = { ...item };
   if (op.type === "mark") {
-    if (op.mark === "read") {
+    if (op.mark === "opened" || op.mark === "read") {
       next.read = true;
+      if (op.mark === "read") next.finished = true;
     } else if (op.mark === "unread") {
       next.read = false;
       next.finished = false;
@@ -165,6 +168,8 @@ export function applyOpToBundle(bundle, op) {
       if (op.type === "mark" && op.mark === "unread") {
         ch.finished = false;
         ch.progress = 0;
+      } else if (op.type === "mark" && op.mark === "read") {
+        ch.finished = true;
       } else if (op.type === "progress" && op.payload?.at_end) {
         ch.finished = true;
         ch.progress = 1;

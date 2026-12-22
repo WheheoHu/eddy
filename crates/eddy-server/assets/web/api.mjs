@@ -87,9 +87,18 @@ export function getReader(id, options = {}) {
   return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
-// Only an explicit visit may apply a rule. Offline cache fills use getReader.
+// Cache only the prepared document. An upgrade hold must propagate to the
+// caller instead of saving or counting the URL placeholder.
+export async function getPreparedReader(id, options = {}) {
+  const snapshot = await getReader(id, options);
+  if (!snapshot.needs_prepare) return snapshot;
+  const bundle = await request("POST", "reader/" + encodeURIComponent(id) + "/prepare", undefined, options);
+  if (bundle.needs_prepare || !bundle.document) throw new Error("Chapter is not available yet.");
+  return bundle;
+}
+
 export function applyFullTextRule(id) {
-  return request("POST", "reader/" + encodeURIComponent(id));
+  return request("POST", "reader/" + encodeURIComponent(id) + "/open");
 }
 
 export function setFullText(id, on) {
@@ -122,13 +131,22 @@ export function convertItemToSeries(id, { confirm = false, title = null } = {}) 
   );
 }
 
-export function epubExportUrl(id, fromReader = false) {
-  return (
-    "/api/export/" +
-    encodeURIComponent(id) +
-    "/epub" +
-    (fromReader ? "?from_reader=true" : "")
-  );
+export async function exportEpub(id, fromReader = false) {
+  const signal = sessionSignal();
+  const response = await fetch("/api/export/" + encodeURIComponent(id) + "/epub", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "x-eddy-web": "4", "content-type": "application/json" },
+    body: JSON.stringify({ from_reader: fromReader, mode: "original", include_summary: false }),
+    signal,
+  });
+  await checkHttp(response);
+  const disposition = response.headers.get("content-disposition") || "";
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const filename = encoded ? decodeURIComponent(encoded) : "export.epub";
+  const blob = await response.blob();
+  signal.throwIfAborted();
+  return { blob, filename };
 }
 
 export function getAiSettings() {

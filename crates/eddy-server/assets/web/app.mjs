@@ -6,10 +6,10 @@ import {
   applyFullTextRule,
   cancelItemTranslation,
   convertItemToSeries,
-  epubExportUrl,
+  exportEpub,
   getAiSettings,
   getFeedsFullText,
-  getReader,
+  getPreparedReader,
   getSession,
   logoutDevice,
   pairDevice,
@@ -712,8 +712,8 @@ async function prefetchSingleItem(id, { pinned = false, includePdf = false, sign
   const existing = await loadReaderCache(id);
   if (signal.aborted || !sessionCurrent(generation)) return null;
   let bundle = existing?.bundle || null;
-  if (!bundle || pinned) {
-    bundle = await getReader(id, { signal });
+  if (!bundle || bundle.needs_prepare || pinned) {
+    bundle = await getPreparedReader(id, { signal });
     if (signal?.aborted) return null;
     if (!sessionCurrent(generation)) return null;
     const opts = { expectedRevision: existing?.revision ?? null };
@@ -800,8 +800,7 @@ async function runAutoPrefetch({ manual = false } = {}) {
     for (const id of candidates.slice(0, limit)) {
       if (ac.signal.aborted || state.isOffline) break;
       try {
-        await prefetchSingleItem(id, { pinned: false, includePdf: false, signal: ac.signal });
-        fetchedCount++;
+        if (await prefetchSingleItem(id, { pinned: false, includePdf: false, signal: ac.signal })) fetchedCount++;
       } catch (err) {
         if (manual && !isNetworkError(err)) throw err;
         if (err instanceof UnauthorizedError || isNetworkError(err)) break;
@@ -2179,7 +2178,7 @@ async function openItem(id, opts = {}) {
     if (state.isOffline) {
       throw Object.assign(new Error("Offline"), { isNetworkError: true });
     }
-    bundle = await getReader(id);
+    bundle = await getPreparedReader(id);
     if (state.readerRequest !== request) return;
     const saved = await saveReaderCache(id, bundle, {
       expectedRevision: cachedRow?.revision ?? null,
@@ -2280,7 +2279,7 @@ async function markOpenedFeed() {
   const id = b.item.id;
   const existingRow = state.items.find((i) => i.id === id);
   if (existingRow) state.readHere.set(id, { ...existingRow, read: true });
-  await markItemState(id, "read", { silent: true });
+  await markItemState(id, "opened", { silent: true });
 }
 
 function renderActiveSelection() {
@@ -3135,8 +3134,9 @@ function applyLocalMark(id, mark, opts = {}) {
   const apply = (item) => {
     if (!item || item.id !== id) return;
     const wasRead = Boolean(item.read);
-    if (mark === "read") {
+    if (mark === "opened" || mark === "read") {
       item.read = true;
+      if (mark === "read") item.finished = true;
       if (!wasRead && item.kind === "feed") {
         feedDelta = -1;
         feedId = item.feed_id;
@@ -3172,7 +3172,7 @@ function applyLocalMark(id, mark, opts = {}) {
       renderSidebar();
     }
   }
-  if (opts.silent && mark === "read") {
+  if (opts.silent && mark === "opened") {
     $("item-list").querySelector(`[data-item-id="${CSS.escape(id)}"]`)?.classList.add("read");
   } else if (state.searchQuery || !isCollectionSelection()) {
     renderItemList();
@@ -4340,10 +4340,24 @@ async function copyText(text, successMsg = "Copied.") {
   }
 }
 
-function triggerDownload(url) {
+async function downloadEpub(id, fromReader) {
+  try {
+    const { blob, filename } = await exportEpub(id, fromReader);
+    const url = URL.createObjectURL(blob);
+    try {
+      triggerDownload(url, filename);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    }
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+function triggerDownload(url, filename = "") {
   const a = document.createElement("a");
   a.href = url;
-  a.setAttribute("download", "");
+  a.setAttribute("download", filename);
   a.rel = "noopener noreferrer";
   document.body.appendChild(a);
   a.click();
@@ -5259,7 +5273,7 @@ function resolveContextMenu(target) {
       } else {
         items.push({
           label: "Export as EPUB",
-          action: () => triggerDownload(epubExportUrl(item.id, false)),
+          action: () => downloadEpub(item.id, false),
         });
       }
       if (externalUrl(item.url)) {
@@ -5324,7 +5338,7 @@ function resolveContextMenu(target) {
       } else if (entry.kind !== "media") {
         items.push({
           label: "Export as EPUB",
-          action: () => triggerDownload(epubExportUrl(entry.id, false)),
+          action: () => downloadEpub(entry.id, false),
         });
       }
       if (externalUrl(entry.url)) {
@@ -5375,7 +5389,7 @@ function resolveContextMenu(target) {
         },
         {
           label: "Export Chapter as EPUB",
-          action: () => triggerDownload(epubExportUrl(ch.id, true)),
+          action: () => downloadEpub(ch.id, true),
         },
       ],
     };

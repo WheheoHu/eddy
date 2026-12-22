@@ -262,6 +262,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/refresh", post(refresh))
         .route("/api/rpc", post(rpc))
         .route("/api/reader/{id}", get(reader).post(open_reader))
+        .route("/api/reader/{id}/open", post(open_reader))
+        .route("/api/reader/{id}/prepare", post(prepare_reader))
         .route(
             "/api/ai/settings",
             get(get_ai_settings).post(save_ai_settings),
@@ -284,7 +286,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/items/{id}/progress", post(record_progress))
         .route("/api/items/{id}/file", get(item_file))
-        .route("/api/export/{id}/epub", get(export_epub))
+        .route("/api/export/{id}/epub", post(export_epub))
         .route("/api/feeds/full-text", get(feeds_full_text))
         .route("/api/feeds/{id}/full-text", post(set_feed_full_text))
         .route("/api/image", get(image))
@@ -586,6 +588,7 @@ async fn rpc(
 
 #[derive(Serialize)]
 struct ReaderBundle {
+    needs_prepare: bool,
     item: ItemDto,
     document: Option<Document>,
     origin: Option<String>,
@@ -646,22 +649,22 @@ struct ReaderChapterView {
     progress: f64,
 }
 
+fn needs_prepare(item: &eddy_model::Item) -> bool {
+    item.kind == eddy_model::ItemKind::Chapter
+        && item.url.is_some()
+        && item.current_version.is_none()
+}
+
 async fn load_reader_bundle(
     s: &Arc<AppState>,
     id: &str,
     device: &str,
 ) -> Result<ReaderBundle, ApiError> {
-    let before = s.engine.server_cursor().unwrap_or(0);
     let row = s
         .engine
         .item(id)
         .map_err(map_engine_error)?
         .ok_or_else(not_found)?;
-    let loaded = s.engine.document(id).await.map_err(map_engine_error)?;
-    if s.engine.server_cursor().unwrap_or(0) > before {
-        s.announce();
-    }
-    let row = s.engine.item(id).map_err(map_engine_error)?.unwrap_or(row);
     let tags = s
         .engine
         .item_tags(id)
@@ -674,17 +677,6 @@ async fn load_reader_bundle(
         tags: Some(tags),
         ..ItemDto::from(&row)
     };
-    let versions = s.store.content_versions(id).map_err(ApiError::internal)?;
-    let has_feed_version = versions.iter().any(|v| v.origin == ContentOrigin::Feed);
-    let has_extracted_version = versions
-        .iter()
-        .any(|v| v.origin == ContentOrigin::Extracted);
-    let origin = loaded
-        .as_ref()
-        .map(|l| l.version.origin.as_str().to_string());
-    let has_raw_file = loaded.as_ref().is_some_and(|l| {
-        l.version.raw_mime == PDF_MIME && s.store.has_blob(&l.version.raw_blob).unwrap_or(false)
-    });
     let resume = s
         .engine
         .resume_point(id)
@@ -716,6 +708,43 @@ async fn load_reader_bundle(
             complete: tr.complete,
             segments: tr.segments.into_iter().collect(),
         });
+    // The local cache lookups above can regenerate stale document schemas
+    // from stored raw bytes. Never ask the engine to recover missing content
+    // here: that can contact the upstream or fetch an unopened chapter.
+    let versions = s.store.content_versions(id).map_err(ApiError::internal)?;
+    let has_feed_version = versions.iter().any(|v| v.origin == ContentOrigin::Feed);
+    let has_extracted_version = versions
+        .iter()
+        .any(|v| v.origin == ContentOrigin::Extracted);
+    let current = versions
+        .iter()
+        .find(|v| Some(&v.hash) == row.item.current_version.as_ref());
+    let origin = current.map(|v| v.origin.as_str().to_owned());
+    let has_raw_file = current
+        .is_some_and(|v| v.raw_mime == PDF_MIME && s.store.has_blob(&v.raw_blob).unwrap_or(false));
+    let mut document: Option<Document> = current
+        .and_then(|v| v.doc_blob.as_deref())
+        .map(|key| s.store.get_blob(key))
+        .transpose()
+        .map_err(ApiError::internal)?
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    // Re-highlighting is local to the engine. Only use its fast path for a
+    // confirmed, decodable current-schema document with code blocks.
+    if current.is_some_and(|v| v.doc_schema == Some(eddy_core::DOC_SCHEMA_VERSION))
+        && document.as_ref().is_some_and(|d| {
+            d.blocks
+                .iter()
+                .any(|b| matches!(b.kind, eddy_model::BlockKind::Code { .. }))
+        })
+    {
+        document = s
+            .engine
+            .document(id)
+            .await
+            .map_err(map_engine_error)?
+            .map(|l| l.document);
+    }
     let series = if let Some(sid) = row.item.series_id.as_deref() {
         if let Some(info) = s.engine.series_info(sid).map_err(map_engine_error)? {
             let chapters = s
@@ -766,13 +795,14 @@ async fn load_reader_bundle(
         auto_translate,
         auto_summarize,
         item,
-        content_hash: loaded.as_ref().map(|doc| doc.version.hash.clone()),
+        needs_prepare: needs_prepare(&row.item),
+        content_hash: row.item.current_version.clone(),
         full_text_on_open: s
             .engine
             .web_full_text_on_open(id)
             .map_err(map_engine_error)?,
         full_text_failed: false,
-        document: loaded.map(|l| l.document),
+        document,
         origin,
         has_feed_version,
         has_extracted_version,
@@ -790,6 +820,40 @@ async fn reader(
     Path(id): Path<String>,
 ) -> Result<Json<ReaderBundle>, ApiError> {
     Ok(Json(load_reader_bundle(&s, &id, &_d.device_id).await?))
+}
+
+// Also announce on partial failure or if the request future is dropped.
+struct AnnounceChanges<'a>(&'a AppState, i64);
+
+impl<'a> AnnounceChanges<'a> {
+    fn new(s: &'a AppState) -> Self {
+        Self(s, s.engine.server_cursor().unwrap_or(0))
+    }
+}
+
+impl Drop for AnnounceChanges<'_> {
+    fn drop(&mut self) {
+        if self.0.engine.server_cursor().unwrap_or(0) > self.1 {
+            self.0.announce();
+        }
+    }
+}
+
+async fn prepare_reader(
+    State(s): State<Arc<AppState>>,
+    d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    let row = s
+        .engine
+        .item(&id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    if needs_prepare(&row.item) {
+        let _notify = AnnounceChanges::new(&s);
+        s.engine.document(&id).await.map_err(map_engine_error)?;
+    }
+    Ok(Json(load_reader_bundle(&s, &id, &d.device_id).await?))
 }
 
 /// Only an authenticated reader visit may switch versions. Background
@@ -1355,9 +1419,12 @@ async fn convert_item_to_series(
 }
 
 #[derive(Deserialize)]
-struct ExportQuery {
+#[serde(deny_unknown_fields)]
+struct WebExportRequest {
     #[serde(default)]
     from_reader: bool,
+    mode: Option<String>,
+    include_summary: Option<bool>,
 }
 
 fn rfc5987_encode(s: &str) -> String {
@@ -1372,12 +1439,35 @@ fn rfc5987_encode(s: &str) -> String {
     out
 }
 
+// Core writes through its own temporary file and atomically replaces this
+// reserved destination. Guard the path, not the original file descriptor.
+struct WebExportFile(std::path::PathBuf);
+
+impl WebExportFile {
+    fn new() -> Result<Self, ApiError> {
+        let path = std::env::temp_dir().join(format!("eddy-web-export-{}.epub", new_local_id()));
+        std::fs::File::create_new(&path).map_err(ApiError::internal)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WebExportFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn export_epub(
     State(s): State<Arc<AppState>>,
     _d: WebDevice,
     Path(id): Path<String>,
-    Query(q): Query<ExportQuery>,
+    Json(q): Json<WebExportRequest>,
 ) -> Result<Response, ApiError> {
+    if q.mode.as_deref().is_some_and(|m| m != "original") || q.include_summary.unwrap_or(false) {
+        return Err(ApiError::bad(
+            "Only original text without summaries can be exported.",
+        ));
+    }
     let opts = s
         .engine
         .export_options(&id, q.from_reader)
@@ -1393,32 +1483,27 @@ async fn export_epub(
     } else {
         (ExportScope::Whole, opts.whole_filename)
     };
-    let tmp_path = std::env::temp_dir().join(format!("eddy-web-export-{}.epub", new_local_id()));
-    let export_res = s
-        .engine
+    let _notify = AnnounceChanges::new(&s);
+    let tmp = WebExportFile::new()?;
+    s.engine
         .export_epub(
             ExportRequest {
                 job_id: new_local_id(),
                 target_id: id,
-                destination_path: tmp_path.to_string_lossy().into_owned(),
+                destination_path: tmp
+                    .0
+                    .to_str()
+                    .ok_or_else(|| ApiError::bad("Invalid temporary path."))?
+                    .to_owned(),
                 scope,
                 mode: ExportContentMode::Original,
                 include_summary: false,
             },
             None,
         )
-        .await;
-    let bytes = match export_res {
-        Ok(()) => {
-            let read_res = std::fs::read(&tmp_path).map_err(ApiError::internal);
-            let _ = std::fs::remove_file(&tmp_path);
-            read_res?
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(map_engine_error(e));
-        }
-    };
+        .await
+        .map_err(map_engine_error)?;
+    let bytes = std::fs::read(&tmp.0).map_err(ApiError::internal)?;
     let mut filename = sanitize_filename(&stem);
     if !filename.to_lowercase().ends_with(".epub") {
         filename.push_str(".epub");
@@ -1454,7 +1539,15 @@ async fn export_epub(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProgressRequest {
+    content_hash: Option<String>,
+    // Client-side resume hints travel with queued operations. The engine
+    // derives the authoritative position and clock from its own document.
+    #[serde(rename = "client_timestamp")]
+    _client_timestamp: Option<i64>,
+    #[serde(rename = "progression")]
+    _progression: Option<f64>,
     block_id: Option<String>,
     #[serde(default)]
     offset: u32,
@@ -1481,12 +1574,26 @@ async fn record_progress(
 ) -> Result<Json<ProgressResponse>, ApiError> {
     let before = s.engine.server_cursor().unwrap_or(0);
     if let (Some(page), Some(page_count)) = (req.page, req.page_count) {
-        s.engine
-            .record_page_progress(&id, page, page_count, req.force)
-            .map_err(map_engine_error)?;
+        let row = s
+            .engine
+            .item(&id)
+            .map_err(map_engine_error)?
+            .ok_or_else(not_found)?;
+        if req.content_hash.is_none() || req.content_hash == row.item.current_version {
+            s.engine
+                .record_page_progress(&id, page, page_count, req.force)
+                .map_err(map_engine_error)?;
+        }
     } else if let Some(block_id) = req.block_id.as_deref() {
         s.engine
-            .record_progress(&id, block_id, req.offset, req.at_end, req.force)
+            .record_progress_for_version(
+                &id,
+                req.content_hash.as_deref(),
+                block_id,
+                req.offset,
+                req.at_end,
+                req.force,
+            )
             .map_err(map_engine_error)?;
     } else {
         return Err(ApiError::bad("Provide block_id or page/page_count."));
