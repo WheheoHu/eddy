@@ -188,7 +188,7 @@ private struct GalleryTile: View {
                 listing.setRead(post, !post.read)
             }
             if let url = galleryWebURL(post.item.url) {
-                Link("Open in Browser", destination: url)
+                Link("Open in Eddy", destination: url)
                 Button("Copy Link", systemImage: "doc.on.doc") { UIPasteboard.general.url = url }
             }
         }

@@ -48,6 +48,8 @@ import {
   isNetworkError,
   mergeResumePoints,
   sameReaderVersion,
+  translationDisplayKey,
+  translationAction,
   parseReadingState,
   resolveRestoredSeriesChapter,
   searchCachedItems,
@@ -727,6 +729,15 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
 
 // 10. Offline helpers, queue coalescing, state restore, series follow & offline search
 {
+  assertEq(isNetworkError({httpStatus: 503}), true, "a pending upgrade preserves writes");
+  assertEq(translationAction(true, "translation", false), "stop", "stop an active translation");
+  assertEq(translationAction(false, "translation", false), "translate", "continue a partial translation");
+  assertEq(translationAction(false, "original", true), "translate", "show a cached translation");
+  assertEq(translationAction(false, "bilingual", true), "original", "return to original");
+  const edition = {item: {id: "article"}, content_hash: "v1"};
+  assert(translationDisplayKey(edition) !== translationDisplayKey({...edition, content_hash: "v2"}), "manual choice ends on a new version");
+  assertEq(translationDisplayKey({item: edition.item}), null, "legacy cache has no durable display choice");
+
   // isNetworkError classification
   assertEq(isNetworkError(new TypeError("Failed to fetch")), true, "TypeError is network error");
   assertEq(

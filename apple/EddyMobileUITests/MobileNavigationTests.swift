@@ -2,7 +2,132 @@ import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
+    #if compiler(>=6.4) && targetEnvironment(simulator)
+    func testDuoFoldAndFocus() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = 0
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
+        app.launch()
+        func capture(_ name: String, fullScreen: Bool = false) {
+            let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
+            picture.name = name
+            picture.lifetime = .keepAlways
+            add(picture)
+        }
+        let translate = app.buttons["Translate"].firstMatch
+        let progress = app.buttons["Reader.progress"].firstMatch
+        func checkBar(belowStatus navigation: String) {
+            let first = app.buttons[navigation].firstMatch
+            let more = app.buttons["More actions"].firstMatch
+            let screen = app.frame
+            let axis = translate.frame.midX
+            // A second column inside the safe area was tappable but put
+            // these controls over 100 points away from the display edge.
+            XCTAssertLessThan(min(axis - screen.minX, screen.maxX - axis), 64)
+            if screen.height > 500 {
+                XCTAssertGreaterThan(first.frame.minY, screen.minY + 80)
+            }
+            for item in [first, translate, progress, more] {
+                XCTAssertTrue(item.isHittable)
+                XCTAssertEqual(item.frame.midX, axis, accuracy: 2)
+                XCTAssertEqual(item.frame.width, first.frame.width, accuracy: 2)
+                XCTAssertEqual(item.frame.height, first.frame.height, accuracy: 2)
+            }
+            XCTAssertLessThan(first.frame.maxY, translate.frame.minY)
+            XCTAssertLessThan(translate.frame.maxY, more.frame.minY)
+            XCTAssertLessThanOrEqual(more.frame.maxY, screen.maxY)
+        }
+        XCTAssertTrue(translate.waitForExistence(timeout: 15))
+        capture("Outer")
+        checkBar(belowStatus: "Back to list")
+        let summary = app.buttons["Summary"].firstMatch
+        XCTAssertTrue(summary.isHittable)
+        progress.tap()
+        XCTAssertTrue(summary.waitForNonExistence(timeout: 3))
+        checkBar(belowStatus: "Back to list")
+        capture("Collapsed")
+        progress.tap()
+        XCTAssertTrue(summary.waitForExistence(timeout: 3))
+        progress.press(forDuration: 0.8)
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        // Duo can present a popover with light dismissal, without a Cancel button.
+        let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1))
+        if app.buttons["Cancel"].firstMatch.exists { app.buttons["Cancel"].firstMatch.tap() }
+        else { outside.tap() }
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(summary.isHittable)
+        translate.press(forDuration: 0.8)
+        let settings = app.buttons["Translation Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 3))
+        outside.tap()
+        XCTAssertTrue(settings.waitForNonExistence(timeout: 3))
+        hinge.angle = .pi
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        let focus = app.buttons["Focus"].firstMatch
+        XCTAssertTrue(focus.waitForExistence(timeout: 10))
+        capture("Unfolded")
+        checkBar(belowStatus: "Sources")
+        app.buttons["Sources"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["All Articles"].firstMatch.tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        focus.tap()
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.waitForNonExistence(timeout: 5))
+        capture("Focus")
+        checkBar(belowStatus: "Sources")
+        app.buttons["Show list"].tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        device.orientation = .landscapeLeft
+        XCTAssertTrue(focus.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(translate.isHittable)
+        capture("Portrait")
+        hinge.angle = 0
+        // The previous horizontal toolbar still exists during the fold animation.
+        let more = app.buttons["More actions"].firstMatch
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(translate.waitForExistence(timeout: 10))
+        XCTAssertTrue(translate.isHittable)
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        checkBar(belowStatus: "Back to list")
+        let left = translate.frame.midX < app.frame.midX
+        capture("OuterLandscape", fullScreen: true)
+        device.orientation = .landscapeRight
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        checkBar(belowStatus: "Back to list")
+        XCTAssertNotEqual(translate.frame.midX < app.frame.midX, left)
+        capture("OuterFlipped", fullScreen: true)
+        device.orientation = .portrait
+        XCTAssertTrue(app.buttons["Back to list"].firstMatch.waitForExistence(timeout: 5))
+        checkBar(belowStatus: "Back to list")
+    }
+    #endif
+
+    // Regular phone tests start on the outer display. The same physical
+    // orientation maps to a different interface orientation when unfolded.
+    private func startOnPhoneDisplay() {
+        #if compiler(>=6.4) && targetEnvironment(simulator)
+        if #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge {
+            hinge.angle = 0
+            XCUIDevice.shared.orientation = .portrait
+        }
+        #endif
+    }
+
     func testLibrarySearchKeepsQueryOnRotationAndCloses() {
+        startOnPhoneDisplay()
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
@@ -26,6 +151,7 @@ final class MobileNavigationTests: XCTestCase {
     }
 
     func testRotationKeepsListFilterAndControls() {
+        startOnPhoneDisplay()
         continueAfterFailure = false
         let device = XCUIDevice.shared
         defer { device.orientation = .portrait }
@@ -70,15 +196,18 @@ final class MobileNavigationTests: XCTestCase {
         app.buttons["Web URL"].tap()
         XCTAssertTrue(app.textFields["Web URL"].waitForExistence(timeout: 5))
         app.buttons["Close"].tap()
-        if phone {
-            app.swipeRight()
-        }
+        // At intermediate widths the list can be docked while Sources is hidden.
+        let overlay = !phone && !segments["Library"].exists
+        if phone { app.swipeRight() }
+        else if overlay { app.buttons["Sidebar"].firstMatch.tap() }
         XCTAssertTrue(segments["Library"].waitForExistence(timeout: 5))
         let sidebarAdd = app.buttons[phone ? "Add" : "Add from Sidebar"]
         XCTAssertTrue(sidebarAdd.waitForExistence(timeout: 5))
         if phone {
             XCTAssertEqual(sidebarAdd.frame.midX, listAddFrame.midX, accuracy: 1)
             XCTAssertEqual(sidebarAdd.frame.midY, listAddFrame.midY, accuracy: 1)
+        } else if overlay {
+            XCTAssertLessThan(sidebarAdd.frame.maxX, app.frame.midX)
         } else {
             XCTAssertLessThan(sidebarAdd.frame.maxX, listAddFrame.minX)
         }
@@ -96,7 +225,7 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(segments["Covers"].waitForExistence(timeout: 5))
         segments["List"].tap()
         XCTAssertTrue(segments["List"].isSelected)
-        if phone { app.buttons["Sidebar"].tap() }
+        if phone || overlay { app.buttons["Sidebar"].firstMatch.tap() }
         segments["Gallery"].tap()
         XCTAssertTrue(app.buttons["All Media"].waitForExistence(timeout: 5))
         app.buttons["Saved Media"].tap()
@@ -112,6 +241,7 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.textFields["Video URL"].waitForExistence(timeout: 5))
         app.buttons["Close"].tap()
         if phone { app.swipeRight() }
+        else if overlay { app.buttons["Sidebar"].firstMatch.tap() }
         segments["Feeds"].tap()
         XCTAssertTrue(app.buttons["All Articles"].waitForExistence(timeout: 5))
         app.buttons["All Articles"].tap()
@@ -121,13 +251,15 @@ final class MobileNavigationTests: XCTestCase {
     }
 
     func testReaderSettingsAndSeparateAIProviders() {
+        startOnPhoneDisplay()
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
         app.launch()
         XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 15))
-        if app.frame.width < 700 { app.swipeRight() }
         let settings = app.buttons["Settings"].firstMatch
+        if app.frame.width < 700 { app.swipeRight() }
+        else if !settings.exists { app.buttons["Sidebar"].firstMatch.tap() }
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
         XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
@@ -141,7 +273,12 @@ final class MobileNavigationTests: XCTestCase {
         }
 
         func back() {
-            app.navigationBars.buttons.firstMatch.tap()
+            // Duo moves the standard Back item into the vertical bar.
+            let back = app.navigationBars.buttons.firstMatch
+            if back.exists { back.tap() }
+            else {
+                app.buttons["Back"].firstMatch.tap()
+            }
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         }
 

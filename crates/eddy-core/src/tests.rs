@@ -1299,19 +1299,48 @@ async fn cancelled_translation_keeps_what_is_done_and_resumes() {
     assert!(!cached.complete);
     assert_eq!(cached.segments, partial.segments);
 
+    let mut settings = engine.ai_settings().unwrap();
+    settings.translation_provider.as_mut().unwrap().model = "replacement".to_string();
+    engine.set_ai_settings(settings.clone()).unwrap();
+    let error = engine.translate(&id, false, None).await.unwrap_err();
+    assert!(error.to_string().contains("provider changed"));
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+    engine
+        .remember_mode(&id, &cached.content_hash, "Original")
+        .unwrap();
+    let automatic = crate::RunOptions {
+        automatic: true,
+        ..Default::default()
+    };
+    assert!(engine.translate_routed(&id, automatic, None).await.is_err());
     // Resuming asks only for the batches still missing.
     let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = batches.clone();
     let count: BatchCallback = Arc::new(move |_| {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
-    let full = engine.translate(&id, false, Some(count)).await.unwrap();
+    let full = engine
+        .translate_routed(
+            &id,
+            crate::RunOptions {
+                accept_change: true,
+                ..Default::default()
+            },
+            Some(count),
+        )
+        .await
+        .unwrap();
     assert!(full.complete);
     let total = batches.load(std::sync::atomic::Ordering::SeqCst);
     assert!(total >= 3);
     assert_eq!(llm.received_requests().await.unwrap().len(), total);
     assert!(full.segments.len() > partial.segments.len());
-    assert!(engine.cached_translation(&id).unwrap().unwrap().complete);
+    settings.translation_provider.as_mut().unwrap().model = "replacement-again".to_string();
+    engine.set_ai_settings(settings.clone()).unwrap();
+    assert!(engine.translate(&id, false, None).await.unwrap().cached);
+    settings.glossary = "render = 渲染".to_string();
+    engine.set_ai_settings(settings).unwrap();
+    assert!(engine.cached_translation(&id).unwrap().is_none());
 }
 
 /// A translating model that answers after `delay`, recording the segment

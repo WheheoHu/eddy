@@ -91,6 +91,8 @@ import {
   loadSessionCache,
   mergeResumePoints,
   sameReaderVersion,
+  translationDisplayKey,
+  translationAction,
   replaceOfflineQueue,
   resolveRestoredSeriesChapter,
   saveAiCache,
@@ -173,7 +175,7 @@ const state = {
   fullTextRequest: null,
   pdfMode: "pdf", // "pdf" | "text"
   showSummary: false,
-  readingMode: localStorage.getItem("eddy.web.readingMode") || "bilingual",
+  readingMode: "original",
   tocOpen: localStorage.getItem("eddy.web.tocOpen") === "true",
   nextArrival: null, // "below" | "above" | null
   landAtEndId: null,
@@ -894,11 +896,22 @@ async function flushOfflineQueue() {
   }
 }
 
+let upgradeCheck;
+function checkUpgrade(session) {
+  clearTimeout(upgradeCheck);
+  if (!session.upgrade_pending) return;
+  setSyncFooter("offline");
+  upgradeCheck = setTimeout(() => {
+    if (state.session === session) revalidateOnline();
+  }, 15000);
+}
+
 async function revalidateOnline() {
   if (!state.session) return;
   try {
     const session = await getSession();
     state.session = session;
+    checkUpgrade(session);
     await saveSessionCache(session);
     setOfflineState(false);
     updateSessionInfo();
@@ -966,6 +979,8 @@ function validateRestoredSelection() {
 async function enterApp(session, opts = {}) {
   const offline = Boolean(opts.offline);
   state.session = session;
+  checkUpgrade(session);
+  if (session.upgrade_pending) toast("Sync paused until all paired devices update. Offline changes are kept.", 7000);
   state.feeds = [];
   state.restoring = true;
   setOfflineState(offline);
@@ -1078,6 +1093,7 @@ function setSyncFooter(status) {
         ? `Offline \u00B7 ${state.pendingOpsCount} pending sync`
         : "Offline \u00B7 cached mode";
   }
+  if (state.session?.upgrade_pending) text = "Sync paused · update paired devices";
   label.textContent = text;
   const settingsStatus = $("settings-sync-status");
   if (settingsStatus) settingsStatus.textContent = text;
@@ -1123,6 +1139,10 @@ function startLiveSocket() {
 }
 
 function handleError(err) {
+  if (err?.httpStatus === 503 && err.message?.includes("Upgrade pending")) {
+    toast(err.message);
+    return;
+  }
   if (err instanceof UnauthorizedError) {
     clearAllPrivateData().catch(() => {});
     showPairView("Session expired. Sign in again.");
@@ -1946,7 +1966,7 @@ function closeActiveItem() {
   state.readerRequest++;
   state.fullTextRequest = null;
   flushProgress(true).catch(() => {});
-  cancelActiveTranslation({ quiet: true });
+  cancelActiveTranslation({ quiet: true, leave: true });
   state.translationStopped = false;
   state.summarizingItemId = null;
   cancelPageTurn();
@@ -1971,7 +1991,7 @@ async function openItem(id, opts = {}) {
   flushProgress(true).catch(() => {});
   const prevId = state.activeItemId;
   if (state.translatingItemId && state.translatingItemId !== id) {
-    cancelActiveTranslation({ quiet: true });
+    cancelActiveTranslation({ quiet: true, leave: true });
   }
   if (prevId !== id) {
     state.translationStopped = false;
@@ -2066,6 +2086,7 @@ async function openItem(id, opts = {}) {
     ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
     : null;
   state.reader = bundle;
+  restoreTranslation(bundle);
   const wantPdf = opts.pdfMode
     ? opts.pdfMode === "pdf" && bundle.item.format === "pdf" && bundle.has_raw_file
     : bundle.item.format === "pdf" && bundle.has_raw_file;
@@ -2092,6 +2113,7 @@ async function openItem(id, opts = {}) {
   // Keep the feed text readable while a slow site responds.
   if (!fromCache && bundle.full_text_on_open) await updateFullText(true);
   if (request !== state.readerRequest || state.activeItemId !== id) return;
+  if (!fromCache) applyReaderAI(state.reader);
   if (!opts.restoring) await markOpenedFeed();
 
   if (!fromCache && bundle.series) {
@@ -2213,7 +2235,7 @@ function updateTranslationBar() {
   }
 }
 
-function cancelActiveTranslation({ quiet = false } = {}) {
+function cancelActiveTranslation({ quiet = false, leave = false } = {}) {
   const id = state.translatingItemId;
   clearTimeout(state.translationFlushTimer);
   state.translationFlushTimer = null;
@@ -2225,9 +2247,13 @@ function cancelActiveTranslation({ quiet = false } = {}) {
   }
   state.translatingItemId = null;
   if (id) {
-    cancelItemTranslation(id).catch(() => {});
+    if (!leave) {
+      rememberTranslation(state.readingMode);
+      cancelItemTranslation(id).catch(() => {});
+    }
     if (!quiet) {
       state.translationStopped = true;
+      if (state.reader?.translation) saveReaderCache(id, state.reader).catch(() => {});
     }
   }
   updateTranslationBar();
@@ -2240,7 +2266,7 @@ function cancelActiveTranslation({ quiet = false } = {}) {
   }
 }
 
-async function startItemTranslation({ force = false } = {}) {
+async function startItemTranslation({ force = false, automatic = false, acceptChange = false } = {}) {
   const b = state.reader;
   if (!b) return;
   const itemId = b.item.id;
@@ -2263,6 +2289,7 @@ async function startItemTranslation({ force = false } = {}) {
     }
   }
 
+  $("translation-bar-retry").textContent = "Continue";
   const targetLang = state.ai.settings?.target_language || "简体中文";
   if (force && state.reader?.item?.id === itemId) {
     state.reader.translation = {
@@ -2302,11 +2329,11 @@ async function startItemTranslation({ force = false } = {}) {
 
   try {
     const done = await streamItemTranslation(itemId, {
-      force,
+      force, automatic, acceptChange,
       focusBlockId,
       signal: abort.signal,
       onBatch(msg) {
-        if (state.activeItemId !== itemId || !state.reader) return;
+        if (state.translationAbort !== abort || state.activeItemId !== itemId || !state.reader) return;
         const lang = msg.target_language || targetLang;
         if (
           !state.reader.translation ||
@@ -2337,6 +2364,7 @@ async function startItemTranslation({ force = false } = {}) {
         segments: done.segments || state.reader.translation?.segments || {},
       };
       state.translationStopped = !done.complete;
+      saveReaderCache(itemId, state.reader).catch(() => {});
       renderReader({ preserveScroll: true });
     } else {
       updateTranslationBar();
@@ -2353,17 +2381,53 @@ async function startItemTranslation({ force = false } = {}) {
       return;
     }
     state.translationStopped = true;
+    if (/provider changed/i.test(err.message)) $("translation-bar-retry").textContent = "Continue with New Model";
     updateTranslationBar();
     handleError(err);
   }
 }
 
-function setReadingMode(mode) {
+function preferredTranslation() {
+  return localStorage.getItem("eddy.web.readingMode") === "translation" ? "translation" : "bilingual";
+}
+
+function rememberedTranslation(b) {
+  const key = translationDisplayKey(b);
+  return key && localStorage.getItem(key);
+}
+
+function rememberTranslation(mode) {
+  const key = translationDisplayKey(state.reader);
+  if (key) localStorage.setItem(key, mode);
+}
+
+function restoreTranslation(b) {
+  const saved = rememberedTranslation(b);
+  state.readingMode = ["translation", "bilingual"].includes(saved) ? saved : "original";
+  state.translationStopped = state.readingMode !== "original" && !b.translation?.complete;
+  $("translation-bar-retry").textContent = "Continue";
+}
+
+function applyReaderAI(b) {
+  if (!b || b !== state.reader) return;
+  if (b.auto_translate && !rememberedTranslation(b) && !state.translatingItemId) {
+    setReadingMode(preferredTranslation(), true);
+  }
+  if (b.auto_summarize) {
+    if (b.summary) { state.showSummary = true; renderSummaryPanel(b); }
+    else triggerSummarize(false, true);
+  }
+}
+
+function setReadingMode(mode, automatic = false) {
   if (!["original", "bilingual", "translation"].includes(mode)) return;
-  state.readingMode = mode;
-  localStorage.setItem("eddy.web.readingMode", mode);
   const b = state.reader;
   if (!b) return;
+  state.readingMode = mode;
+  if (!automatic) {
+    if (mode !== "original") localStorage.setItem("eddy.web.readingMode", mode);
+    rememberTranslation(mode);
+  }
   if (mode === "original") {
     if (state.translatingItemId === b.item.id) {
       cancelActiveTranslation({ quiet: true });
@@ -2390,13 +2454,13 @@ function setReadingMode(mode) {
       return;
     }
     renderReader({ preserveScroll: true });
-    startItemTranslation({ force: false });
+    startItemTranslation({ force: false, automatic });
     return;
   }
   renderReader({ preserveScroll: true });
 }
 
-async function triggerSummarize(force = false) {
+async function triggerSummarize(force = false, automatic = false) {
   const b = state.reader;
   if (!b) return;
   const itemId = b.item.id;
@@ -2410,9 +2474,10 @@ async function triggerSummarize(force = false) {
   state.showSummary = true;
   renderSummaryPanel(state.reader);
   try {
-    const summary = await summarizeItem(itemId, force);
+    const summary = await summarizeItem(itemId, force, automatic);
     if (state.activeItemId === itemId && state.reader) {
       state.reader.summary = summary;
+      saveReaderCache(itemId, state.reader).catch(() => {});
     }
   } catch (err) {
     handleError(err);
@@ -3002,7 +3067,7 @@ async function updateFullText(automatic, markIfRecovered = false) {
       : await setFullText(b.item.id, nextOn);
     if (state.readerRequest !== request || state.activeItemId !== b.item.id) return;
     if (!sameReaderVersion(updated, b) || (!b.document?.blocks?.length && updated.document?.blocks?.length)) {
-      if (state.translatingItemId === b.item.id) cancelActiveTranslation({ quiet: true });
+      if (state.translatingItemId === b.item.id) cancelActiveTranslation({ quiet: true, leave: true });
       state.translationStopped = false;
       if (!updated.summary) state.showSummary = false;
       if (!sameReaderVersion(state.reader, updated)) {
@@ -3010,11 +3075,13 @@ async function updateFullText(automatic, markIfRecovered = false) {
         state.remoteResume = null;
       }
       state.reader = updated;
+      restoreTranslation(updated);
       saveReaderCache(b.item.id, updated).catch(() => {});
       state.cachedReaderIds.add(b.item.id);
       const images = extractBundleImageUrls(updated);
       if (images.length) cacheMediaUrls(images, { concurrency: 3 }).catch(() => {});
       renderReader();
+      if (!automatic) applyReaderAI(updated);
       if (markIfRecovered && !b.document?.blocks?.length) await markOpenedFeed();
     }
     if (!automatic) toast(nextOn ? "Loaded full text." : "Switched to feed version.");
@@ -3745,6 +3812,7 @@ function switchAddTab(tab) {
 
 function switchAiTab(tab) {
   const valid = ["translation", "summary", "reading", "device"];
+  $("preferred-translation").value = preferredTranslation();
   state.aiTab = valid.includes(tab) ? tab : "translation";
   for (const b of $("ai-tabs").querySelectorAll("[data-ai-tab]")) {
     b.classList.toggle("active", b.dataset.aiTab === state.aiTab);
@@ -5819,15 +5887,41 @@ function wireEvents() {
     renderReader();
   });
 
-  $("btn-translate").addEventListener("click", (e) => {
+  const preference = $("preferred-translation");
+  preference.value = preferredTranslation();
+  preference.addEventListener("change", () => localStorage.setItem("eddy.web.readingMode", preference.value));
+  const translateButton = $("btn-translate");
+  let holdTimer;
+  let held = false;
+  const showLayout = (e) => {
+    e.preventDefault();
     e.stopPropagation();
     if (!state.reader) return;
-    const pop = $("translate-popover");
-    const wasHidden = pop.hidden;
     closePopovers();
-    if (wasHidden) {
-      updateTranslateMenu();
-      positionPopover(pop, $("btn-translate"));
+    updateTranslateMenu();
+    positionPopover($("translate-popover"), translateButton);
+  };
+  translateButton.addEventListener("contextmenu", showLayout);
+  translateButton.addEventListener("pointerdown", (e) => {
+    held = false;
+    if (e.pointerType === "touch") holdTimer = setTimeout(() => { held = true; showLayout(e); }, 500);
+  });
+  for (const type of ["pointercancel", "pointerup", "pointerleave"]) {
+    translateButton.addEventListener(type, () => clearTimeout(holdTimer));
+  }
+  translateButton.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!state.reader) return;
+    if (held) { held = false; return; }
+    closePopovers();
+    const action = translationAction(state.translatingItemId, state.readingMode, state.reader.translation?.complete);
+    if (action === "stop") {
+      cancelActiveTranslation();
+      renderReader({ preserveScroll: true });
+    } else if (action === "original") {
+      setReadingMode("original");
+    } else {
+      setReadingMode(preferredTranslation());
     }
   });
   $("translate-popover").addEventListener("click", (e) => {
@@ -5840,9 +5934,9 @@ function wireEvents() {
     closePopovers();
     if (!state.reader) return;
     if (state.readingMode === "original") {
-      state.readingMode = "bilingual";
-      localStorage.setItem("eddy.web.readingMode", "bilingual");
+      state.readingMode = preferredTranslation();
     }
+    rememberTranslation(state.readingMode);
     startItemTranslation({ force: true });
   });
   $("btn-open-ai-settings-tr").addEventListener("click", () => {
@@ -5852,7 +5946,8 @@ function wireEvents() {
     cancelActiveTranslation();
   });
   $("translation-bar-retry").addEventListener("click", () => {
-    startItemTranslation({ force: false });
+    rememberTranslation(state.readingMode);
+    startItemTranslation({ acceptChange: $("translation-bar-retry").textContent === "Continue with New Model" });
   });
 
   $("btn-summary").addEventListener("click", () => {
@@ -6590,6 +6685,11 @@ async function boot() {
     },
   });
   state.pwa.init();
+  if (navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      toast("Eddy was updated. Refresh this page to continue syncing. Offline changes are kept.", 10000);
+    });
+  }
 
   try {
     const session = await getSession();

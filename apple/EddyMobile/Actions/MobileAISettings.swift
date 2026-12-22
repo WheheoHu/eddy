@@ -95,6 +95,8 @@ struct MobileAISettings: View {
     var body: some View {
         MobileActionPage(title: translation ? "Translation" : "Summaries", request: request, pushed: pushed) {
             if let draft = Binding($draft) {
+                ExecutionPreferences(engine: engine, role: role)
+                Divider()
                 providerFields(draft)
                 Divider()
                 outputFields(draft)
@@ -147,7 +149,7 @@ struct MobileAISettings: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(removeKey ? Theme.accent : Theme.danger)
             }
-            Text("API keys stay in this device’s keychain. Provider settings sync across paired devices.")
+            Text("API keys stay in this device’s keychain. Provider settings stay on this device.")
                 .mobileHint()
             Stepper("Concurrent requests · \(values.concurrency)", value: draft.concurrency,
                     in: 1...engine.maxAiConcurrency())

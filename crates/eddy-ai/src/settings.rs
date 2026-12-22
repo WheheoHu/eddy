@@ -2,8 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::provider::AiProtocol;
 
-/// Non-secret AI configuration. It syncs between devices as a setting; API
-/// keys stay in each device's keychain under role-specific names.
+/// Combined settings for a single executor. The engine only syncs reading
+/// preferences and rules. Keys stay in the executor's secret store.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AiSettings {
     pub translation_provider: Option<ProviderSettings>,

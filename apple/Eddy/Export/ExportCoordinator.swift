@@ -252,7 +252,7 @@ extension AppModel {
             choices: choices,
             format: format,
             options: options,
-            translationConfigured: translationConfigured,
+            translationConfigured: translationConfigured || status?.mode == .server,
             onScopeChanged: { [weak panel] newScope in
                 guard let panel else { return }
                 let current = panel.nameFieldStringValue

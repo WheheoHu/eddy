@@ -6,4 +6,6 @@ docs
 deploy/data
 deploy/.env
 .git
+.claude
+.codex
 **/.DS_Store

@@ -759,6 +759,39 @@ fn data_from_a_newer_version_is_refused_not_rewritten() {
 }
 
 #[test]
+fn historical_devices_block_until_verified_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
+        crate::schema::migrate_to(&mut conn, SCHEMA_VERSION - 1).unwrap();
+        for id in ["mac", "browser", "retired"] {
+            conn.execute(
+                "INSERT INTO devices(id,name,token_hash,created_at) VALUES(?1,'Same name',?1,0)",
+                [id],
+            )
+            .unwrap();
+        }
+    }
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.upgrade_pending().unwrap());
+    store.confirm_device("browser", true).unwrap();
+    store.confirm_device("mac", false).unwrap();
+    assert!(store.upgrade_pending().unwrap());
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.upgrade_pending().unwrap());
+    store.remove_device("retired").unwrap();
+    assert!(!store.upgrade_pending().unwrap());
+    assert!(
+        store
+            .devices()
+            .unwrap()
+            .iter()
+            .any(|d| d.id == "browser" && d.client_kind == "web")
+    );
+}
+
+#[test]
 fn an_older_database_is_migrated_forward() {
     let dir = tempfile::tempdir().unwrap();
     {

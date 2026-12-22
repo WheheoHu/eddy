@@ -790,7 +790,7 @@ fn effect(tx: &Connection, op: &Op) -> Result<()> {
             tx.execute(
                 "INSERT INTO ai_artifacts(key,item_id,kind,content_hash,lang,model,payload,sync,uploaded,created_at)
                  VALUES(?,?,?,?,?,?,?,1,1,?)
-                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, model=excluded.model, sync=1, uploaded=1, created_at=excluded.created_at",
                 params![id, get("item_id"), get("kind"), get("content_hash"), get("lang"), get("model"), get("payload"), op.hlc.wall_ms as i64],
             )?;
         }

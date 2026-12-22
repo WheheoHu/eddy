@@ -29,6 +29,7 @@ struct TranslationSettingsPage: View {
 
     var body: some View {
         Form {
+            if let engine = model.engine { Section { ExecutionPreferences(engine: engine, role: .translation) } }
             Section {
                 aiProtocolPicker($proto) { save() }
                 SettingsField("API URL", text: $baseURL, prompt: Text(proto == .gemini ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1"), width: 320)
@@ -269,6 +270,7 @@ struct SummariesSettingsPage: View {
 
     var body: some View {
         Form {
+            if let engine = model.engine { Section { ExecutionPreferences(engine: engine, role: .summary) } }
             Section {
                 aiProtocolPicker($proto) { save() }
                 SettingsField("API URL", text: $baseURL, prompt: Text(proto == .gemini ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1"), width: 320)

@@ -171,6 +171,18 @@ export function applyOpToBundle(bundle, op) {
 
 // Older offline copies predate content_hash. An excerpt's block IDs do
 // not address the extracted article, even when the local position is newer.
+// A manual display choice belongs to one browser and content edition.
+// A missing hash on a legacy offline entry must never match another edition.
+export function translationDisplayKey(bundle) {
+  if (!bundle?.item?.id || !bundle.content_hash) return null;
+  return "eddy.web.display." + bundle.item.id + "." + bundle.content_hash;
+}
+
+export function translationAction(running, mode, complete) {
+  if (running) return "stop";
+  return complete && mode !== "original" ? "original" : "translate";
+}
+
 export function sameReaderVersion(a, b) {
   if (!a || !b || a.item?.id !== b.item?.id || a.origin !== b.origin) return false;
   return !a.content_hash || !b.content_hash || a.content_hash === b.content_hash;
@@ -757,6 +769,11 @@ export async function clearOfflineContentCache() {
 
 export async function clearAllPrivateData() {
   clearLastReadingState();
+  if (typeof localStorage !== "undefined") {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("eddy.web.display.")) localStorage.removeItem(key);
+    }
+  }
   await txRun("kv", "readwrite", (s) => s.clear());
   await txRun("lists", "readwrite", (s) => s.clear());
   await txRun("readers", "readwrite", (s) => s.clear());

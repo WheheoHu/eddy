@@ -1463,15 +1463,16 @@ final class AppModel {
     }
 
     var summaryConfigured: Bool {
+        if status?.mode == .server { return true }
         guard let engine, engine.hasAiRoleKey(role: .summary) else { return false }
         return (try? engine.aiSettings().summaryProvider) != nil
     }
 
     /// Returns what is translated, and whether that is all of it: a
     /// cancelled translation returns once the batch in flight is done.
-    func translate(_ id: String, force: Bool = false, onBatch: @escaping @MainActor ([String: String]) -> Void) async throws -> (segments: [String: String], complete: Bool) {
+    func translate(_ id: String, force: Bool = false, automatic: Bool = false, server: Bool? = nil, acceptChange: Bool = false, onBatch: @escaping @MainActor ([String: String]) -> Void) async throws -> (segments: [String: String], complete: Bool) {
         guard let engine else { return ([:], false) }
-        let result = try await engine.translate(itemId: id, force: force, listener: BatchListener(onBatch))
+        let result = try await engine.translateRouted(itemId: id, force: force, automatic: automatic, server: server, acceptChange: acceptChange, listener: BatchListener(onBatch))
         return (result.segments, result.complete)
     }
 

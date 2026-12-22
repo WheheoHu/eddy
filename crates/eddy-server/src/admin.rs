@@ -164,6 +164,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/state", get(state))
         .route("/admin/api/pairing-codes", post(pairing_code))
+        .route("/admin/api/devices/{id}/web", post(mark_web))
         .route("/admin/api/devices/{id}", delete(revoke_device))
         .route("/admin/api/refresh", post(refresh))
         .route("/admin/api/account", post(set_account))
@@ -310,6 +311,7 @@ struct ServiceView {
 
 #[derive(Serialize)]
 struct DeviceView {
+    client_kind: String,
     id: String,
     name: String,
     created_at: i64,
@@ -412,6 +414,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
                     .transpose()
                     .map_err(ApiError::internal)?;
                 Ok(DeviceView {
+                    client_kind: d.client_kind,
                     behind,
                     synced_at: position.map(|p| p.at),
                     id: d.id,
@@ -471,6 +474,26 @@ async fn pairing_code(
         code,
         expires_at: now_ms() + (minutes * 60_000) as i64,
     }))
+}
+
+async fn mark_web(
+    State(s): State<Arc<AppState>>,
+    _a: Session,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !s
+        .store
+        .devices()
+        .map_err(ApiError::internal)?
+        .iter()
+        .any(|d| d.id == id && d.client_kind == "pending")
+    {
+        return Err(not_found());
+    }
+    s.store
+        .confirm_device(&id, true)
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke_device(

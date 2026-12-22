@@ -22,6 +22,8 @@ const TRANSLATE_AI_KEY: &str = "ai:translate:api-key";
 const SUMMARY_AI_KEY: &str = "ai:summarize:api-key";
 const AI_KEYS_MIGRATED_META: &str = "ai_keys_migrated_v1";
 const SETTINGS_KEY: &str = "ai";
+const EXECUTION_SETTINGS: &str = "ai.execution.v4";
+
 const AUTO_CAP: usize = 20;
 const AUTO_CONCURRENCY: usize = 2;
 
@@ -164,7 +166,7 @@ pub struct ItemTagsResult {
     pub suggestions: Vec<String>,
 }
 
-fn artifact_key(parts: &[&str]) -> String {
+pub(crate) fn artifact_key(parts: &[&str]) -> String {
     format!(
         "ai{}",
         &ids::sha256_hex(parts.join("\u{1f}").as_bytes())[..40]
@@ -265,12 +267,81 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn ai_settings(&self) -> Result<AiSettings> {
+    fn shared_settings(&self) -> Result<AiSettings> {
         Ok(self
             .store
             .setting(SETTINGS_KEY)?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
+    }
+
+    // Snapshot before reconnecting. Legacy ops may still arrive, but can
+    // never reconfigure this device's service or redirect its API key.
+    pub(crate) fn migrate_execution_settings(&self) -> Result<()> {
+        if self.store.meta_get(EXECUTION_SETTINGS)?.is_none() {
+            let a = self.shared_settings()?;
+            let identity = |p: &ProviderSettings| {
+                ChatProvider::new(p.protocol, &p.base_url, &p.model, "migration")
+                    .ok()
+                    .map(|p| p.cache_identity())
+            };
+            let translator = a.translation_provider.as_ref().and_then(identity);
+            let writer = a.summary_provider.as_ref().and_then(identity);
+            self.store.rekey_ai_artifacts(|old, id, hash, kind| {
+                let summary = kind == "summary";
+                let expected = if summary {
+                    artifact_key(&[
+                        kind,
+                        hash,
+                        writer.as_ref()?,
+                        &a.summary_language,
+                        PROMPT_VERSION,
+                    ])
+                } else {
+                    artifact_key(&[
+                        kind,
+                        hash,
+                        translator.as_ref()?,
+                        &a.target_language,
+                        &a.glossary,
+                        PROMPT_VERSION,
+                    ])
+                };
+                if expected != old {
+                    return None;
+                }
+                let key = crate::routing::result_key(id, hash, &a, summary);
+                Some(if kind == "translation_partial" {
+                    format!("{key}.partial")
+                } else {
+                    key
+                })
+            })?;
+            self.save_execution_settings(&a)?;
+        }
+        Ok(())
+    }
+
+    fn save_execution_settings(&self, a: &AiSettings) -> Result<()> {
+        let local = serde_json::json!({
+            "translation_provider":a.translation_provider, "summary_provider":a.summary_provider,
+            "translation_daily_limit":a.translation_daily_limit,"summary_daily_limit":a.summary_daily_limit
+        });
+        self.store
+            .meta_set(EXECUTION_SETTINGS, &local.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn ai_settings(&self) -> Result<AiSettings> {
+        let mut shared = self.shared_settings()?;
+        if let Some(raw) = self.store.meta_get(EXECUTION_SETTINGS)? {
+            let own: AiSettings = serde_json::from_str(&raw)?;
+            shared.translation_provider = own.translation_provider;
+            shared.summary_provider = own.summary_provider;
+            shared.translation_daily_limit = own.translation_daily_limit;
+            shared.summary_daily_limit = own.summary_daily_limit;
+        }
+        Ok(shared)
     }
 
     pub(crate) fn has_role_key(&self, role: AiRole) -> bool {
@@ -341,13 +412,13 @@ impl Inner {
 
     /// Held while the request for `key` is out, so the same summary or
     /// batch asked for twice (a rule and the reader) is paid for once.
-    fn ai_request(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn ai_request(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut requests = self.ai_requests.lock();
         requests.retain(|_, lock| Arc::strong_count(lock) > 1);
         requests.entry(key.to_string()).or_default().clone()
     }
 
-    fn ai_document(&self, item_id: &str) -> Result<(LoadedDocument, String)> {
+    pub(crate) fn ai_document(&self, item_id: &str) -> Result<(LoadedDocument, String)> {
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
         let doc = self
             .current_document(item_id)?
@@ -361,20 +432,14 @@ impl Inner {
         item_id: &str,
         force: bool,
         on_batch: Option<BatchCallback>,
+        completed: &[String],
     ) -> Result<TranslationResult> {
         let settings = self.ai_settings()?;
         let provider = self.provider_for(&settings, AiRole::Translation)?;
         let (doc, title) = self.ai_document(item_id)?;
         let target = settings.target_language.clone();
         let identity = provider.cache_identity();
-        let item_key = artifact_key(&[
-            "translation",
-            &doc.version.hash,
-            &identity,
-            &target,
-            &settings.glossary,
-            PROMPT_VERSION,
-        ]);
+        let item_key = crate::routing::result_key(item_id, &doc.version.hash, &settings, false);
         // A fresh run starts uncancelled.
         self.translation_cancels.lock().remove(item_id);
         if force {
@@ -402,14 +467,7 @@ impl Inner {
                 complete: true,
             });
         }
-        let partial_key = artifact_key(&[
-            "translation_partial",
-            &doc.version.hash,
-            &identity,
-            &target,
-            &settings.glossary,
-            PROMPT_VERSION,
-        ]);
+        let partial_key = format!("{item_key}.partial");
         // What is done so far stays on this device until the whole
         // translation is, and comes back from `cached_translation`.
         let save_partial = |all: &HashMap<String, String>| -> Result<()> {
@@ -437,7 +495,17 @@ impl Inner {
             },
         );
         // Paragraphs already in the target language never go to the model.
-        let (segments, skipped) = needing_translation(segments, &target);
+        let (mut segments, mut skipped) = needing_translation(segments, &target);
+        // Continue on the same or an explicitly confirmed new provider.
+        if !force && let Some(raw) = self.store.ai_artifact(&partial_key)? {
+            let done: HashMap<String, String> = serde_json::from_str(&raw)?;
+            segments.retain(|part| !done.contains_key(&part.id));
+            skipped.extend(done);
+        }
+        if !completed.is_empty() {
+            let done: std::collections::HashSet<_> = completed.iter().collect();
+            segments.retain(|part| !done.contains(&artifact_key(&[&part.id])));
+        }
         // Batches stay in document order so their cache keys don't depend on
         // where the reader is; only the order they are requested in does.
         let batches = batches(&segments);
@@ -568,6 +636,16 @@ impl Inner {
             });
         }
         self.translation_focus.lock().remove(item_id);
+        if !completed.is_empty() {
+            save_partial(&all)?;
+            return Ok(TranslationResult {
+                content_hash: doc.version.hash,
+                target_language: target,
+                segments: all,
+                cached: all_cached,
+                complete: true,
+            });
+        }
         self.store.put_ai_artifact(
             &item_key,
             item_id,
@@ -656,13 +734,7 @@ impl Inner {
         let provider = self.provider_for(&settings, AiRole::Summary)?;
         let (doc, title) = self.ai_document(item_id)?;
         let lang = settings.summary_language.clone();
-        let key = artifact_key(&[
-            "summary",
-            &doc.version.hash,
-            &provider.cache_identity(),
-            &lang,
-            PROMPT_VERSION,
-        ]);
+        let key = crate::routing::result_key(item_id, &doc.version.hash, &settings, true);
         let request = self.ai_request(&key);
         let _held = request.lock().await;
         if !force
@@ -833,8 +905,8 @@ impl Inner {
         };
         let asks = |action| jobs.iter().any(|(_, a)| *a == action);
         let shown = (
-            asks(AutoAction::Summarize) && sum_within_budget(),
-            asks(AutoAction::Translate) && trans_within_budget(),
+            asks(AutoAction::Summarize) && (self.hub_client().is_some() || sum_within_budget()),
+            asks(AutoAction::Translate) && (self.hub_client().is_some() || trans_within_budget()),
         );
         let rest = jobs
             .into_iter()
@@ -850,15 +922,20 @@ impl Inner {
 
     /// The (item, action) pairs the rules ask for; each action requires its
     /// corresponding role provider and key to be configured.
-    fn auto_jobs(&self, settings: &AiSettings, item_ids: Vec<String>) -> Vec<(String, AutoAction)> {
+    pub(crate) fn auto_jobs(
+        &self,
+        settings: &AiSettings,
+        item_ids: Vec<String>,
+    ) -> Vec<(String, AutoAction)> {
         let mut jobs = Vec::new();
         if settings.rules.is_empty() {
             return jobs;
         }
-        let trans_ready =
-            settings.translation_provider.is_some() && self.has_role_key(AiRole::Translation);
+        let paired = self.hub_client().is_some();
+        let trans_ready = paired
+            || (settings.translation_provider.is_some() && self.has_role_key(AiRole::Translation));
         let sum_ready = settings.summary_provider.is_some() && self.has_role_key(AiRole::Summary);
-        if !trans_ready && !sum_ready {
+        if !paired && !trans_ready && !sum_ready {
             return jobs;
         }
         let target_code = lang_code_for(&settings.target_language);
@@ -877,7 +954,8 @@ impl Inner {
             for rule in &settings.rules {
                 let role_ready = match rule.action {
                     AutoAction::Translate => trans_ready,
-                    AutoAction::Summarize | AutoAction::Tag => sum_ready,
+                    AutoAction::Summarize => paired || sum_ready,
+                    AutoAction::Tag => sum_ready,
                 };
                 if !role_ready {
                     continue;
@@ -930,14 +1008,25 @@ impl Inner {
                                 (AiRole::Summary, summary_limit)
                             }
                         };
-                        if inner.role_usage_today(role).unwrap_or(u32::MAX) >= limit {
+                        if action == AutoAction::Tag
+                            && inner.role_usage_today(role).unwrap_or(u32::MAX) >= limit
+                        {
                             return;
                         }
+                        let engine = Engine {
+                            inner: inner.clone(),
+                        };
+                        let opts = crate::RunOptions {
+                            automatic: true,
+                            ..Default::default()
+                        };
                         let result = match action {
                             AutoAction::Translate => {
-                                inner.translate(&id, false, None).await.map(|_| ())
+                                engine.translate_routed(&id, opts, None).await.map(|_| ())
                             }
-                            AutoAction::Summarize => inner.summarize(&id, false).await.map(|_| ()),
+                            AutoAction::Summarize => {
+                                engine.summarize_routed(&id, opts).await.map(|_| ())
+                            }
                             AutoAction::Tag => inner.suggest_tags(&id).await.map(|_| ()),
                         };
                         if let Err(e) = result {
@@ -968,7 +1057,7 @@ impl Engine {
         self.inner.ai_settings()
     }
 
-    /// Saves the (non-secret) AI settings; they sync like other settings.
+    /// Save local execution separately from shared languages, rules and result preferences.
     pub fn set_ai_settings(&self, mut settings: AiSettings) -> Result<()> {
         if let Some(p) = settings.translation_provider.as_mut() {
             normalize_provider_in_place(p)?;
@@ -984,13 +1073,23 @@ impl Engine {
         if settings.summary_language.is_empty() {
             settings.summary_language = settings.target_language.clone();
         }
-        self.inner.record(
-            Entity::Setting,
-            SETTINGS_KEY,
-            fields::VALUE,
-            serde_json::to_value(&settings)?,
-            false,
-        )
+        self.inner.save_execution_settings(&settings)?;
+        let mut shared = serde_json::to_value(&settings)?;
+        if let Some(map) = shared.as_object_mut() {
+            for key in [
+                "translation_provider",
+                "summary_provider",
+                "translation_daily_limit",
+                "summary_daily_limit",
+            ] {
+                map.remove(key);
+            }
+        }
+        if self.inner.store.setting(SETTINGS_KEY)?.as_ref() == Some(&shared) {
+            return Ok(());
+        }
+        self.inner
+            .record(Entity::Setting, SETTINGS_KEY, fields::VALUE, shared, false)
     }
 
     /// Stores a role's API key in this device's keychain only; `None` removes it.
@@ -1040,7 +1139,15 @@ impl Engine {
         if self.inner.current_document(item_id)?.is_none() {
             let _ = self.document(item_id).await?;
         }
-        self.inner.translate(item_id, force, on_batch).await
+        self.translate_routed(
+            item_id,
+            crate::RunOptions {
+                force,
+                ..Default::default()
+            },
+            on_batch,
+        )
+        .await
     }
 
     /// Translates text that isn't a stored document: the paragraphs of a
@@ -1061,7 +1168,14 @@ impl Engine {
         if self.inner.current_document(item_id)?.is_none() {
             let _ = self.document(item_id).await?;
         }
-        self.inner.summarize(item_id, force).await
+        self.summarize_routed(
+            item_id,
+            crate::RunOptions {
+                force,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub async fn summarize_page(&self, url: &str, html: &str) -> Result<Summary> {
@@ -1155,31 +1269,18 @@ impl Engine {
         let Some(doc) = self.inner.current_document(item_id)? else {
             return Ok(None);
         };
-        let store = &self.inner.store;
-        if let Some((hash, lang, payload)) = store.latest_ai_artifact(item_id, "translation")?
-            && hash == doc.version.hash
-        {
-            return Ok(Some(TranslationResult {
-                content_hash: hash,
-                target_language: lang.unwrap_or_default(),
-                segments: serde_json::from_str(&payload)?,
-                cached: true,
-                complete: true,
-            }));
-        }
-        let target = self.inner.ai_settings()?.target_language;
-        if let Some((hash, lang, payload)) =
-            store.latest_ai_artifact(item_id, "translation_partial")?
-            && hash == doc.version.hash
-            && lang.as_deref() == Some(target.as_str())
-        {
-            return Ok(Some(TranslationResult {
-                content_hash: hash,
-                target_language: target,
-                segments: serde_json::from_str(&payload)?,
-                cached: true,
-                complete: false,
-            }));
+        let settings = self.inner.ai_settings()?;
+        let key = crate::routing::result_key(item_id, &doc.version.hash, &settings, false);
+        for (cache, complete) in [(&key, true), (&format!("{key}.partial"), false)] {
+            if let Some(payload) = self.inner.store.ai_artifact(cache)? {
+                return Ok(Some(TranslationResult {
+                    content_hash: doc.version.hash,
+                    target_language: settings.target_language,
+                    segments: serde_json::from_str(&payload)?,
+                    cached: true,
+                    complete,
+                }));
+            }
         }
         Ok(None)
     }
@@ -1318,13 +1419,15 @@ impl Engine {
         let Some(doc) = self.inner.current_document(item_id)? else {
             return Ok(None);
         };
-        let Some((hash, _, payload)) = self.inner.store.latest_ai_artifact(item_id, "summary")?
-        else {
+        let key = crate::routing::result_key(
+            item_id,
+            &doc.version.hash,
+            &self.inner.ai_settings()?,
+            true,
+        );
+        let Some(payload) = self.inner.store.ai_artifact(&key)? else {
             return Ok(None);
         };
-        if hash != doc.version.hash {
-            return Ok(None);
-        }
         Ok(serde_json::from_str(&payload).ok())
     }
 }

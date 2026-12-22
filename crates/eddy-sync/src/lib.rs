@@ -18,11 +18,13 @@ use serde::{Deserialize, Serialize};
 ///
 /// 3: a source's `deleted` takes the source's articles out of the lists
 /// too. A peer on 2 still syncs, and goes on listing them.
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 4: device AI providers and coordinated upgrades.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Oldest protocol this build still talks to, as a server (clients below it
 /// get 426) and as a client (servers below it are refused).
-pub const MIN_PROTOCOL: u32 = 2;
+pub const MIN_PROTOCOL: u32 = 4;
 
 /// Request header carrying the client's protocol version.
 pub const PROTOCOL_HEADER: &str = "x-eddy-protocol";
@@ -364,6 +366,52 @@ pub fn normalize_server_url(input: &str) -> Result<String> {
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
+/// Paired readers can execute only an existing, matching library version.
+/// No text, model URL or credentials ever travel in the request.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiAction {
+    Probe,
+    Start,
+    Poll,
+    Stop,
+    Claim,
+    Release,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    pub item_id: String,
+    pub version: String,
+    pub key: String,
+    pub summary: bool,
+    pub automatic: bool,
+    pub force: bool,
+    pub accept_change: bool,
+    pub action: AiAction,
+    pub job: String,
+    pub revision: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AiReply {
+    pub matched: bool,
+    pub job: String,
+    pub revision: usize,
+    pub ready: bool,
+    pub cached: bool,
+    pub limited: bool,
+    pub provider: String,
+    pub complete: bool,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub segments: std::collections::HashMap<String, String>,
+    pub summary: Option<serde_json::Value>,
+}
+
 /// Cheap to clone: clones share one connection pool.
 #[derive(Clone)]
 pub struct SyncClient {
@@ -603,6 +651,21 @@ impl SyncClient {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn reader_ai(&self, req: &AiRequest) -> Result<AiReply> {
+        let timeout = if req.action == AiAction::Probe {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(15)
+        };
+        self.json(
+            self.http
+                .post(self.url("reader-ai"))
+                .timeout(timeout)
+                .json(req),
+        )
+        .await
     }
 
     pub async fn video_jobs(&self) -> Result<Vec<RemoteVideoJob>> {

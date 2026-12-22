@@ -21,7 +21,7 @@ struct PageTarget {
     let token = UUID()
 }
 
-private final class ReadingBatches: TranslationListener {
+final class ReadingBatches: TranslationListener {
     let receive: @MainActor @Sendable ([String: String]) -> Void
     init(_ receive: @escaping @MainActor @Sendable ([String: String]) -> Void) { self.receive = receive }
     func onBatch(segments: [String: String]) {
@@ -54,12 +54,44 @@ final class ReadingSession {
     var starred: Bool
     var read: Bool
     var message: String?
+    var browser: BrowserLink?
     var progress: Double
     var finished: Bool { progress >= 1 }
     var pull: ReadingPull?
     var atTextEnd = false
     var reflow = false
     var language = ReadingLanguage.original
+    private(set) var paired = false
+    private(set) var needsConfirmation = false
+    private var pendingServer: Bool?
+    var preferred: ReadingLanguage {
+        UserDefaults.standard.string(forKey: "reader.translationMode") == "Translation" ? .translation : .bilingual
+    }
+    private var manual: ReadingLanguage? {
+        guard let hash = document?.contentHash, let raw = engine.readingMode(itemId: itemID, hash: hash) else { return nil }
+        return ReadingLanguage(rawValue: raw)
+    }
+
+    private func remember(_ choice: ReadingLanguage) {
+        guard let hash = document?.contentHash else { return }
+        try? engine.rememberMode(itemId: itemID, hash: hash, mode: choice.rawValue)
+    }
+
+    func toggleTranslation() {
+        if translating { pauseTranslation() }
+        else if language != .original && translation?.complete == true { choose(.original) }
+        else { choose(language == .original ? preferred : language) }
+    }
+
+    func confirmContinuation() {
+        choose(language == .original ? preferred : language, server: pendingServer, acceptChange: true)
+    }
+
+    func pauseTranslation() {
+        if let hash = document?.contentHash { displayBatches(hash: hash) }
+        remember(language)
+        stopTranslation()
+    }
     var thread = ThreadViewOptions()
     var findRequest = 0
     var localPosition: ReadingTarget?
@@ -246,8 +278,8 @@ final class ReadingSession {
             return
         }
         guard current(visit) else { return }
-        if rules.translate, canTranslate, language == .original { choose(.bilingual) }
-        if rules.summarize, canSummarize, summary == nil { summarize() }
+        if rules.translate, manual == nil, canTranslate, language == .original { choose(preferred, automatic: true) }
+        if rules.summarize, canSummarize, summary == nil { summarize(automatic: true) }
     }
 
     private func current(_ visit: Int) -> Bool {
@@ -259,7 +291,7 @@ final class ReadingSession {
         pull = nil
         generation += 1
         flush()
-        stopTranslation()
+        stopTranslation(leaving: true)
         stopSummary()
     }
 
@@ -275,6 +307,8 @@ final class ReadingSession {
         canRecoverFullText = false
         failure = nil
         thread = ThreadViewOptions()
+        language = .original
+        needsConfirmation = false
         document = body
         if body?.origin == .feed {
             emptyFeedVersion = body?.blocks.isEmpty == true
@@ -303,17 +337,18 @@ final class ReadingSession {
 
     // Saving one provider while the other is generating must not cancel it.
     func refreshAI(role: AiRoleView? = nil) {
+        paired = (try? engine.status().mode) == .server
         let ai = try? engine.aiSettings()
         if role != .translation {
             stopSummary()
             summaryFailure = nil
-            canGenerateSummary = ai?.summaryProvider != nil && engine.hasAiRoleKey(role: .summary)
+            canGenerateSummary = paired || ai?.summaryProvider != nil && engine.hasAiRoleKey(role: .summary)
             summary = try? engine.cachedSummary(itemId: itemID)
         }
         guard role != .summary else { return }
         stopTranslation()
         targetLanguage = ai?.targetLanguage ?? ""
-        canGenerateTranslation = ai?.translationProvider != nil && engine.hasAiRoleKey(role: .translation)
+        canGenerateTranslation = paired || ai?.translationProvider != nil && engine.hasAiRoleKey(role: .translation)
         let cached = try? engine.cachedTranslation(itemId: itemID)
         // The latest complete translation can be in a previous target
         // language. Keep it readable when this device has no provider.
@@ -324,6 +359,7 @@ final class ReadingSession {
             translationRevision += 1
         }
         if translation?.segments.isEmpty != false { language = .original }
+        else if let manual { language = manual }
     }
 
     private static let fetchFailed = "Couldn’t load the full article. Try again or open the original page."
@@ -528,9 +564,14 @@ final class ReadingSession {
         }
     }
 
-    func choose(_ mode: ReadingLanguage, force: Bool = false) {
+    func choose(_ mode: ReadingLanguage, force: Bool = false, automatic: Bool = false, server: Bool? = nil, acceptChange: Bool = false) {
         guard active, mode == .original || (!switching && canTranslate) else { return }
         if showsPDF, mode != .original { toggleReflow() }
+        if !automatic {
+            remember(mode)
+            if mode != .original { UserDefaults.standard.set(mode.rawValue, forKey: "reader.translationMode") }
+        }
+        needsConfirmation = false
         language = mode
         if mode == .original {
             stopTranslation()
@@ -560,16 +601,20 @@ final class ReadingSession {
                 }
             }
         }
+        let previous = translationTask
         translationTask = Task {
+            await previous?.value
             defer {
                 if current(visit), run == translationRun {
                     translating = false
+                    translationTask = nil
                     clearBatches()
                 }
             }
             do {
-                guard current(visit) else { return }
-                let result = try await engine.translate(itemId: itemID, force: force, listener: batches)
+                guard current(visit), run == translationRun else { return }
+                let result = try await engine.translateRouted(itemId: itemID, force: force, automatic: automatic,
+                                                              server: server, acceptChange: acceptChange, listener: batches)
                 guard current(visit), run == translationRun, result.contentHash == document?.contentHash else { return }
                 translation = result
                 translationRevision += 1
@@ -577,6 +622,12 @@ final class ReadingSession {
                 guard current(visit), run == translationRun else { return }
                 displayBatches(hash: hash)
                 if translation?.segments.isEmpty != false { language = .original }
+                needsConfirmation = String(describing: error).contains("provider changed")
+                if needsConfirmation {
+                    pendingServer = server
+                    message = "The model changed. Hold Translate to continue with the new model or translate again."
+                    return
+                }
                 message = "Translation stopped. Check your provider and connection, then try again from Translate."
             }
         }
@@ -596,7 +647,7 @@ final class ReadingSession {
         runSegments.removeAll()
     }
 
-    func summarize(force: Bool = false) {
+    func summarize(force: Bool = false, automatic: Bool = false, server: Bool? = nil) {
         guard active, !switching, hasText, canGenerateSummary, !summarizing, force || summary == nil else { return }
         summaryFailure = nil
         summarizing = true
@@ -605,7 +656,7 @@ final class ReadingSession {
             defer { if current(visit) { summarizing = false } }
             do {
                 guard current(visit) else { return }
-                let result = try await engine.summarize(itemId: itemID, force: force)
+                let result = try await engine.summarizeRouted(itemId: itemID, force: force, automatic: automatic, server: server)
                 guard current(visit) else { return }
                 summary = result
             } catch {
@@ -614,13 +665,14 @@ final class ReadingSession {
         }
     }
 
-    private func stopTranslation() {
+    private func stopTranslation(leaving: Bool = false) {
         translationRun += 1
         clearBatches()
-        translationTask?.cancel()
-        translationTask = nil
+        // Keep the UniFFI future alive until it sends the explicit Stop
+        // and persists the last batch. Leaving a paired job never sends Stop.
+        if leaving { translationTask = nil }
         if translating {
-            engine.cancelTranslation(itemId: itemID)
+            if !leaving || !paired { engine.cancelTranslation(itemId: itemID) }
             if translation == nil { language = .original }
         }
         translating = false

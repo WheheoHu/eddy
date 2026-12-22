@@ -6,7 +6,7 @@ export class UnauthorizedError extends Error {
 }
 
 async function request(method, path, body, options = {}) {
-  const headers = { "x-eddy-web": "1" };
+  const headers = { "x-eddy-web": "4" };
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
@@ -124,9 +124,9 @@ export function testAiProvider(payload) {
   return request("POST", "ai/test", payload);
 }
 
-export function summarizeItem(id, force = false) {
+export function summarizeItem(id, force = false, automatic = false) {
   return request("POST", "items/" + encodeURIComponent(id) + "/summarize", {
-    force: Boolean(force),
+    force: Boolean(force), automatic,
   });
 }
 
@@ -139,7 +139,7 @@ export function cancelItemTranslation(id) {
 
 export async function streamItemTranslation(
   id,
-  { force = false, focusBlockId = null, signal, onBatch } = {}
+  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, onBatch } = {}
 ) {
   const res = await fetch(
     "/api/items/" + encodeURIComponent(id) + "/translate",
@@ -147,11 +147,13 @@ export async function streamItemTranslation(
       method: "POST",
       credentials: "same-origin",
       headers: {
-        "x-eddy-web": "1",
+        "x-eddy-web": "4",
         "content-type": "application/json",
       },
       body: JSON.stringify({
         force: Boolean(force),
+        automatic,
+        accept_change: acceptChange,
         focus_block_id: focusBlockId || null,
       }),
       signal,

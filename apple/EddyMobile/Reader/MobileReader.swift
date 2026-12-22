@@ -80,6 +80,9 @@ private struct OpenReader: View {
     @Environment(\.readerPalette) private var palette
     private var typographyPreferences = ReaderTypographyPreferences()
 
+    @Environment(\.readerBar) private var readerBar
+    @Environment(\.readerFocus) private var focus
+    @Environment(\.showReaderSources) private var showSources
     @State private var session: ReadingSession
     @State private var arrived = false
     @State private var expanded = true
@@ -210,13 +213,16 @@ private struct OpenReader: View {
                         Spacer()
                     }
                 }
-                controls(width: geo.size.width)
-                    .foregroundStyle(palette.text)
-                    .tint(palette.tint)
-                    .allowsHitTesting(input.visible)
-                    .accessibilityHidden(!input.visible)
+                if readerBar == nil {
+                    controls(width: geo.size.width)
+                        .foregroundStyle(palette.text)
+                        .tint(palette.tint)
+                        .allowsHitTesting(input.visible)
+                        .accessibilityHidden(!input.visible)
+                }
             }
         }
+        .preference(key: ReaderBarContent.self, value: barContent)
         .task(id: turn?.id) {
             // Normally positioning starts the slide. If a fetch is slow,
             // slide to the loading state instead of freezing the old page.
@@ -277,6 +283,12 @@ private struct OpenReader: View {
         .onChange(of: session.codeMenu) { _, id in
             if id != nil { sheet = .code }
         }
+        .sheet(item: $session.browser) { InAppBrowser(url: $0.url, engine: session.engine) }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = BrowserLink(url) else { return .systemAction }
+            session.browser = link
+            return .handled
+        })
         .sheet(item: $setup) { $0.preferredColorScheme(scheme) }
         .sheet(item: $sheet) { panel in
             readerPanel(panel)
@@ -294,8 +306,8 @@ private struct OpenReader: View {
     }
 
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
-        let top = insets.top + Theme.paneControlSize + 10
-        let bottom = insets.bottom + ReaderDockLayout.clearance
+        let top = insets.top + (readerBar == nil ? Theme.paneControlSize : 0) + 10
+        let bottom = insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
         if session.loading || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
@@ -322,7 +334,7 @@ private struct OpenReader: View {
             } actions: {
                 Button("Load Full Text") { Task { await session.loadFullText() } }
                     .paneAction(prominent: true)
-                if let url = session.sourceURL { Link("Open in Browser", destination: url) }
+                if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
             }
         } else {
             ContentUnavailableView {
@@ -331,7 +343,7 @@ private struct OpenReader: View {
                 Text(session.failure ?? "The text is unavailable.")
             } actions: {
                 Button("Retry") { reload += 1 }.paneAction()
-                if let url = session.sourceURL { Link("Open in Browser", destination: url) }
+                if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
             }
         }
     }
@@ -347,6 +359,137 @@ private struct OpenReader: View {
         return "Contents"
     }
 
+    private func more(_ layout: ReaderDockLayout) -> some View {
+        Menu {
+            if readerBar != nil {
+                if hasContents { Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents } }
+                Button(session.starred ? "Unstar" : "Star", systemImage: "star") { Task { await session.toggleStar() } }
+            }
+            Button("Tags", systemImage: "tag") { sheet = .tags }
+            if !session.showsPDF, let doc = session.document {
+                Button("Find in Article", systemImage: "magnifyingglass") { session.findRequest += 1 }
+                if doc.blocks.contains(where: { $0.commentDepth > 0 }) {
+                    threadMenu(doc)
+                }
+                if session.resumedRemotely, session.localPosition != nil {
+                    Button("Back to This Device’s Position", systemImage: "arrow.uturn.backward") {
+                        session.returnToLocalPosition()
+                    }
+                }
+            }
+            if !layout.translate && session.hasText && !session.switching {
+                if session.canTranslate {
+                    Menu("Translate", systemImage: "translate") { languageMenu }
+                } else {
+                    Button("Translate", systemImage: "translate") { setup = MobileAIPage(id: .translation) }
+                }
+            }
+            if !layout.summary && !session.switching && (session.hasText || session.summary != nil) {
+                Button("Summary", systemImage: "sparkles", action: showSummaryPanel)
+            }
+            if !session.showsPDF && session.hasText { styleButton }
+            if session.pdf != nil && session.hasText {
+                Button(session.showsPDF ? "Reflow Text" : "Show PDF", systemImage: "doc.richtext") {
+                    session.toggleReflow()
+                }
+            }
+            if let url = session.sourceURL {
+                if layout.overflowFullText, let action = session.fullTextAction {
+                    Button(action.rawValue, systemImage: "text.page", action: switchVersion)
+                        .disabled(session.switching)
+                }
+                Link(destination: url) { Label("Open in Eddy", systemImage: "safari") }
+                ShareLink(item: url)
+            }
+            Button(session.read ? "Mark as Unread" : "Mark as Read",
+                   systemImage: "circle.inset.filled") {
+                Task { await session.setRead(!session.read) }
+            }
+            .disabled(session.savingRead)
+            if let previous {
+                Button("Previous", systemImage: "arrow.up") { navigate(previous.id) }
+            }
+            if let next {
+                Button("Next", systemImage: "arrow.down") { navigate(next.id) }
+            }
+        } label: {
+            Label("More actions", systemImage: "ellipsis")
+        }
+        .labelStyle(.iconOnly)
+        .paneButton()
+    }
+
+    private var barContent: AnyView? {
+        guard input.visible, let readerBar else { return nil }
+        return AnyView(verticalControls(height: readerBar.frame.height)
+            .environment(\.readerPalette, palette)
+            .environment(\.colorScheme, scheme)
+            .foregroundStyle(palette.text)
+            .tint(palette.tint))
+    }
+
+    private func verticalControls(height: CGFloat) -> some View {
+        let available = max(0, height - 8)
+        let spacing: CGFloat = 6
+        let slots = Int((available - spacing) / (Theme.paneControlSize + spacing))
+        let extras = expanded ? slots - (focus == nil ? 4 : 5) : 0
+        let layout = ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
+                                      fullText: session.fullTextAction != nil, hasSummary: session.summary != nil)
+        return ScrollView(.vertical) {
+            VStack(spacing: spacing) {
+                if let back = input.back {
+                    Button("Back to list", systemImage: "chevron.backward", action: back).paneButton()
+                } else if let showSources {
+                    Button("Sources", systemImage: "sidebar.left") { showSources.wrappedValue = true }.paneButton()
+                }
+                if let focus {
+                    Button(focus.wrappedValue ? "Show list" : "Focus", systemImage: focus.wrappedValue ?
+                           "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right") {
+                        withAnimation(animation) { focus.wrappedValue.toggle() }
+                    }.paneButton()
+                }
+                Spacer(minLength: 0)
+                if session.hasText {
+                    Button(session.translating ? "Stop Translation" : "Translate",
+                           systemImage: session.translating ? "stop.circle" : "translate") {
+                        if session.canTranslate { session.toggleTranslation() }
+                        else { setup = MobileAIPage(id: .translation) }
+                    }
+                    .paneButton()
+                    .foregroundStyle(session.language == .original || session.showsPDF ? palette.text : palette.tint)
+                    .contextMenu { languageMenu }
+                    .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
+                    .disabled(session.switching)
+                }
+                if extras > 0 && session.hasText {
+                    Button("Summary", systemImage: "sparkles", action: showSummaryPanel).paneButton()
+                }
+                if extras > 1 {
+                    Button(session.starred ? "Unstar" : "Star", systemImage: session.starred ? "star.fill" : "star") {
+                        Task { await session.toggleStar() }
+                    }.paneButton().disabled(session.savingStar)
+                }
+                if extras > 2 && hasContents {
+                    Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents }.paneButton()
+                }
+                Spacer(minLength: 0)
+                ReadingProgress(session: session, expanded: expanded, width: Theme.paneControlSize,
+                                checked: completion == .checked, confirming: completion == .confirming,
+                                toggle: toggleControls, hold: askToFinish, vertical: true)
+                more(layout)
+            }
+            .frame(maxWidth: .infinity, minHeight: available)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .labelStyle(.iconOnly)
+        .padding(.vertical, 4)
+        .confirmationDialog("Mark as Read", isPresented: Binding(get: { completion == .confirming },
+                            set: { if !$0 && completion == .confirming { completion = .idle } })) {
+            Button("Mark as Read", action: finishReading)
+        }
+    }
+
     private func controls(width: CGFloat) -> some View {
         let layout = ReaderDockLayout(width: width, hasContents: hasContents, hasText: session.hasText,
                                       fullText: session.fullTextAction != nil,
@@ -359,61 +502,14 @@ private struct OpenReader: View {
                             .labelStyle(.iconOnly)
                             .paneButton()
                     }
+                    if let focus {
+                        Button(focus.wrappedValue ? "Show list" : "Focus", systemImage: "rectangle.split.2x1") {
+                            focus.wrappedValue.toggle()
+                        }.labelStyle(.iconOnly).paneButton()
+                    }
                     Spacer()
                     if session.translating || session.switching || session.summarizing { ProgressView().padding(.trailing, 8) }
-                    Menu {
-                        Button("Tags", systemImage: "tag") { sheet = .tags }
-                        if !session.showsPDF, let doc = session.document {
-                            Button("Find in Article", systemImage: "magnifyingglass") { session.findRequest += 1 }
-                            if doc.blocks.contains(where: { $0.commentDepth > 0 }) {
-                                threadMenu(doc)
-                            }
-                            if session.resumedRemotely, session.localPosition != nil {
-                                Button("Back to This Device’s Position", systemImage: "arrow.uturn.backward") {
-                                    session.returnToLocalPosition()
-                                }
-                            }
-                        }
-                        if !layout.translate && session.hasText && !session.switching {
-                            if session.canTranslate {
-                                Menu("Translate", systemImage: "translate") { languageMenu }
-                            } else {
-                                Button("Translate", systemImage: "translate") { setup = MobileAIPage(id: .translation) }
-                            }
-                        }
-                        if !layout.summary && !session.switching && (session.hasText || session.summary != nil) {
-                            Button("Summary", systemImage: "sparkles", action: showSummaryPanel)
-                        }
-                        if !session.showsPDF && session.hasText { styleButton }
-                        if session.pdf != nil && session.hasText {
-                            Button(session.showsPDF ? "Reflow Text" : "Show PDF", systemImage: "doc.richtext") {
-                                session.toggleReflow()
-                            }
-                        }
-                        if let url = session.sourceURL {
-                            if layout.overflowFullText, let action = session.fullTextAction {
-                                Button(action.rawValue, systemImage: "text.page", action: switchVersion)
-                                    .disabled(session.switching)
-                            }
-                            Link(destination: url) { Label("Open in Browser", systemImage: "safari") }
-                            ShareLink(item: url)
-                        }
-                        Button(session.read ? "Mark as Unread" : "Mark as Read",
-                               systemImage: "circle.inset.filled") {
-                            Task { await session.setRead(!session.read) }
-                        }
-                        .disabled(session.savingRead)
-                        if let previous {
-                            Button("Previous", systemImage: "arrow.up") { navigate(previous.id) }
-                        }
-                        if let next {
-                            Button("Next", systemImage: "arrow.down") { navigate(next.id) }
-                        }
-                    } label: {
-                        Label("More actions", systemImage: "ellipsis")
-                    }
-                    .labelStyle(.iconOnly)
-                    .paneButton()
+                    more(layout)
                 }
                 .padding(.top, insets.top + 2)
                 .transition(.opacity)
@@ -479,10 +575,11 @@ private struct OpenReader: View {
                 }
                 if layout.translate {
                     if session.canTranslate {
-                        Menu { languageMenu } label: {
+                        Button(action: session.toggleTranslation) {
                             ReaderSymbol("Translate", "translate", width: step)
                                 .foregroundStyle(session.language == .original || session.showsPDF ? palette.text : palette.tint)
                         }
+                        .contextMenu { languageMenu }
                         .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
                         .disabled(session.switching)
                     } else {
@@ -533,16 +630,23 @@ private struct OpenReader: View {
             ForEach(ReadingLanguage.allCases, id: \.self) { language in Text(language.rawValue).tag(language) }
         }
         if session.translating {
-            Button("Stop Translation", systemImage: "stop.circle") { session.choose(.original) }
+            Button("Stop Translation", systemImage: "stop.circle") { session.pauseTranslation() }
         }
-        if session.canGenerateTranslation && !session.translating && session.translation != nil {
-            if session.translation?.complete == false {
+        if session.canGenerateTranslation && !session.translating {
+            if session.needsConfirmation {
+                Button("Continue with New Model") { session.confirmContinuation() }
+            }
+            if session.paired {
+                Button("Use Local") { session.choose(session.preferred, server: false) }
+                Button("Use Server") { session.choose(session.preferred, server: true) }
+            }
+            if session.translation?.complete == false && !session.needsConfirmation {
                 Button("Continue Translation", systemImage: "play.circle") {
-                    session.choose(session.language == .original ? .bilingual : session.language)
+                    session.choose(session.language == .original ? session.preferred : session.language)
                 }
             }
             Button("Translate Again", systemImage: "arrow.clockwise") {
-                session.choose(session.language == .original ? .bilingual : session.language, force: true)
+                session.choose(session.language == .original ? session.preferred : session.language, force: true)
             }
         }
         Button("Translation Settings", systemImage: "gearshape") { setup = MobileAIPage(id: .translation) }
@@ -602,6 +706,10 @@ private struct OpenReader: View {
                             ForEach(summary.points.indices, id: \.self) { index in Text("•  " + summary.points[index]) }
                         }
                         if let failure = session.summaryFailure {
+                            if session.paired {
+                                Button("Try Local") { session.summarize(server: false) }
+                                Button("Try Server") { session.summarize(server: true) }
+                            }
                             Text(failure).foregroundStyle(Theme.danger)
                         } else if session.summary == nil && !session.summarizing {
                             Text("A summary is not available yet.")
@@ -818,9 +926,9 @@ struct ReaderDockLayout {
         let space = max(0, available - Self.padding * 2)
         let fixed = hasContents ? 3 : 2 // Contents, star and progress
         let capacity = max(0, Int(space / 44) - fixed)
-        self.fullText = fullText && capacity > 0
+        translate = hasText && capacity > 0
+        self.fullText = fullText && capacity > (translate ? 1 : 0)
         overflowFullText = fullText && !self.fullText
-        translate = hasText && capacity > (self.fullText ? 1 : 0)
         let other = (self.fullText ? 1 : 0) + (translate ? 1 : 0)
         summary = (hasText || hasSummary) && capacity > other
         let tools = other + (summary ? 1 : 0)
@@ -897,6 +1005,7 @@ private struct ReadingProgress: View {
     let confirming: Bool
     let toggle: () -> Void
     let hold: () -> Void
+    var vertical = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Tick: Shape {
@@ -912,38 +1021,46 @@ private struct ReadingProgress: View {
     var body: some View {
         let done = !confirming && (checked || session.finished)
         let progress = checked ? 1 : min(1, max(0, session.progress))
-        // A release after a hold cannot toggle the dock or confirm the action.
-        let press = LongPressGesture(minimumDuration: 0.45).exclusively(before: TapGesture())
-        Group {
-            ZStack {
-                Circle().stroke(Color(uiColor: palette.muted).opacity(0.36), lineWidth: 4)
-                Circle().trim(from: 0, to: progress)
-                    .stroke(done ? Theme.ok : palette.tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Circle().fill(Theme.ok)
-                    .scaleEffect(done || reduceMotion ? 1 : 0.45)
-                    .opacity(done ? 1 : 0)
-                Tick().trim(from: 0, to: done || reduceMotion ? 1 : 0)
-                    .stroke(.white, style: StrokeStyle(lineWidth: expanded ? 3 : 3.6, lineCap: .round, lineJoin: .round))
-                    .opacity(done ? 1 : 0)
-            }
-            // Animate just the crossing, in either direction. Ordinary
-            // changes in the fraction keep tracking the scroll view 1:1.
-            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.36, bounce: 0.14), value: done)
-            .frame(width: expanded ? 29 : 36, height: expanded ? 29 : 36)
-            .frame(width: width, height: ReaderDockLayout.height)
-            .contentShape(Rectangle())
-            .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
-            .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
+        let diameter: CGFloat = vertical ? 23 : (expanded ? 29 : 36)
+        let ring = ZStack {
+            Circle().stroke(Color(uiColor: palette.muted).opacity(0.36), lineWidth: 4)
+            Circle().trim(from: 0, to: progress)
+                .stroke(done ? Theme.ok : palette.tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Circle().fill(Theme.ok)
+                .scaleEffect(done || reduceMotion ? 1 : 0.45)
+                .opacity(done ? 1 : 0)
+            Tick().trim(from: 0, to: done || reduceMotion ? 1 : 0)
+                .stroke(.white, style: StrokeStyle(lineWidth: expanded ? 3 : 3.6, lineCap: .round, lineJoin: .round))
+                .opacity(done ? 1 : 0)
         }
-        .gesture(press.onEnded { result in
-            switch result {
-            case .first: hold()
-            case .second: toggle()
+        // Animate just the crossing, in either direction. Ordinary
+        // changes in the fraction keep tracking the scroll view 1:1.
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.36, bounce: 0.14), value: done)
+        .frame(width: diameter, height: diameter)
+        let press = LongPressGesture(minimumDuration: 0.45)
+        Group {
+            if vertical {
+                Button(action: toggle) { ring }
+                    .paneButton()
+                    .highPriorityGesture(press.onEnded { _ in hold() })
+                    .accessibilityLabel(expanded ? "Hide extra reading controls" : "Show extra reading controls")
+            } else {
+                // A release after a hold cannot toggle the dock or confirm the action.
+                ring.frame(width: width, height: ReaderDockLayout.height)
+                    .contentShape(Rectangle())
+                    .gesture(press.exclusively(before: TapGesture()).onEnded { result in
+                        switch result {
+                        case .first: hold()
+                        case .second: toggle()
+                        }
+                    })
+                    .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(.default, toggle)
             }
-        })
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(.default, toggle)
+        }
+        .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
         .accessibilityAction(named: "Mark as Read", hold)
         .accessibilityHint("Touch and hold to mark as read.")
         .accessibilityIdentifier("Reader.progress")

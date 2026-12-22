@@ -3,6 +3,7 @@ import EddyKit
 import SwiftUI
 import UIKit
 import XCTest
+import WebKit
 @testable import EddyMobile
 
 final class MobileTests: XCTestCase {
@@ -570,6 +571,17 @@ extension MobileTests {
 
 extension MobileTests {
     private class ReaderEngine: EddyEngine, @unchecked Sendable {
+        var modes = [String: String]()
+        override func readingMode(itemId: String, hash: String) -> String? { modes[itemId + hash] }
+        override func rememberMode(itemId: String, hash: String, mode: String) throws { modes[itemId + hash] = mode }
+        override func status() throws -> StatusView { throw CancellationError() }
+        override func translateRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?, acceptChange: Bool,
+                                      listener: TranslationListener?) async throws -> TranslationView {
+            try await translate(itemId: itemId, force: force, listener: listener)
+        }
+        override func summarizeRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?) async throws -> SummaryView {
+            try await summarize(itemId: itemId, force: force)
+        }
         var settings: AiSettingsView?
         var keyed = false
         var cached = false
@@ -684,7 +696,75 @@ extension MobileTests {
     }
 
     @MainActor
+    func testBrowserPageIsLocalAndResetsOnNavigation() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.settings = aiDefaults
+        let url = try XCTUnwrap(URL(string: "https://reader.example.test/"))
+        XCTAssertNil(BrowserLink(URL(fileURLWithPath: "/private")))
+        let page = BrowserPage(url: url, engine: engine)
+        XCTAssertTrue(page.view.configuration.websiteDataStore.isPersistent)
+        XCTAssertFalse(BrowserStorage.allowed(url))
+        BrowserStorage.toggle(url)
+        XCTAssertTrue(BrowserStorage.allowed(url))
+        XCTAssertFalse(BrowserStorage.allowed(try XCTUnwrap(URL(string: "https://other.example.test/"))))
+        BrowserStorage.toggle(url)
+        page.view.loadHTMLString("<html><body><nav>Links</nav><article><p>A long passage from a test article for a local browser.</p></article></body></html>", baseURL: url)
+        for _ in 0..<200 where page.busy { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertFalse(page.busy)
+        page.toggleReader()
+        let display = try await page.view.evaluateJavaScript("getComputedStyle(document.querySelector('nav')).display")
+        XCTAssertEqual(display as? String, "none")
+        page.translate(.translation)
+        XCTAssertEqual(page.language,.original)
+        XCTAssertEqual(page.needsSetup?.id,.translation)
+        page.summary = SummaryView(tldr: "Old", points: [], cached: false)
+        page.resetPage()
+        XCTAssertFalse(page.reader)
+        XCTAssertNil(page.summary)
+        XCTAssertNil(page.needsSetup)
+        XCTAssertFalse(page.translator.translating)
+        XCTAssertEqual(page.language,.original)
+    }
+
+    @MainActor
+    func testManualChoiceSurvivesRulesOnlyForSameVersion() async throws {
+        let prior = UserDefaults.standard.string(forKey: "reader.translationMode")
+        defer { UserDefaults.standard.set(prior, forKey: "reader.translationMode") }
+        let engine = ReaderEngine(noHandle: .init())
+        let first = makeReader(engine)
+        engine.keyed = true
+        engine.cached = true
+        await first.open()
+        XCTAssertEqual(first.language, .original)
+        first.choose(.translation)
+        XCTAssertEqual(first.preferred, .translation)
+        first.toggleTranslation()
+        XCTAssertEqual(first.language, .original)
+        first.close()
+        engine.autoTranslate = true
+        let same = makeReader(engine)
+        await same.open()
+        XCTAssertEqual(same.language, .original)
+        engine.backgroundFinished = true
+        await same.applyRules()
+        XCTAssertEqual(same.language, .translation)
+        same.close()
+    }
+
+    func testDuoUsesSystemEdgeAndDivision() {
+        XCTAssertTrue(ReaderColumns(size: CGSize(width: 951, height: 669), edge: .leading, division: nil).split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 669, height: 951), edge: nil, division: nil).split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 466, height: 678), edge: .trailing, division: nil).split)
+        let split = ReaderColumns(size: CGSize(width: 951, height: 669), edge: .trailing,
+                                  division: CGRect(x: 470, y: 0, width: 11, height: 669))
+        XCTAssertEqual(split.listWidth + split.gap, 481)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 844, height: 390), edge: nil, division: nil).split)
+    }
+
+    @MainActor
     func testReaderRotationKeepsTranslationAndPosition() async throws {
+        let prior = UserDefaults.standard.string(forKey: "reader.translationMode")
+        defer { UserDefaults.standard.set(prior, forKey: "reader.translationMode") }
         let engine = RotationEngine(noHandle: .init())
         engine.settings = aiDefaults
         engine.keyed = true
@@ -724,7 +804,7 @@ extension MobileTests {
         text.setContentOffset(CGPoint(x: 0, y: 1800), animated: false)
         let anchor = try XCTUnwrap(coordinator.position())
         // Cross both pane boundaries and reflow within the compact tier.
-        let sizes: [(CGFloat, CGFloat)] = [(844, 390), (390, 844), (568, 320), (699, 900),
+        let sizes: [(CGFloat, CGFloat)] = [(951, 669), (669, 951), (466, 678), (844, 390), (390, 844), (568, 320), (699, 900),
                                            (700, 900), (820, 1180), (1180, 820), (820, 1180)]
         for (w, h) in sizes {
             try await resize(w, h)
@@ -991,7 +1071,7 @@ extension MobileTests {
             XCTAssertEqual(engine.shown, linkOnly ? nil : "v1")
             XCTAssertEqual(reader.document?.contentHash, "v2")
             XCTAssertEqual(reader.fullTextAction, linkOnly ? .refresh : .showFeed)
-            XCTAssertEqual(reader.language, .bilingual)
+            XCTAssertEqual(reader.language, reader.preferred)
             for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(reader.translation?.contentHash, "v2")
             XCTAssertEqual(reader.translation?.segments["first"], "New")
@@ -1015,7 +1095,7 @@ extension MobileTests {
         engine.autoTranslate = true
         await reader.applyRules()
         XCTAssertTrue(reader.hasText)
-        XCTAssertEqual(reader.language, .bilingual)
+        XCTAssertEqual(reader.language, reader.preferred)
         XCTAssertTrue(reader.read)
         XCTAssertEqual(engine.readWrites, 1)
         reader.close()

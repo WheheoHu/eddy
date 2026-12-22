@@ -286,6 +286,72 @@ impl EddyEngine {
         self.engine.has_ai_role_key(role.into())
     }
 
+    pub fn server_first(&self, role: AiRoleView) -> bool {
+        self.engine.server_first(role.into())
+    }
+    pub fn set_server_first(&self, role: AiRoleView, enabled: bool) -> R<()> {
+        Ok(self.engine.set_server_first(role.into(), enabled)?)
+    }
+    pub fn reading_mode(&self, item_id: String, hash: String) -> Option<String> {
+        self.engine.reading_mode(&item_id, &hash)
+    }
+    pub fn remember_mode(&self, item_id: String, hash: String, mode: String) -> R<()> {
+        Ok(self.engine.remember_mode(&item_id, &hash, &mode)?)
+    }
+    pub async fn translate_routed(
+        &self,
+        item_id: String,
+        force: bool,
+        automatic: bool,
+        server: Option<bool>,
+        accept_change: bool,
+        listener: Option<Arc<dyn TranslationListener>>,
+    ) -> R<TranslationView> {
+        let callback = listener.map(|l| {
+            Arc::new(move |s: &HashMap<String, String>| l.on_batch(s.clone()))
+                as core::BatchCallback
+        });
+        Ok(self
+            .engine
+            .translate_routed(
+                &item_id,
+                core::RunOptions {
+                    force,
+                    automatic,
+                    server,
+                    accept_change,
+                },
+                callback,
+            )
+            .await?
+            .into())
+    }
+    pub async fn summarize_routed(
+        &self,
+        item_id: String,
+        force: bool,
+        automatic: bool,
+        server: Option<bool>,
+    ) -> R<SummaryView> {
+        let r = self
+            .engine
+            .summarize_routed(
+                &item_id,
+                core::RunOptions {
+                    force,
+                    automatic,
+                    server,
+                    accept_change: false,
+                },
+            )
+            .await?;
+        Ok(SummaryView {
+            tldr: r.summary.tldr,
+            points: r.summary.points,
+            cached: r.cached,
+        })
+    }
+
     pub fn ai_role_usage_today(&self, role: AiRoleView) -> R<u32> {
         Ok(self.engine.ai_role_usage_today(role.into())?)
     }

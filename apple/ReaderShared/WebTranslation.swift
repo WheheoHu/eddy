@@ -2,6 +2,13 @@ import EddyKit
 import Observation
 import WebKit
 
+#if os(iOS)
+typealias PageHost = BrowserPage
+typealias ReadingMode = ReadingLanguage
+#else
+typealias PageHost = AppModel
+#endif
+
 /// Translates a web page where it stands, the way the reflowed reader shows
 /// a translation: each paragraph followed by its translation, or replaced
 /// by it. The page's paragraphs are found by a script in the page, sent to
@@ -16,7 +23,7 @@ final class WebTranslator {
     private(set) var stopped = false
     @ObservationIgnored weak var webView: WKWebView?
 
-    @ObservationIgnored private let model: AppModel
+    @ObservationIgnored private weak var model: PageHost?
     @ObservationIgnored private let key: String
     @ObservationIgnored private var mode: ReadingMode = .original
     /// Segments of the current page already translated.
@@ -24,12 +31,15 @@ final class WebTranslator {
     @ObservationIgnored private var run: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
 
+    #if os(macOS)
     convenience init(model: AppModel, itemID: String) {
         self.init(model: model, key: "web:\(itemID)")
     }
 
+    #endif
+
     /// `key` names the run for cancelling; any page has one.
-    init(model: AppModel, key: String) {
+    init(model: PageHost, key: String) {
         self.model = model
         self.key = key
     }
@@ -51,8 +61,14 @@ final class WebTranslator {
     /// still rebuild their text just after loading, so the paragraphs are
     /// collected a moment later.
     func pageLoaded() {
+        generation += 1
         done = []
         cancel()
+        #if os(iOS)
+        mode = .original
+        stopped = false
+        Task { await setPageMode() }
+        #endif
         guard mode != .original else { return }
         Task { await setPageMode() }
         start(after: .milliseconds(600))
@@ -61,7 +77,7 @@ final class WebTranslator {
     /// Stops after the batch in flight; what is translated stays shown.
     func cancel() {
         guard translating else { return }
-        model.cancelTranslation(key)
+        model?.cancelTranslation(key)
         generation += 1
         translating = false
         stopped = true
@@ -71,13 +87,13 @@ final class WebTranslator {
     func retry(_ mode: ReadingMode) {
         guard mode != .original else { return }
         self.mode = mode
-        if translating { model.cancelTranslation(key) }
+        if translating { model?.cancelTranslation(key) }
         Task { await setPageMode() }
         start(reset: true)
     }
 
     private func start(after delay: Duration = .zero, reset: Bool = false) {
-        guard let webView else { return }
+        guard let webView, let model else { return }
         generation += 1
         let generation = generation
         translating = true
@@ -101,12 +117,12 @@ final class WebTranslator {
                 do {
                     let all = try await model.translateText(key, segments) { [weak self] batch in
                         guard let self, self.generation == generation else { return }
-                        Task { await self.write(batch) }
+                        Task { if self.generation == generation { await self.write(batch) } }
                     }
                     // Not every batch reaches the page when the run is
                     // cancelled mid-way; the translation keeps what did.
                     guard self.generation == generation else { return }
-                    done.formUnion(all.keys)
+                    await write(all)
                     if all.count < segments.count {
                         translating = false
                         stopped = true
