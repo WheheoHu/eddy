@@ -114,6 +114,7 @@ struct WebPageView: NSViewRepresentable {
         view.onLink = onLink
         view.onPage = onPage
         translator?.webView = view
+        view.translator = translator
         view.onLoad = { [weak translator, onLoad] in
             translator?.pageLoaded()
             onLoad?()
@@ -131,6 +132,7 @@ struct WebPageView: NSViewRepresentable {
 }
 
 final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
+    weak var translator: WebTranslator?
     weak var tracker: EdgeGestureTracker?
     var onEscape: (() -> Void)?
     var onFocus: (() -> Void)?
@@ -153,11 +155,13 @@ final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
 
     func observePage() {
         observations = [
-            observe(\.url) { view, _ in MainActor.assumeIsolated { view.onPage?(view.url, view.title) } },
+            observe(\.url) { view, _ in MainActor.assumeIsolated { view.translator?.pageURLChanged(); view.onPage?(view.url, view.title) } },
             observe(\.title) { view, _ in MainActor.assumeIsolated { view.onPage?(view.url, view.title) } },
         ]
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { translator?.pageWillNavigate() }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { translator?.pageWillNavigate() }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         onLoad?()
     }
