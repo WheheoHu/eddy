@@ -2,7 +2,35 @@ export class UnauthorizedError extends Error {
   constructor(message = "Signed out.") {
     super(message);
     this.name = "UnauthorizedError";
+    this.httpStatus = 401;
   }
+}
+
+let sessionRequests = new AbortController();
+
+export function cancelSessionRequests() {
+  sessionRequests.abort();
+  sessionRequests = new AbortController();
+}
+
+export function sessionSignal(signal) {
+  if (!signal) return sessionRequests.signal;
+  if (AbortSignal.any) return AbortSignal.any([signal, sessionRequests.signal]);
+  // Older WebKit: caller signals are also aborted by the owning reader.
+  return signal;
+}
+
+async function checkHttp(res, pairing = false) {
+  if (res.ok) return;
+  if (res.status === 401 && !pairing) throw new UnauthorizedError();
+  let message = res.statusText || "HTTP " + res.status;
+  try {
+    const data = await res.json();
+    if (data?.error) message = data.error;
+  } catch (_) {}
+  const err = new Error(message);
+  err.httpStatus = res.status;
+  throw err;
 }
 
 async function request(method, path, body, options = {}) {
@@ -10,6 +38,7 @@ async function request(method, path, body, options = {}) {
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
+  const session = sessionRequests.signal;
   let res;
   try {
     res = await fetch("/api/" + path, {
@@ -17,7 +46,7 @@ async function request(method, path, body, options = {}) {
       credentials: "same-origin",
       headers,
       keepalive: Boolean(options.keepalive),
-      signal: options.signal,
+      signal: sessionSignal(options.signal),
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
@@ -26,21 +55,11 @@ async function request(method, path, body, options = {}) {
     }
     throw err;
   }
-  if (res.status === 401 && path !== "pair") {
-    throw new UnauthorizedError();
-  }
-  if (!res.ok) {
-    let message = res.statusText || "HTTP " + res.status;
-    try {
-      const data = await res.json();
-      if (data && data.error) message = data.error;
-    } catch (_) {}
-    const err = new Error(message);
-    err.httpStatus = res.status;
-    throw err;
-  }
-  if (res.status === 204 || res.status === 202) return null;
-  return res.json();
+  session.throwIfAborted();
+  await checkHttp(res, path === "pair");
+  const result = res.status === 204 || res.status === 202 ? null : await res.json();
+  session.throwIfAborted();
+  return result;
 }
 
 export function getSession() {
@@ -156,18 +175,10 @@ export async function streamItemTranslation(
         accept_change: acceptChange,
         focus_block_id: focusBlockId || null,
       }),
-      signal,
+      signal: sessionSignal(signal),
     }
   );
-  if (res.status === 401) throw new UnauthorizedError();
-  if (!res.ok) {
-    let message = res.statusText || "HTTP " + res.status;
-    try {
-      const data = await res.json();
-      if (data && data.error) message = data.error;
-    } catch (_) {}
-    throw new Error(message);
-  }
+  await checkHttp(res);
 
   let doneFrame = null;
   const handleLine = (line) => {
@@ -224,7 +235,7 @@ export function resolveLink(url) {
 }
 
 export class LiveSocket {
-  constructor({ onCursor, onStatus, onUnauthorized }) {
+  constructor({ onCursor, onStatus, onUnauthorized, initialCursor = null }) {
     this.onCursor = onCursor;
     this.onStatus = onStatus;
     this.onUnauthorized = onUnauthorized;
@@ -232,7 +243,7 @@ export class LiveSocket {
     this.closed = false;
     this.delay = 1000;
     this.timer = null;
-    this.lastCursor = null;
+    this.lastCursor = initialCursor;
   }
 
   start() {
@@ -279,11 +290,13 @@ export class LiveSocket {
     this.onStatus?.("connecting");
 
     ws.addEventListener("open", () => {
+      if (this.closed || ws !== this.ws) return;
       this.delay = 1000;
       this.onStatus?.("live");
     });
 
     ws.addEventListener("message", (ev) => {
+      if (this.closed || ws !== this.ws) return;
       try {
         const msg = JSON.parse(ev.data);
         if (typeof msg.cursor === "number") {
@@ -297,21 +310,22 @@ export class LiveSocket {
     });
 
     ws.addEventListener("close", async () => {
+      if (this.closed || ws !== this.ws) return;
       this.ws = null;
-      if (this.closed) return;
       this.onStatus?.("offline");
       // Check if we were revoked so we drop back to pairing instead of looping.
       if (typeof navigator === "undefined" || navigator.onLine !== false) {
         try {
           await getSession();
         } catch (err) {
-          if (err instanceof UnauthorizedError) {
+          if (!this.closed && err instanceof UnauthorizedError) {
             this.stop();
             this.onUnauthorized?.();
             return;
           }
         }
       }
+      if (this.closed || this.ws) return;
       const wait = this.delay;
       this.delay = Math.min(this.delay * 2, 30_000);
       this.timer = setTimeout(() => this.connect(), wait);

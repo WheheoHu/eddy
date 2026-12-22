@@ -960,3 +960,551 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");
+
+// The Rust suite also loads these modules in JavaScriptCore. Run the
+// transaction, network and browser integration fixtures in Node.
+if (typeof process !== "undefined" && process.versions?.node) {
+  const { test } = await import("node:test");
+  const assert = (await import("node:assert/strict")).default;
+  const { readFile } = await import("node:fs/promises");
+  const offline = await import("../assets/web/offline.mjs");
+  const { LiveSocket, streamItemTranslation } = await import("../assets/web/api.mjs");
+  const { externalUrl } = await import("../assets/web/doc-render.mjs");
+
+  // Minimal IDB double. Transactions serialize, read cloned values, allow
+  // callbacks to issue more requests, and publish writes only on commit.
+  function database() {
+    const stores = { readers: new Map(), lists: new Map(), kv: new Map(), queue: new Map() };
+    const history = [];
+    let tail = Promise.resolve();
+    let seq = 0;
+    const db = {
+      history, stores,
+      open() {
+        const req = { result: db };
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+      close() {},
+      transaction(names, mode = "readonly") {
+        names = [names].flat();
+        history.push({ names, mode });
+        let active, aborted = false;
+        const work = [];
+        function request(fn, write = false) {
+          if (write) assert.equal(mode, "readwrite");
+          const req = { onsuccess: null };
+          work.push(() => {
+            req.result = structuredClone(fn());
+            req.onsuccess?.();
+          });
+          return req;
+        }
+        const tx = {
+          abort() { aborted = true; },
+          objectStore(name) {
+            assert(names.includes(name));
+            const put = row => request(() => {
+              const key = row.id ?? row.key ?? row.seq ?? ++seq;
+              if (name === "queue") row.seq = key;
+              active[name].set(key, structuredClone(row));
+              return key;
+            }, true);
+            return {
+              get: key => request(() => active[name].get(key)),
+              getAll: () => request(() => Array.from(active[name].values())),
+              add: put, put,
+              delete: key => request(() => active[name].delete(key), true),
+              clear: () => request(() => active[name].clear(), true),
+            };
+          },
+        };
+        tail = tail.then(() => {
+          active = structuredClone(stores);
+          while (work.length && !aborted) work.shift()();
+          if (db.failCommit && mode === "readwrite") {
+            tx.error = new DOMException("Storage full", "QuotaExceededError");
+            db.failCommit = false;
+            aborted = true;
+          }
+          if (aborted) tx.onabort();
+          else {
+            Object.assign(stores, active);
+            tx.oncomplete?.();
+          }
+        });
+        return tx;
+      },
+    };
+    return db;
+  }
+
+  const db = globalThis.indexedDB = database();
+  globalThis.localStorage = {
+    getItem(key) { return this[key] ?? null; },
+    setItem(key, val) { this[key] = val; },
+    removeItem(key) { delete this[key]; },
+  };
+  const nav = { onLine: true, userAgent: "Node" };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: nav });
+  const bundle = (id = "a", version = "v1") => ({
+    item: { id, read: true, progress: 0.5, last_read_at: 100 },
+    content_hash: version, origin: "feed", document: { blocks: [] },
+  });
+  const mark = (itemId, mark = "star") => ({ itemId, type: "mark", mark });
+  const progress = (offset = 0) => offline.progressOp(bundle(), { block_id: "p", offset }, true, 0.3, 200);
+  function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { resolve, promise };
+  }
+
+  test("enqueue and flush preserve other tabs' edits and same-item replacements", async () => {
+    await Promise.all([offline.enqueueOfflineOp(progress()), offline.enqueueOfflineOp(mark("b"))]);
+    const [first, second] = await offline.loadOfflineQueue();
+    assert.notEqual(first.seq, second.seq);
+    const entered = deferred(), release = deferred();
+    const flush = offline.flushOfflineQueue(async op => {
+      if (op.seq === first.seq) {
+        entered.resolve();
+        await release.promise;
+      }
+    });
+    await entered.promise;
+    await Promise.all([offline.enqueueOfflineOp(progress(42)), offline.enqueueOfflineOp(mark("c"))]);
+    release.resolve();
+    assert.equal((await flush).synced, 2);
+    const remaining = await offline.loadOfflineQueue();
+    assert.deepEqual(remaining.map(op => op.itemId), ["a", "c"]);
+    assert.notEqual(remaining[0].seq, first.seq);
+    assert.equal(remaining[0].payload.offset, 42);
+    assert.equal(remaining[0].payload.content_hash, "v1");
+    assert.equal(remaining[0].payload.client_timestamp, 200);
+    const sent = [];
+    const run = () => offline.flushOfflineQueue(op => sent.push(op.seq));
+    await Promise.all([run(), run()]);
+    assert.deepEqual(sent, remaining.map(op => op.seq));
+  });
+
+  test("two independent tabs take the same Web Lock before reading the queue", async () => {
+    let tail = Promise.resolve();
+    const locks = [];
+    nav.locks = { request(name, fn) {
+      locks.push(name);
+      return tail = tail.then(fn);
+    } };
+    const other = await import("../assets/web/offline.mjs?tab");
+    await offline.enqueueOfflineOp(mark("a"));
+    let sent = 0;
+    const send = () => ++sent;
+    await Promise.all([offline.flushOfflineQueue(send), other.flushOfflineQueue(send)]);
+    assert.equal(sent, 1);
+    assert.deepEqual(locks, ["eddy.web.flush", "eddy.web.flush"]);
+    delete nav.locks;
+  });
+
+  test("retryable and unknown failures keep FIFO order and persist exponential backoff", async t => {
+    let now = 1000;
+    t.mock.method(Date, "now", () => now);
+    for (const httpStatus of [0, 408, 429, 500, 502, 503, 504, 409]) {
+      if (httpStatus !== 409) assert(isNetworkError({ httpStatus }));
+      await offline.enqueueOfflineOp(mark("head"));
+      await offline.enqueueOfflineOp(mark("tail"));
+      let calls = 0;
+      const fail = op => {
+        assert.equal(op.itemId, "head");
+        calls++;
+        throw Object.assign(new Error(), { httpStatus });
+      };
+      for (const delay of [1000, 2000, 4000]) {
+        const result = await offline.flushOfflineQueue(fail);
+        assert.equal(result.retryAt, now + delay);
+        assert.equal(result.pending, 2);
+        await offline.flushOfflineQueue(fail);
+        now += delay;
+      }
+      assert.equal(calls, 3);
+      const dropped = [];
+      const done = await offline.flushOfflineQueue(op => {
+        if (op.itemId === "head") throw Object.assign(new Error(), { httpStatus: 404 });
+      }, op => dropped.push(op.itemId));
+      assert.deepEqual(dropped, ["head"]);
+      assert.equal(done.synced, 1);
+      assert.equal(done.pending, 0);
+    }
+  });
+
+  test("reader mutations touch live records, survive races and reject failed commits", async () => {
+    await offline.saveListCache("all", [bundle().item], 1);
+    const row = await offline.saveReaderCache("a", bundle(), { pinned: true });
+    db.history.length = 0;
+    await Promise.all([
+      offline.loadReaderCache("a"),
+      offline.applyOpAcrossCaches(progress(33)),
+      offline.saveReaderCache("a", { ...bundle(), summary: "new" }, { field: "summary" }),
+      offline.saveReaderCache("a", bundle(), { metadataOnly: true, pinned: false }),
+    ]);
+    assert.equal(db.history.length, 4);
+    assert(db.history.every(tx => tx.mode === "readwrite" && tx.names.includes("readers")));
+    assert(db.history.some(tx => tx.names.includes("lists")));
+    const latest = await offline.saveReaderCache("a", bundle(), { expectedRevision: row.revision });
+    assert.equal(latest.pinned, false);
+    assert.equal(latest.bundle.summary, "new");
+    assert.equal(latest.bundle.resume.offset, 33);
+    assert.equal((await offline.loadListCache("all")).items[0].progress, 0.3);
+    await offline.saveReaderCache("a", bundle("a", "v2"), { pinned: true });
+    await offline.applyOpAcrossCaches(progress());
+    const changed = await offline.loadReaderCache("a");
+    assert.equal(changed.bundle.content_hash, "v2");
+    assert.equal(changed.bundle.resume, undefined);
+    assert(changed.pinned);
+    await Promise.all([offline.loadReaderCache("a"), offline.deleteReaderCache("a"), offline.applyOpAcrossCaches(mark("a"))]);
+    await offline.saveReaderCache("a", bundle(), { expectedRevision: changed.revision });
+    assert.equal(await offline.loadReaderCache("a"), null);
+    db.failCommit = true;
+    await assert.rejects(offline.saveReaderCache("a", bundle()), { name: "QuotaExceededError" });
+    assert.equal(await offline.loadReaderCache("a"), null);
+    db.failCommit = true;
+    await assert.rejects(offline.enqueueOfflineOp(mark("a")), { name: "QuotaExceededError" });
+    assert.deepEqual(await offline.loadOfflineQueue(), []);
+  });
+
+  test("eviction selects victims under the save transaction and skips a concurrent pin", async () => {
+    for (let i = 0; i < offline.MAX_UNPINNED_READERS; i++) {
+      const id = String(i);
+      db.stores.readers.set(id, { id, bundle: bundle(id), lastAccessedAt: i });
+    }
+    db.history.length = 0;
+    await Promise.all([
+      offline.saveReaderCache("0", bundle("0"), { pinned: true }),
+      offline.saveReaderCache("a", bundle()),
+      offline.saveReaderCache("b", bundle("b")),
+    ]);
+    assert.equal(db.history.length, 3);
+    assert.equal(db.stores.readers.size, offline.MAX_UNPINNED_READERS + 1);
+    assert(db.stores.readers.get("0").pinned);
+    assert(!db.stores.readers.has("1"));
+    await offline.clearAllPrivateData();
+  });
+
+  test("remote reset removes stale local resume, browser position and last_read_at", () => {
+    const stale = applyOpToBundle(bundle(), progress(34));
+    const reset = applyOpToBundle(bundle(), mark("a", "unread"));
+    const merged = offline.mergeCachedResume(reset, stale);
+    assert.equal(merged.resume, null);
+    assert.equal(merged.item.last_read_at, null);
+    assert(!merged.browserPosition);
+  });
+
+  test("translation stream attaches HTTP status and preserves in-stream errors", async t => {
+    for (const status of [401, 429, 502]) {
+      t.mock.method(globalThis, "fetch", async () => Response.json({ error: "failed" }, { status }));
+      await assert.rejects(streamItemTranslation("a"), { httpStatus: status });
+    }
+    t.mock.method(globalThis, "fetch", async () => new Response('{"type":"error","error":"bad batch"}\n'));
+    await assert.rejects(streamItemTranslation("a"), { message: "bad batch" });
+  });
+
+  test("first websocket frame catches writes after the initial session cursor", () => {
+    globalThis.location = { protocol: "https:", host: "example.org" };
+    globalThis.WebSocket = class {
+      addEventListener(type, fn) { this[type] = fn; }
+      close() {}
+    };
+    const seen = [];
+    const socket = new LiveSocket({ initialCursor: 5, onCursor: cursor => seen.push(cursor) });
+    socket.start();
+    for (const cursor of [6, 6, 7]) socket.ws.message({ data: JSON.stringify({ cursor }) });
+    socket.stop();
+    assert.deepEqual(seen, [6, 7]);
+  });
+
+  test("external originals require absolute HTTP(S) URLs", () => {
+    for (const value of ["javascript:alert(1)", "data:text/html,x", "file:///x", "mailto:a@b", "//example.org", "#test"]) {
+      assert.equal(externalUrl(value), null);
+    }
+    for (const protocol of ["http", "https"]) {
+      const value = protocol + "://example.org/x";
+      assert.equal(externalUrl(value), value);
+    }
+  });
+
+  test("offline translations strip only unambiguous source echoes", () => {
+    const render = text => renderBlocksHtml([{ id: "p", kind: { type: "paragraph", runs: [{ text: "Hello" }] } }],
+      { readingMode: "bilingual", segments: { p: text } });
+    for (const echo of ["Hello\n你好", "Original: Hello\nTranslation: 你好", "译文：你好\n原文：Hello", "Hello\r\n你好"]) {
+      assert.equal(render(echo), render("你好"));
+    }
+    assert(render("Hello is a word").includes("Hello is a word"));
+  });
+
+  // Load the production event handlers without booting the whole page.
+  const web = new URL("../assets/web/", import.meta.url);
+  const source = (await readFile(new URL("app.mjs", web), "utf8"))
+    .replaceAll('from "./', 'from "' + web.href)
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem };");
+  const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+      id, style: {}, dataset: {}, children: [], value: "",
+      scrollHeight: 100, clientHeight: 50, scrollTop: 50,
+      classList: { toggle() {}, remove() {}, contains: () => false },
+      getBoundingClientRect: () => ({ top: 0, bottom: 100 }),
+      focus() {}, removeAttribute() {}, replaceChildren() {}, querySelector: () => null,
+      get lastElementChild() { return { remove: () => this.children.pop() }; },
+      querySelectorAll: () => id === "doc-body" ? [element("p")] : [],
+      insertAdjacentHTML(_, html) {
+        for (const match of html.matchAll(/data-item-id="([^"]+)"/g)) this.children.push(element(match[1]));
+      },
+    });
+    return elements.get(id);
+  }
+  globalThis.document = { getElementById: element };
+  element("p").dataset.blockId = "p";
+  const session = { device_id: "browser", server_id: "server" };
+  const { state } = app;
+
+  async function mediaFixture(t) {
+    const previous = globalThis.location;
+    const saved = new Set();
+    globalThis.location = new URL("https://example.org/");
+    const cache = {
+      match: async url => saved.has(url),
+      put: async url => saved.add(url),
+    };
+    globalThis.caches = { open: async () => cache };
+    t.after(() => {
+      globalThis.location = previous;
+      delete globalThis.caches;
+    });
+    await offline.saveSessionCache(session);
+    return { saved, cache };
+  }
+
+  test("pinning repeated images saves one copy and still reports missing images", async t => {
+    const { saved } = await mediaFixture(t);
+    const article = bundle("pin");
+    const image = src => ({ kind: { type: "image", src } });
+    article.document.blocks = [image("repeat"), image("repeat")];
+    const fetch = t.mock.method(globalThis, "fetch", async url => {
+      if (url === "/api/reader/pin") return Response.json(article);
+      return new Response(null, { status: url.includes("missing") ? 404 : 200 });
+    });
+    await app.prefetchSingleItem("pin", { pinned: true });
+    assert.equal(fetch.mock.callCount(), 2); // Reader and one image.
+    assert.equal(saved.size, 1);
+    article.document.blocks.push(image("missing"));
+    await assert.rejects(app.prefetchSingleItem("pin", { pinned: true }), /Some images could not be saved/);
+  });
+
+  test("media prefetch continues after network and HTTP failures, but rejects quota errors and aborts", async t => {
+    const { saved, cache } = await mediaFixture(t);
+    t.mock.method(globalThis, "fetch", async url => {
+      if (url.endsWith("/network")) throw new TypeError("offline");
+      if (url.endsWith("/abort")) throw new DOMException("Session changed", "AbortError");
+      return new Response(null, { status: url.endsWith("/missing") ? 404 : 200 });
+    });
+    const result = await offline.cacheMediaUrls(["/network", "/missing", "", "/ok", "/ok"], { concurrency: 1 });
+    assert.deepEqual(result, { cached: 1, total: 3 });
+    assert.deepEqual([...saved], ["https://example.org/ok"]);
+    await assert.rejects(offline.cacheMediaUrls(["/abort"]), { name: "AbortError" });
+    cache.put = async () => { throw new DOMException("Full", "QuotaExceededError"); };
+    await assert.rejects(offline.cacheMediaUrls(["/full"]), { name: "QuotaExceededError" });
+  });
+
+  test("failed direct progress writes retain the displayed hash and client timestamp", async t => {
+    state.session = session;
+    state.activeItemId = "a";
+    state.reader = bundle();
+    state.restoredPoint = { block_id: "p", offset: 7 };
+    state.lastReaderScrollTop = 50;
+    nav.onLine = false; // Avoid running background timers in this fixture.
+    let status;
+    let sent;
+    t.mock.method(globalThis, "fetch", async (_, opts) => {
+      sent = JSON.parse(opts.body);
+      return Response.json({}, { status });
+    });
+    for (status of [500, 502, 429]) {
+      state.pendingOpsCount = 0;
+      await app.flushProgress(true);
+      const [op] = await offline.loadOfflineQueue();
+      assert.deepEqual(op.payload, sent);
+      assert.equal(op.payload.content_hash, "v1");
+      assert.equal(op.payload.client_timestamp, op.createdAt);
+      assert.match(element("sync-label").textContent, /1 unsynced/);
+      await offline.flushOfflineQueue(() => {});
+    }
+  });
+
+  test("mark unread suppresses pagehide and switching, including a late progress failure", async t => {
+    state.pendingOpsCount = 0;
+    const response = deferred();
+    t.mock.method(globalThis, "fetch", () => response.promise);
+    const progress = app.flushProgress(true);
+    state.isOffline = true;
+    await app.markItemState("a", "unread");
+    response.resolve(Response.json({}, { status: 502 }));
+    await progress;
+    await app.flushProgress(true, true);
+    await app.flushProgress(true);
+    assert.equal(state.reader.item.finished, false);
+    assert.equal(state.reader.resume, null);
+    assert.deepEqual((await offline.loadOfflineQueue()).map(op => op.mark), ["unread"]);
+    await offline.flushOfflineQueue(() => {});
+    state.pendingOpsCount = 0;
+    state.isOffline = false;
+  });
+
+  test("automatic AI checks stale settings once and leaves an unconfigured PDF alone", async t => {
+    state.reader = { ...bundle(), auto_translate: true, auto_summarize: true, has_raw_file: true };
+    state.reader.item.format = "pdf";
+    state.reader.document.blocks = [{}];
+    state.pdfMode = "pdf";
+    state.ai = { translation_configured: true, summary_configured: true };
+    const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+    await app.applyReaderAI(state.reader);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(state.pdfMode, "pdf");
+    assert.equal(state.readingMode, "original");
+    assert.equal(state.showSummary, false);
+  });
+
+  test("scoped stars scan beyond 200 and unread pagination excludes retained read rows", async t => {
+    state.reader = null;
+    state.autoPrefetch = false;
+    state.selection = { type: "feed", feed: "target" };
+    state.listFilter = "starred";
+    const offsets = [];
+    t.mock.method(globalThis, "fetch", async (_, opts) => {
+      const { args } = JSON.parse(opts.body);
+      offsets.push(args.offset);
+      const items = args.offset === 0
+        ? Array.from({ length: 200 }, (_, i) => ({ id: String(i), feed_id: "other" }))
+        : [{ id: "match", feed_id: "target" }];
+      return Response.json({ total: 201, items });
+    });
+    await app.loadList();
+    assert.deepEqual(offsets, [0, 200]);
+    assert.deepEqual(state.items.map(i => i.id), ["match"]);
+    state.listFilter = "unread";
+    state.items.push({ id: "retained", read: true });
+    await app.loadList(false);
+    assert.equal(offsets.at(-1), 1);
+  });
+
+  test("a slow search cannot overwrite a newly selected search", async t => {
+    const first = deferred();
+    t.mock.method(globalThis, "fetch", async (_, opts) => {
+      const { query } = JSON.parse(opts.body).args;
+      if (query === "first") return first.promise;
+      return Response.json({ hits: [{ item: { id: "second" } }] });
+    });
+    state.searchQuery = "first";
+    const slow = app.loadList();
+    state.searchQuery = "second";
+    await app.loadList();
+    first.resolve(Response.json({ hits: [{ item: { id: "first" } }] }));
+    await slow;
+    assert.equal(state.items[0].id, "second");
+    state.searchQuery = "";
+  });
+
+  test("offline sign out locks reload, wipes data, rejects old writes and retries server logout", async t => {
+    state.reader = bundle();
+    state.activeItemId = "a";
+    const requests = [];
+    nav.onLine = false;
+    const late = deferred();
+    const generation = offline.sessionGeneration;
+    const api = await import("../assets/web/api.mjs");
+    t.mock.method(globalThis, "fetch", async url => {
+      if (url.includes("/reader/")) return late.promise;
+      requests.push(url);
+      if (!nav.onLine) throw new TypeError("offline");
+      return new Response(null, { status: 204 });
+    });
+    await offline.saveSessionCache(session);
+    await offline.saveReaderCache("a", bundle());
+    const request = api.getReader("a").then(b => offline.saveReaderCache("a", b));
+    await app.signOut();
+    assert(offline.logoutPending());
+    assert(!offline.sessionCurrent(generation));
+    assert.equal(state.reader, null);
+    assert.equal(db.stores.readers.size, 0);
+    assert.equal(db.stores.kv.size, 0);
+    await app.flushProgress(true, true);
+    await app.restoreSession();
+    assert(offline.logoutPending());
+    assert.equal(state.session, null);
+    nav.onLine = true;
+    await app.retryLogout();
+    assert(!offline.logoutPending());
+    assert.deepEqual(requests, ["/api/logout", "/api/logout", "/api/logout"]);
+    const next = { ...session, device_id: "new" };
+    offline.activateSession(next, true);
+    late.resolve(Response.json(bundle()));
+    await assert.rejects(request, { name: "AbortError" });
+    assert.equal(await offline.loadReaderCache("a"), null);
+    assert.notEqual(offline.mediaCacheName(session), offline.mediaCacheName(next));
+  });
+
+  test("SW clears all private caches and falls back to network if cached media cannot be revalidated", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const events = {};
+    const names = new Set(["eddy-media-v1", "eddy-media-v2-a", "eddy-media-v2-b", "eddy-shell-test", "other"]);
+    const sw = {
+      self: {
+        location: { origin: "https://example.org" },
+        addEventListener: (key, fn) => { events[key] = fn; },
+      },
+      caches: {
+        keys: async () => [...names],
+        delete: async name => names.delete(name),
+        open: async () => ({ match: async () => new Response("private") }),
+      },
+      URL, fetch: async () => new Response("network"),
+    };
+    runInNewContext(await readFile(new URL("sw.js", web), "utf8"), sw);
+    let reads = 0, response, cleared;
+    sw.mediaCacheName = async () => {
+      if (++reads > 1) throw new Error("IndexedDB unavailable");
+      return "eddy-media-v2-a";
+    };
+    events.fetch({
+      request: new Request("https://example.org/api/image?u=private"),
+      respondWith(p) { response = p; },
+    });
+    assert.equal(await (await response).text(), "network");
+    events.message({ data: { type: "CLEAR_PRIVATE_CACHE" }, waitUntil(p) { cleared = p; } });
+    await cleared;
+    assert.deepEqual([...names], ["eddy-shell-test", "other"]);
+  });
+
+  test("failed shell install cannot skip waiting, and trimming skips pinned PDF and images", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const events = {};
+    let skipped = false, installed;
+    const sw = {
+      self: {
+        addEventListener: (key, fn) => { events[key] = fn; },
+        skipWaiting: () => { skipped = true; },
+      },
+      caches: { open: async () => ({ addAll: async () => { throw new Error("asset missing"); } }) },
+      Request: class {}, URL, indexedDB: db,
+    };
+    runInNewContext(await readFile(new URL("sw.js", web), "utf8"), sw);
+    events.install({ waitUntil(p) { installed = p; } });
+    await assert.rejects(installed, /asset missing/);
+    assert.equal(skipped, false);
+    db.stores.readers.set("pdf", { id: "pdf", pinned: true, mediaUrls: ["/api/image?u=x"] });
+    const keys = ["/api/items/pdf/file", "/api/image?u=x", ...Array.from({ length: 450 }, (_, i) => "/api/image?u=" + i)];
+    const removed = [];
+    await sw.trimMediaCache({
+      keys: async () => keys.map(path => new Request(new URL(path, "https://example.org"))),
+      delete: key => removed.push(new URL(key.url).search),
+    });
+    assert.deepEqual(removed, ["?u=0", "?u=1"]);
+  });
+}
