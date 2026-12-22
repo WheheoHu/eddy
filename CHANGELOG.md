@@ -10,6 +10,9 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Added
 
+- The web reader shows reply authors, floor numbers, timestamps, scores and nested branches in discussions. Filter to the original poster, fold one branch or collapse and expand replies together.
+- The web reader displays inline and table images, including smileys, and caches them for offline reading. After continuing from another device, choose Go Back to return to this browser’s previous position when available.
+
 - Server Web Reader (PWA): installable Progressive Web App support (`/manifest.webmanifest`, 180/192/512/maskable icons, versioned `/sw.js` Service Worker, and in-app Install App prompt in Settings and sidebar), offline reading and caching (IndexedDB cache for navigation, lists, articles, translations, summaries, and inline images/PDFs; background auto-prefetch of recent/unread articles, Continue Reading, and upcoming chapters; manual "Save Offline" for articles, PDFs, and full books/series; offline reading progress, read/unread, and star queue syncing automatically on reconnect; offline cache stats/controls in Settings and full local wipe on sign-out/revocation), and automatic restoration of your last reading view, open article, mobile pane, and latest synced chapter on reopen.
 - The web reader reports new subscription articles across the library after a refresh or a live update, without moving the article you're reading. The next article preview also shows its source.
 - Server: Video-to-Book configuration overrides and stage testing on `/admin` (shows detected container `ffmpeg`/`yt-dlp` versions and each field's `EDDY_VIDEO_*` ENV value alongside persistent field-level overrides, encrypts override API keys in `secrets.json` with masked previews only, supports testing unsaved draft values per stage before saving, and resets individual fields/stages or all overrides back to ENV). Added paired-device endpoints `GET /v1/video/status`, `POST /v1/video/test`, and `POST /v1/video/probe` so clients can inspect server toolchain/config, run stage connectivity tests, and probe remote video links through the server (no sync protocol version bump required).
@@ -64,6 +67,9 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 
 ### Fixed
 
+- Web reading positions can now land on reply headers. Opening a post during the mobile pane animation no longer leaves the intended text far below the top, and inline images and formulas each count as one position.
+
+- The web reader keeps its single-column layout, navigation controls and reading position when you rotate a phone.
 - Saved articles now keep illustrations and equations embedded as lazy-loaded images, including those on LinkedIn. Eddy rebuilds previously saved articles from their stored pages when opened.
 
 - Large libraries reopen faster after syncing. Eddy remembers how far it has checked the local change log between launches.

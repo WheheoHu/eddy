@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- On iPhone and iPad, search articles and books, browse by tag and use Find in Article. In discussions, follow nested replies and quotes, filter by author of the original post, and fold or expand branches.
+- The mobile reader typesets formulas and displays horizontally scrollable tables with images. On Mac, iPhone and iPad, table cells follow the original, bilingual or translated reading mode.
+- Manage tags and save a selection as a separate note on Mac, iPhone and iPad. On mobile, tap the language above code to copy it or change the highlighting language.
+- After picking up an article from another device on iPhone or iPad, choose Go Back to return to your previous position on this device.
+
 - On Mac, right-click a subscription or periodical and choose Translate Rules to set a minimum article length or translate only foreign-language articles. For an RSS article, choose Subscription → Translate Rules. The editor also lists rules inherited from folders and the library.
 - iPhone and iPad development preview with Feeds, Library and Gallery, shared reading positions and stars, EPUB and PDF import, web saving, FreshRSS, optional Eddy server pairing and server video jobs.
 - On iPhone and iPad, a glass control grows as you pull past an article or chapter and expands to show when to release or when you've reached the start or end.
@@ -129,6 +134,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On Mac, folding a branch while showing only the original poster’s replies no longer hides replies in another branch.
+- Reading positions on Mac, iPhone and iPad no longer send offsets within a translation as though they were offsets in the original paragraph.
+
+- On iPhone and iPad, rotating the device keeps the current paragraph, translation mode and translations in progress.
 - The Mac and iOS projects can now run side by side in Xcode. Building either app keeps the other app's libraries available.
 
 - On iPhone and iPad, All Articles opens while Eddy counts unread items and prepares the library. Swiping between the sidebar, list and reader is smoother with many subscriptions.

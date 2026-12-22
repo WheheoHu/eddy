@@ -50,6 +50,8 @@ struct MobilePanes: View {
     @State private var readHere = Set<String>()
     @State private var markAllRequest: MobileMarkAllRequest?
     @State private var markingAll = false
+    @State private var searching = false
+    @State private var searchState = MobileSearchState()
     @State private var reading: MobileReading?
     @State private var lastItemID: String?
     private var selectedItemID: String? { reading?.item.id }
@@ -65,6 +67,11 @@ struct MobilePanes: View {
     @State private var importing = false
     @State private var opening: Task<Void, Never>?
 
+    init(initialReading: MobileReading? = nil) {
+        _reading = State(initialValue: initialReading)
+        _place = State(initialValue: initialReading == nil ? .list : .reader)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -75,18 +82,7 @@ struct MobilePanes: View {
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
 
-                switch tier {
-                case .wide:
-                    wideLayout(width: width)
-                case .medium:
-                    if surfaceMode == .feeds {
-                        mediumLayout(width: width)
-                    } else {
-                        wideLayout(width: width)
-                    }
-                case .compact:
-                    compactLayeredLayout(width: width)
-                }
+                panes(tier: tier)
             }
             .frame(width: width)
             .clipped()
@@ -183,45 +179,73 @@ struct MobilePanes: View {
         return .compact
     }
 
-    // MARK: - Wide iPad Landscape (3-pane or 2-pane + sliding sidebar)
-
-    private func wideLayout(width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            if sidebarOpenWide {
+    // The reader must occupy the same structural slot at every width. Moving it
+    // between layout branches closes the session and cancels live translation.
+    private func panes(tier: WidthTier) -> some View {
+        let dockSidebar = tier == .wide || (tier == .medium && surfaceMode != .feeds)
+        let dockList = tier == .wide && surfaceMode == .feeds
+        return HStack(spacing: 0) {
+            if dockSidebar && sidebarOpenWide {
                 sidebarColumn()
                     .overlay(alignment: .bottom) { sidebarDock }
                     .frame(width: Self.sidebarWidth)
                     .transition(.move(edge: .leading))
                 Hairline(vertical: true)
             }
-
-            if surfaceMode == .feeds {
-                dockedCollection()
-                    .frame(width: 330)
+            if dockList {
+                dockedCollection().frame(width: 330)
                 Hairline(vertical: true)
-                readerPane()
-            } else {
-                GeometryReader { column in
-                    let width = max(1, column.size.width)
-                    let track = PaneTrack(drag: drag, place: place, width: width, canRead: canRead)
-                    ZStack(alignment: .leading) {
-                        if canRead {
-                            readerPane(visible: place == .reader, track: track) {
-                                withAnimation(.snappy(duration: 0.26)) { place = .list }
-                            }
-                            .accessibilityHidden(place != .reader)
-                        }
-                        dockedCollection(track: track)
-                            .frame(width: width)
-                            .modifier(PaneOffset(track: track))
-                            .accessibilityHidden(place == .reader)
-                    }
-                    .clipped()
-                    .gesture(paneSwipe(drawer: true))
-                }
+            }
+            GeometryReader { column in
+                layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList)
             }
         }
-        .background(Theme.page)
+    }
+
+    private func layeredPanes(width: CGFloat, tier: WidthTier, dockList: Bool) -> some View {
+        let compact = tier == .compact
+        let drawer = tier == .medium && surfaceMode == .feeds
+        let visible = dockList || place == .reader
+        let track = PaneTrack(drag: drag, place: place,
+                              width: drawer ? min(width - 96, Self.sidebarWidth + 336) : width,
+                              sidebar: compact ? min(width * 0.82, 300) : 0, canRead: canRead)
+        let back: () -> Void = { withAnimation(.snappy(duration: 0.26)) { place = .list } }
+        return ZStack(alignment: .leading) {
+            readerPane(visible: visible, track: dockList ? nil : track, onBack: dockList ? nil : back)
+                .accessibilityHidden(!visible)
+                .modifier(ReaderDepth(track: compact || drawer ? track : nil, compact: compact))
+                .overlay {
+                    if drawer && !visible && canRead {
+                        Color.clear.contentShape(Rectangle()).onTapGesture {
+                            withAnimation(.snappy(duration: 0.24)) { place = .reader }
+                        }
+                    }
+                }
+
+            if compact {
+                compactColumns(track: track)
+            } else if drawer {
+                feedDrawer(track: track)
+            } else if !dockList {
+                dockedCollection(track: track)
+                    .frame(width: width)
+                    .modifier(PaneOffset(track: track))
+                    .accessibilityHidden(visible)
+            }
+        }
+        .frame(width: width)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(paneSwipe(drawer: !compact, enabled: !dockList))
+        .overlay(alignment: .bottom) {
+            // Keep the dock outside the gesture and in screen coordinates.
+            if compact {
+                SharedDock(track: track) { listDock(side: $0) }
+                    .modifier(SlidingControls(track: track, surface: .list))
+                    .allowsHitTesting(!visible)
+                    .accessibilityHidden(visible)
+            }
+        }
     }
 
     private func dockedCollection(track: PaneTrack? = nil) -> some View {
@@ -233,108 +257,58 @@ struct MobilePanes: View {
         }
     }
 
-    // MARK: - Medium iPad Portrait (Reader full-width; List + Sidebar slide over it)
-
-    private func mediumLayout(width: CGFloat) -> some View {
+    private func feedDrawer(track: PaneTrack) -> some View {
         let overlayOpen = place != .reader
-        let drawerWidth = min(width - 96, Self.sidebarWidth + 336)
-        let track = PaneTrack(drag: drag, place: place, width: drawerWidth, canRead: canRead)
-
-        return ZStack(alignment: .leading) {
-            readerPane(visible: !overlayOpen, track: track) {
-                withAnimation(.snappy(duration: 0.26)) { place = .list }
-            }
-            .modifier(ReaderDepth(track: track, compact: false))
-            .accessibilityHidden(overlayOpen)
-            .overlay {
-                if overlayOpen && selectedItemID != nil {
-                    Color.clear.contentShape(Rectangle()).onTapGesture {
-                        withAnimation(.snappy(duration: 0.24)) { place = .reader }
-                    }
+        return HStack(spacing: 0) {
+            sidebarColumn(visible: overlayOpen)
+                .overlay(alignment: .bottom) {
+                    sidebarDock.modifier(SlidingControls(track: track, surface: .list, drawer: true))
                 }
-            }
-
-            // Sliding List + Sidebar drawer
-            HStack(spacing: 0) {
-                sidebarColumn(visible: overlayOpen)
-                    .overlay(alignment: .bottom) {
-                        sidebarDock.modifier(SlidingControls(track: track, surface: .list, drawer: true))
-                    }
-                    .frame(width: Self.sidebarWidth)
-                Hairline(vertical: true)
-                collectionColumn(visible: overlayOpen)
-                    .overlay(alignment: .bottom) {
-                        listDock().modifier(SlidingControls(track: track, surface: .list, drawer: true))
-                    }
-            }
-            .frame(width: drawerWidth)
-            .accessibilityHidden(!overlayOpen)
-            .background { DrawerBackground(track: track) }
-            .overlay(alignment: .trailing) { Hairline(vertical: true) }
-            .modifier(PaneOffset(track: track))
+                .frame(width: Self.sidebarWidth)
+            Hairline(vertical: true)
+            collectionColumn(visible: overlayOpen)
+                .overlay(alignment: .bottom) {
+                    listDock().modifier(SlidingControls(track: track, surface: .list, drawer: true))
+                }
         }
-        .contentShape(Rectangle())
-        .gesture(paneSwipe(drawer: true))
+        .frame(width: track.width)
+        .accessibilityHidden(!overlayOpen)
+        .background { DrawerBackground(track: track) }
+        .overlay(alignment: .trailing) { Hairline(vertical: true) }
+        .modifier(PaneOffset(track: track))
     }
 
-    // MARK: - Compact iPhone (3-Layer Horizontal Slide + Sinking Backdrop)
-
-    private func compactLayeredLayout(width: CGFloat) -> some View {
-        // One continuous horizontal track shared by all three mounted panes.
-        let sidebarWidth = min(width * 0.82, 300)
-        let track = PaneTrack(drag: drag, place: place, width: width, sidebar: sidebarWidth, canRead: canRead)
-
-        return ZStack(alignment: .leading) {
-            // Layer 0 (deepest): Reader
-            readerPane(visible: place == .reader, track: track) {
-                withAnimation(.snappy(duration: 0.26)) { place = .list }
-            }
-            .accessibilityHidden(place != .reader)
-            .modifier(ReaderDepth(track: track, compact: true))
-
-            // Layer 1 (middle): List or Library Shelf
-            collectionColumn(visible: place == .list) {
-                guard place == .list else { return }
-                withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
-            }
-            .frame(width: width)
-            .modifier(ListDepth(track: track))
-            .overlay {
-                if place == .sidebar {
-                    Color.clear.contentShape(Rectangle()).onTapGesture {
-                        withAnimation(.snappy(duration: 0.24)) { place = .list }
-                    }
+    @ViewBuilder private func compactColumns(track: PaneTrack) -> some View {
+        // Layer 1 (middle): List or Library Shelf
+        collectionColumn(visible: place == .list) {
+            guard place == .list else { return }
+            withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
+        }
+        .frame(width: track.width)
+        .modifier(ListDepth(track: track))
+        .overlay {
+            if place == .sidebar {
+                Color.clear.contentShape(Rectangle()).onTapGesture {
+                    withAnimation(.snappy(duration: 0.24)) { place = .list }
                 }
             }
-            .modifier(PaneOffset(track: track))
-            .accessibilityHidden(place != .list)
-            .allowsHitTesting(place != .reader)
+        }
+        .modifier(PaneOffset(track: track))
+        .accessibilityHidden(place != .list)
+        .allowsHitTesting(place != .reader)
 
-            // Layer 2 (top-left): Sidebar slides in beside the sinking list
-            sidebarColumn(visible: place == .sidebar) {
-                withAnimation(.snappy(duration: 0.24)) { place = .list }
-            }
-            .frame(width: sidebarWidth)
-            .accessibilityHidden(place != .sidebar)
-            .overlay(alignment: .trailing) { Hairline(vertical: true) }
-            .modifier(PaneOffset(track: track, sidebar: true))
+        // Layer 2 (top-left): Sidebar slides in beside the sinking list
+        sidebarColumn(visible: place == .sidebar) {
+            withAnimation(.snappy(duration: 0.24)) { place = .list }
         }
-        .contentShape(Rectangle())
-        .gesture(paneSwipe(drawer: false))
-        // Only the content slides. The dock stays in screen coordinates, outside
-        // the pane gesture, and follows the same progress in either direction.
-        .overlay(alignment: .bottom) {
-            // Keep the dock mounted so a tap as the list comes to rest
-            // reaches the same button the user saw during the swipe.
-            SharedDock(track: track) { listDock(side: $0) }
-                .modifier(SlidingControls(track: track, surface: .list))
-                .allowsHitTesting(place != .reader)
-                .accessibilityHidden(place == .reader)
-        }
+        .frame(width: track.sidebar)
+        .accessibilityHidden(place != .sidebar)
+        .overlay(alignment: .trailing) { Hairline(vertical: true) }
+        .modifier(PaneOffset(track: track, sidebar: true))
     }
 
-    private func paneSwipe(drawer: Bool) -> PaneSwipe {
-        PaneSwipe { distance in
+    private func paneSwipe(drawer: Bool, enabled: Bool) -> PaneSwipe {
+        PaneSwipe(enabled: enabled) { distance in
             if markAllRequest != nil { cancelMarkAll() }
             drag.distance = distance
         } finish: { distance, commit in
@@ -390,7 +364,7 @@ struct MobilePanes: View {
             }
             return sidebarRow(title: target.title(in: surfaceMode, sources: store.sourcesByID),
                               symbol: target.symbol(in: surfaceMode), sourceID: sourceID,
-                              count: count, chosen: scope == target, indent: indent) {
+                              count: count, chosen: !searching && scope == target, indent: indent) {
                 choose(target)
                 onPick()
             }
@@ -407,6 +381,14 @@ struct MobilePanes: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(spacing: 2) {
+                    if !gallery {
+                        sidebarRow(title: "Search & Tags", symbol: "magnifyingglass", count: nil,
+                                   chosen: searching, indent: 0) {
+                            cancelMarkAll()
+                            searching = true
+                            onPick()
+                        }
+                    }
                     row(.all)
                     if gallery {
                         row(.media)
@@ -598,7 +580,9 @@ struct MobilePanes: View {
 
     private func collectionColumn(visible: Bool = true, onSidebar: (() -> Void)? = nil) -> some View {
         Group {
-            if surfaceMode == .gallery {
+            if searching {
+                MobileSearch(selectedID: selectedItemID, open: read, state: searchState)
+            } else if surfaceMode == .gallery {
                 MobileGallery(engine: store.engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
                               rowHeight: galleryHeight, revision: store.revision, changed: store.changed)
             } else if surfaceMode == .library || scope.isCollection || scope == .reading {
@@ -620,7 +604,12 @@ struct MobilePanes: View {
         .onScrollPhaseChange { _, phase in
             if phase == .interacting { cancelMarkAll() }
         }
-        .modifier(PaneColumnBars(title: columnTitle, visible: visible, isList: true, onSidebar: onSidebar))
+        .modifier(PaneColumnBars(title: columnTitle, visible: visible, isList: true, onSidebar: onSidebar,
+                                 searching: searching, toggleSearch: surfaceMode == .gallery ? nil : {
+            cancelMarkAll()
+            opening?.cancel()
+            searching.toggle()
+        }))
         .background(Theme.list)
     }
 
@@ -635,6 +624,7 @@ struct MobilePanes: View {
             // The mode switch lives in the sidebar. Keep it open while its rows change.
             opening?.cancel()
             reading = nil
+            searching = false
             browsing.switchMode(mode)
             if place == .reader { place = .list }
             sidebarOpenWide = true
@@ -642,7 +632,7 @@ struct MobilePanes: View {
     }
 
     private var hasListPicker: Bool {
-        surfaceMode != .feeds || (scope != .unread && scope != .starred)
+        !searching && (surfaceMode != .feeds || (scope != .unread && scope != .starred))
     }
 
     @ViewBuilder private var listPicker: some View {
@@ -706,7 +696,7 @@ struct MobilePanes: View {
     }
 
     private var markAllFilter: PaneBrowsing.ReadList? {
-        browsing.markAllReadFilter(starred: filter == .starred)
+        searching ? nil : browsing.markAllReadFilter(starred: filter == .starred)
     }
 
     private func cancelMarkAll() {
@@ -848,6 +838,7 @@ struct MobilePanes: View {
     }
 
     private var columnTitle: String {
+        if searching { return "Search" }
         if scope == .all {
             switch surfaceMode {
             case .library: return "Library"
@@ -859,6 +850,7 @@ struct MobilePanes: View {
     }
 
     private func choose(_ next: PaneScope) {
+        searching = false
         guard next != scope else { return }
         browsing.choose(next, sources: store.feeds)
         opening?.cancel()
@@ -897,7 +889,7 @@ struct MobilePanes: View {
 
     private func read(_ next: MobileReading) {
         cancelMarkAll()
-        if surfaceMode == .feeds && (filter == .unread || scope == .unread) {
+        if !searching && surfaceMode == .feeds && (filter == .unread || scope == .unread) {
             readHere.insert(next.item.id)
         }
         lastItemID = next.item.id

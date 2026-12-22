@@ -409,6 +409,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
    Three-Pane Sinking & Sliding Stage (PaneContainer.swift)
    ================================================================ */
 .workspace {
+  /* Absolute panes cover the whole viewport. Measure the safe area here
+     so the content insets can change together with the pane widths. */
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
   position: fixed;
   inset: 0;
   width: 100%;
@@ -538,7 +541,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 
 .compact-only { display: none; }
 #reader-col[data-compact="true"] .compact-hide { display: none !important; }
-@media (min-width: 701px) {
+:where(html:not(.is-phone)) {
   #reader-col[data-compact="true"] .compact-ai { display: none; }
 }
 #reader-col[data-compact="true"] .compact-only { display: inline-flex; }
@@ -996,6 +999,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   box-shadow: 8px 0 18px rgba(0, 0, 0, 0.14);
 }
 #reader-col[data-tier="narrowest"] .toc-inner { width: 100%; }
+/* Switching between drawer and column must not reflow the article again
+   after its reading position has been restored. */
+.workspace.is-unfitted #reader-col .toc-panel { transition: none; }
 
 .toc-head {
   height: calc(var(--strip) + env(safe-area-inset-top, 0px));
@@ -1185,7 +1191,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .reader-scroll.is-committing {
   transition: transform 0.22s ease-out;
 }
-@media (min-width: 701px) {
+:where(html:not(.is-phone)) {
   .reader-scroll.is-pulling { box-shadow: 0 0 24px rgba(0, 0, 0, 0.10); }
   .is-page-from-below {
     box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.14), 0 -1px 0 var(--line);
@@ -1306,8 +1312,10 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 }
 .tag-chip button:hover { color: var(--danger); }
 
+.resume-banner[hidden] { display: none; }
+.resume-banner #resume-message { flex: 1; }
 .resume-banner {
-  margin-bottom: 18px;
+  flex: 0 0 auto;
   padding: 8px 12px;
   border-radius: var(--r-row);
   background: var(--accent-tint);
@@ -1360,6 +1368,68 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .doc-heading h3 { font-size: 1.2em; }
 .doc-heading h4 { font-size: 1.08em; }
 .doc-paragraph p { margin: 0; }
+/* Quote bars stay inside the reply gutter, even when both are nested. */
+.thread-controls, .reply-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--text2);
+  font: 500 0.82em/1.5 system-ui, sans-serif;
+}
+.thread-controls {
+  border-top: 1px solid var(--line);
+  margin: 1.6em 0 0.7em;
+  padding-top: 1em;
+}
+.thread-controls strong { margin-right: auto; }
+.thread-controls button, .reply-toggle {
+  border: none;
+  background: transparent;
+  border-radius: var(--r-control);
+  cursor: pointer;
+  text-align: left;
+  min-height: 36px;
+}
+.thread-controls button { font: inherit; color: var(--text2); padding: 5px 8px; background: var(--list); }
+.thread-controls [aria-pressed="true"], .op-badge { color: var(--accent); background: var(--accent-tint); }
+.reply-toggle { width: 100%; padding: 4px 0; overflow-wrap: anywhere; }
+.reply-toggle strong { color: var(--text1); }
+.reply-toggle:has(.op-badge) strong { color: var(--accent); }
+.op-badge { padding: 0 4px; border-radius: 3px; font-size: 0.9em; }
+.reply-toggle:hover, .thread-controls button:hover { background: var(--hover); }
+.doc-block[data-comment-depth] {
+  --nest: 0;
+  --rail: 14px;
+  margin-inline-start: calc(var(--nest) * var(--rail));
+  margin-bottom: 0.6em;
+}
+.doc-block[data-comment-depth="2"] { --nest: 1; }
+.doc-block[data-comment-depth="3"] { --nest: 2; }
+.doc-block[data-comment-depth="4"] { --nest: 3; }
+.doc-block[data-comment-depth="5"] { --nest: 4; }
+.doc-block[data-comment-depth="6"] { --nest: 5; }
+.doc-block[data-comment-depth]:not([data-comment-depth="1"])::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  right: calc(100% + 0.5em);
+  border-left: 1px solid var(--outline);
+  pointer-events: none;
+}
+.doc-block.reply-header { margin-bottom: 0.15em; }
+.doc-block + .reply-header[data-comment-depth="1"] {
+  border-top: 1px solid var(--line);
+  padding-top: 0.7em;
+  margin-top: 0.9em;
+}
+@media (max-width: 600px) {
+  .thread-controls { gap: 5px; }
+  .thread-controls strong { flex-basis: 100%; }
+  .thread-controls button { flex: 1 1 42%; min-height: 34px; font-size: 0.92em; }
+  .doc-block[data-comment-depth] { --rail: 11px; }
+}
+
 .doc-block a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .doc-block code {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -1475,6 +1545,17 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   background: var(--list);
 }
 .reader-img.broken { display: none; }
+.reader-img.inline-image {
+  height: 1.25em;
+  max-width: 3em;
+  object-fit: contain;
+  vertical-align: -0.24em;
+  margin-inline: 0.1em;
+  background: transparent;
+  border-radius: 2px;
+}
+.reader-img.cell-image { display: block; max-width: min(16em, 55vw); max-height: 18em; object-fit: contain; }
+.image-missing { color: var(--text3); font-size: 0.9em; }
 .doc-image figcaption {
   margin-top: 8px;
   font-size: 0.85em;
@@ -2102,12 +2183,12 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   gap: 4px;
 }
 
-@media (max-width: 700px) {
-  :root {
-    --strip: 50px;
-    --bottom-bar: 58px;
-  }
-
+/* The same viewport tier drives column geometry and toolbar placement. */
+:root.is-phone {
+  --strip: 50px;
+  --bottom-bar: 58px;
+}
+:where(html.is-phone) {
   /* Prevent iOS Safari / WebView auto-zoom on form field focus */
   .input,
   textarea.input,
@@ -2143,8 +2224,17 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
     height: 48px;
     min-height: 48px;
     padding-bottom: 0;
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
   }
   #list-scroll { touch-action: pan-y pinch-zoom; }
+  .sidebar-surface, .toc-inner { padding-left: var(--content-left); }
+  .list-surface, .summary-panel-inner {
+    padding-inline: var(--content-left) var(--content-right);
+  }
+  .sidebar-strip, .list-strip { padding-inline: 8px; }
+  .translation-bar {
+    padding-inline: calc(18px + var(--content-left)) calc(18px + var(--content-right));
+  }
   .icon-btn { width: 42px; min-width: 42px; height: 42px; border-radius: 9px; }
   .icon-btn svg { width: 18px; height: 18px; }
   .icon-btn-aa { width: 42px; min-width: 42px; font-size: 14px; }
@@ -2212,7 +2302,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .coll-thumb { width: 42px; height: 54px; }
 
   .reader-scroll {
-    padding: 18px calc(18px + env(safe-area-inset-right, 0px)) 64px calc(18px + env(safe-area-inset-left, 0px));
+    padding: 18px calc(18px + var(--content-right)) 64px calc(18px + var(--content-left));
     overscroll-behavior-y: none;
   }
   .reader-scroll:has(.article-links:not([hidden])) { padding-bottom: 12px; }
@@ -2229,8 +2319,8 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .typography-popover,
   .more-popover,
   .context-menu {
-    left: 12px !important;
-    right: 12px !important;
+    left: calc(12px + env(safe-area-inset-left, 0px)) !important;
+    right: calc(12px + env(safe-area-inset-right, 0px)) !important;
     bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
     top: auto !important;
     width: auto;

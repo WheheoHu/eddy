@@ -145,8 +145,10 @@ export function applyOpToBundle(bundle, op) {
       updated_at: op.createdAt || Date.now(),
       from_other_device: false,
     };
+    next.browserPosition = next.resume;
   } else if (bundle.item?.id === op.itemId && op.type === "mark" && op.mark === "unread") {
     next.resume = null;
+    delete next.browserPosition;
   }
   if (bundle.series && Array.isArray(bundle.series.chapters)) {
     const idx = bundle.series.chapters.findIndex((c) => c.id === op.itemId);
@@ -200,6 +202,17 @@ export function extractBundleImageUrls(bundle) {
     for (const block of blocks) {
       const kind = block?.kind;
       if (!kind) continue;
+      const addRuns = runs => {
+        for (const run of runs || []) if (run.image) add(imageProxyUrl(run.image, pageUrl));
+      };
+      addRuns(kind.runs);
+      addRuns(kind.caption);
+      for (const row of kind.rows || []) {
+        for (const cell of row.cells || []) {
+          addRuns(cell.runs);
+          for (const image of cell.images || []) if (image.src) add(imageProxyUrl(image.src, pageUrl));
+        }
+      }
       if (kind.type === "image" && kind.src) {
         add(imageProxyUrl(String(kind.src), pageUrl));
       } else if (kind.type === "media" && kind.poster) {

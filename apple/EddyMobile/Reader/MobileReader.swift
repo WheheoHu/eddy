@@ -50,7 +50,7 @@ private struct ReaderSnapshot: UIViewRepresentable {
 }
 
 private enum ReaderSheet: String, Identifiable {
-    case contents, summary, typography
+    case contents, summary, typography, tags, code
     var id: String { rawValue }
 }
 
@@ -194,6 +194,22 @@ private struct OpenReader: View {
                         .opacity(turn == nil || arrived ? 1 : 0)
                         .allowsHitTesting(false)
                 }
+                if session.resumedRemotely && expanded && !session.showsPDF {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Text("Continued from another device.").font(.footnote)
+                            if session.localPosition != nil {
+                                Button("Go Back") { session.returnToLocalPosition() }
+                            }
+                            Button("Dismiss", systemImage: "xmark") { session.resumedRemotely = false }
+                                .labelStyle(.iconOnly)
+                        }
+                        .padding(10)
+                        .background(Color(uiColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.top, insets.top + Theme.paneControlSize + 12)
+                        Spacer()
+                    }
+                }
                 controls(width: geo.size.width)
                     .foregroundStyle(palette.text)
                     .tint(palette.tint)
@@ -216,7 +232,10 @@ private struct OpenReader: View {
             if !Task.isCancelled, completion == .checked { navigate(next.id) }
         }
         .modifier(DismissOnCover(track: input.track, visible: input.visible) { completion = .idle })
-        .onChange(of: sheet) { completion = .idle }
+        .onChange(of: sheet) {
+            completion = .idle
+            if sheet == nil { session.codeMenu = nil }
+        }
         .onChange(of: session.read) { if !session.read { completion = .idle } }
     }
 
@@ -255,6 +274,9 @@ private struct OpenReader: View {
             }
             Task { await session.applyRules() }
         }
+        .onChange(of: session.codeMenu) { _, id in
+            if id != nil { sheet = .code }
+        }
         .sheet(item: $setup) { $0.preferredColorScheme(scheme) }
         .sheet(item: $sheet) { panel in
             readerPanel(panel)
@@ -284,9 +306,9 @@ private struct OpenReader: View {
             let edge = max(20, (width - 680) / 2)
             let clearance: CGFloat = next == nil ? 48 : 0
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
-                                        translationRevision: session.translationRevision, palette: palette)
+                                        translationRevision: session.translationRevision, palette: palette, thread: session.thread)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
-                            target: session.textTarget, visible: input.visible,
+                            target: session.textTarget, findRequest: session.findRequest, visible: input.visible, width: width,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
@@ -340,6 +362,18 @@ private struct OpenReader: View {
                     Spacer()
                     if session.translating || session.switching || session.summarizing { ProgressView().padding(.trailing, 8) }
                     Menu {
+                        Button("Tags", systemImage: "tag") { sheet = .tags }
+                        if !session.showsPDF, let doc = session.document {
+                            Button("Find in Article", systemImage: "magnifyingglass") { session.findRequest += 1 }
+                            if doc.blocks.contains(where: { $0.commentDepth > 0 }) {
+                                threadMenu(doc)
+                            }
+                            if session.resumedRemotely, session.localPosition != nil {
+                                Button("Back to This Device’s Position", systemImage: "arrow.uturn.backward") {
+                                    session.returnToLocalPosition()
+                                }
+                            }
+                        }
                         if !layout.translate && session.hasText && !session.switching {
                             if session.canTranslate {
                                 Menu("Translate", systemImage: "translate") { languageMenu }
@@ -391,6 +425,24 @@ private struct OpenReader: View {
                 .padding(.bottom, insets.bottom + 6)
         }
         .padding(.horizontal, ReaderDockLayout.margin)
+    }
+
+    private func threadMenu(_ doc: DocumentView) -> some View {
+        Menu("Thread", systemImage: "bubble.left.and.bubble.right") {
+            let opCount = doc.blocks.reduce(0) { count, block in
+                if case let .commentHeader(_, isOp, _, _, _) = block.kind, isOp { return count + 1 }
+                return count
+            }
+            if opCount > 0 {
+                Toggle("OP Only (\(opCount))", isOn: $session.thread.opOnly)
+            }
+            Button("Collapse All Replies") { session.thread.collapse(doc.blocks, nestedOnly: false) }
+            if doc.blocks.contains(where: { $0.commentDepth > 1 }) {
+                Button("Collapse Nested Replies") { session.thread.collapse(doc.blocks, nestedOnly: true) }
+            }
+            Button("Expand All Replies") { session.thread.collapsed.removeAll() }
+                .disabled(session.thread.collapsed.isEmpty)
+        }
     }
 
     private func switchVersion() {
@@ -515,6 +567,30 @@ private struct OpenReader: View {
             .padding(.horizontal, 20)
             .padding(.top, 22)
             switch panel {
+            case .tags:
+                ReaderTags(engine: store.engine, itemID: input.item.id, changed: store.changed)
+            case .code:
+                if let id = session.codeMenu, let block = session.document?.blocks.first(where: { $0.id == id }),
+                   case let .code(language, text, _) = block.kind {
+                    List {
+                        Button("Copy Code", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = text
+                            sheet = nil
+                        }
+                        Button("Automatic") {
+                            sheet = nil
+                            Task { await session.setLanguage(nil, for: id) }
+                        }
+                        ForEach(session.engine.highlightLanguages(), id: \.self) { choice in
+                            Button {
+                                sheet = nil
+                                Task { await session.setLanguage(choice, for: id) }
+                            } label: {
+                                HStack { Text(choice); Spacer(); if choice == language { Image(systemName: "checkmark") } }
+                            }
+                        }
+                    }.listStyle(.plain)
+                }
             case .contents:
                 contents
             case .summary:

@@ -569,7 +569,7 @@ extension MobileTests {
 }
 
 extension MobileTests {
-    private final class ReaderEngine: EddyEngine, @unchecked Sendable {
+    private class ReaderEngine: EddyEngine, @unchecked Sendable {
         var settings: AiSettingsView?
         var keyed = false
         var cached = false
@@ -596,7 +596,8 @@ extension MobileTests {
                                                                      kind: .paragraph(runs: []))],
                          pages: [])
         }
-        override func resumePoint(itemId: String) throws -> ResumePointView? { nil }
+        var resume: ResumePointView?
+        override func resumePoint(itemId: String) throws -> ResumePointView? { resume }
         override func hasFeedContent(itemId: String) throws -> Bool { !linkOnly && !missing }
         override func fullTextOnOpen(itemId: String) throws -> Bool { fetchFullText }
         override func applyReaderRules(itemId: String, shown: String?) async throws -> RulesOnOpenView {
@@ -642,6 +643,254 @@ extension MobileTests {
         override func summarize(itemId: String, force: Bool) async throws -> SummaryView {
             if force { throw URLError(.notConnectedToInternet) }
             return SummaryView(tldr: "New summary", points: ["One"], cached: false)
+        }
+    }
+
+    private final class RotationEngine: ReaderEngine, @unchecked Sendable {
+        let translationGate = AsyncStream<Void>.makeStream()
+        var requests = 0
+        var cancellations = 0
+
+        override func setSyncListener(listener: SyncListener?) {}
+        override func item(id: String) throws -> ItemView? { nil }
+        override func items(query: ItemQueryView) throws -> [ItemView] { [] }
+        override func overview() throws -> OverviewView { throw URLError(.notConnectedToInternet) }
+        override func image(url: String, page: String?) async throws -> ImageData { throw URLError(.notConnectedToInternet) }
+        override func setTranslationFocus(itemId: String, blockId: String) {}
+        override func translatedRuns(text: String) -> [RunView] {
+            [RunView(text: text, style: 0, link: nil, math: false, image: nil)]
+        }
+        override func recordProgress(itemId: String, blockId: String, offset: UInt32,
+                                     atEnd: Bool, force: Bool) throws -> Double? { nil }
+
+        override func document(itemId: String) async throws -> DocumentView? {
+            let blocks = (0..<60).map { i in
+                let run = RunView(text: "Paragraph \(i) " + String(repeating: "reading ", count: 15),
+                                  style: 0, link: nil, math: false, image: nil)
+                return BlockView(id: i == 0 ? "first" : "b\(i)", quoteDepth: 0, commentDepth: 0,
+                                 kind: .paragraph(runs: [run]))
+            }
+            return DocumentView(contentHash: "v1", origin: .feed, format: .article,
+                                sourceUrl: nil, blocks: blocks, pages: [])
+        }
+
+        override func cancelTranslation(itemId: String) { cancellations += 1 }
+        override func translate(itemId: String, force: Bool, listener: TranslationListener?) async throws -> TranslationView {
+            requests += 1
+            listener?.onBatch(segments: ["first": "Partial"])
+            for await _ in translationGate.stream {}
+            return try await super.translate(itemId: itemId, force: force, listener: listener)
+        }
+    }
+
+    @MainActor
+    func testReaderRotationKeepsTranslationAndPosition() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.settings = aiDefaults
+        engine.keyed = true
+        defer { engine.translationGate.continuation.finish() }
+        let reading = MobileReading(item: readerItem, contents: [readerItem])
+        let host = UIHostingController(rootView: MobilePanes(initialReading: reading).environment(MobileModel(engine: engine)))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.isHidden = false
+        defer { window.isHidden = true }
+        parent.addChild(host)
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+
+        func article(in view: UIView) -> ArticleTextView.ReaderTextView? {
+            if let text = view as? ArticleTextView.ReaderTextView { return text }
+            for child in view.subviews {
+                if let found = article(in: child) { return found }
+            }
+            return nil
+        }
+        func resize(_ width: CGFloat, _ height: CGFloat) async throws {
+            host.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        try await resize(390, 844)
+        for _ in 0..<100 where article(in: host.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let text = try XCTUnwrap(article(in: host.view))
+        let coordinator = try XCTUnwrap(text.delegate as? ArticleTextView.Coordinator)
+        let session = coordinator.owner.session
+        session.choose(.bilingual)
+        for _ in 0..<100 where !text.text.contains("Partial") { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(text.text.contains("Partial"))
+        text.setContentOffset(CGPoint(x: 0, y: 1800), animated: false)
+        let anchor = try XCTUnwrap(coordinator.position())
+        // Cross both pane boundaries and reflow within the compact tier.
+        let sizes: [(CGFloat, CGFloat)] = [(844, 390), (390, 844), (568, 320), (699, 900),
+                                           (700, 900), (820, 1180), (1180, 820), (820, 1180)]
+        for (w, h) in sizes {
+            try await resize(w, h)
+            let current = try XCTUnwrap(article(in: host.view))
+            XCTAssertTrue(current === text)
+            XCTAssertTrue(current.text.contains("Partial"))
+            XCTAssertTrue(current.text.contains("Paragraph 0 "))
+            XCTAssertEqual(coordinator.position()?.block, anchor.block, "width \(w)")
+        }
+        engine.translationGate.continuation.finish()
+        for _ in 0..<100 where session.translating { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(session.translating)
+        XCTAssertEqual(engine.requests, 1)
+        XCTAssertEqual(engine.cancellations, 0)
+        session.choose(.translation)
+        try await resize(390, 844)
+        let current = try XCTUnwrap(article(in: host.view))
+        XCTAssertTrue(current.text.contains("New"))
+        let rendered = try XCTUnwrap(coordinator.article)
+        let location = (rendered.text.string as NSString).range(of: "New").location + 1
+        let target = try XCTUnwrap(rendered.anchor(at: location))
+        XCTAssertEqual(target.offset, 0)
+        XCTAssertEqual(target.translationOffset, 1)
+        XCTAssertEqual(rendered.location(of: target), location)
+        XCTAssertFalse(current.text.contains("Paragraph 0 "))
+    }
+
+    @MainActor
+    func testSelectionIsSearchableAndFilterableByTag() async throws {
+        let id = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let platform = KeychainPlatform(service: "dev.eddy.MobileTests.\(id)")
+        defer {
+            platform.secretClear()
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let engine = try EddyEngine(dataDir: dir.path, platform: platform, defaultCacheLimit: 64 * 1024 * 1024)
+        let note = try await engine.saveSelection(body: "Lighthouse observation\n\nLight over the water.",
+                                                  sourceUrl: "https://example.invalid/forum")
+        let results = try await engine.searchAll(query: "lighthouse", limit: 20)
+        XCTAssertTrue(results.contains { $0.item.id == note.id })
+        let tag = try engine.createTag(name: "Field")
+        try engine.setItemTag(itemId: note.id, tagId: tag, on: true)
+        let query = ItemQueryView(filter: .tag(id: tag), unreadOnly: false, keep: [], limit: 20, offset: 0)
+        XCTAssertEqual(try engine.items(query: query).map(\.id), [note.id])
+        try engine.renameTag(tagId: tag, name: "Observations")
+        XCTAssertEqual(try engine.itemTags(itemId: note.id).tags.first?.name, "Observations")
+        try engine.setItemTag(itemId: note.id, tagId: tag, on: false)
+        XCTAssertTrue(try engine.items(query: query).isEmpty)
+    }
+
+    @MainActor
+    func testReturnFromRemoteResumeUsesOnlyLocalSourceOffset() async {
+        let engine = RotationEngine(noHandle: .init())
+        engine.resume = ResumePointView(blockId: "b40", offset: 7, page: nil, progression: 0.7, updatedAt: 1,
+                                        device: "Another device", fromOtherDevice: true, localBlockId: "b2", localOffset: 3)
+        let session = makeReader(engine)
+        await session.open()
+        XCTAssertTrue(session.resumedRemotely)
+        XCTAssertEqual(session.textTarget?.block, "b40")
+        session.thread = ThreadViewOptions(opOnly: true, collapsed: ["b2"])
+        session.returnToLocalPosition()
+        XCTAssertEqual(session.thread, ThreadViewOptions())
+        XCTAssertFalse(session.resumedRemotely)
+        XCTAssertEqual(session.textTarget?.block, "b2")
+        XCTAssertEqual(session.textTarget?.offset, 3)
+        session.flush()
+    }
+
+    @MainActor
+    func testThreadFilterKeepsUnrelatedOPBranchAndAnchors() throws {
+        func header(_ n: Int, _ depth: UInt8, _ op: Bool) -> BlockView {
+            BlockView(id: "h\(n)", quoteDepth: 0, commentDepth: depth,
+                      kind: .commentHeader(author: op ? "OP" : "", isOp: op, floor: "#\(n)", time: "21:05", score: nil))
+        }
+        func body(_ n: Int, _ depth: UInt8) -> BlockView {
+            BlockView(id: "p\(n)", quoteDepth: n == 2 ? 1 : 0, commentDepth: depth, kind: .paragraph(runs: [
+                RunView(text: "Reply \(n)", style: 0, link: nil, math: false, image: nil)
+            ]))
+        }
+        let blocks = [body(0, 0), header(1, 1, true), body(1, 1), header(2, 2, false), body(2, 2),
+                      header(3, 1, false), body(3, 1), header(4, 2, true), body(4, 2)]
+        var options = ThreadViewOptions()
+        options.toggle("h1")
+        let folded = options.project(blocks)
+        XCTAssertEqual(folded.entries[1].hiddenReplies, 1)
+        XCTAssertEqual(folded.fallback["p2"], "h1")
+        options.opOnly = true
+        let combined = options.project(blocks)
+        var all = ThreadViewOptions()
+        all.collapse(blocks, nestedOnly: false)
+        XCTAssertEqual(all.collapsed, ["h1", "h3"])
+        all.opOnly = true
+        all.collapse(blocks, nestedOnly: false)
+        XCTAssertEqual(all.collapsed, ["h1", "h4"])
+        XCTAssertEqual(combined.entries.map(\.block.id), ["p0", "h1", "h4", "p4"])
+        XCTAssertEqual(combined.entries[1].hiddenReplies, 0)
+        options = ThreadViewOptions()
+        options.collapse(blocks, nestedOnly: true)
+        XCTAssertEqual(options.project(blocks).entries.map(\.block.id), ["p0", "h1", "p1", "h2", "h3", "p3", "h4"])
+        let engine = RotationEngine(noHandle: .init())
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        let doc = DocumentView(contentHash: "f", origin: .feed, format: .article, sourceUrl: nil, blocks: blocks, pages: [])
+        let article = MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: nil,
+                                           illustrations: MobileImageCache()).build(doc)
+        XCTAssertTrue(article.text.string.contains("4 REPLIES"))
+        XCTAssertTrue(article.text.string.contains("Anonymous"))
+        let h = try XCTUnwrap(article.location(of: ReadingTarget(block: "h2")))
+        let p = try XCTUnwrap(article.location(of: ReadingTarget(block: "p2")))
+        XCTAssertEqual(article.anchor(at: h)?.block, "h2")
+        XCTAssertEqual(article.text.attribute(.readerLevel, at: h, effectiveRange: nil) as? Int, 1)
+        XCTAssertEqual(article.text.attribute(.readerQuote, at: p, effectiveRange: nil) as? Int, 1)
+    }
+
+    @MainActor
+    func testFormulaOffsetsAndTranslatedTable() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        let text = RunView(text: "🌊", style: 0, link: nil, math: false, image: nil)
+        let math = RunView(text: "\\frac{a}{b}", style: 0, link: nil, math: true, image: nil)
+        let label = RunView(text: "Frame", style: 0, link: nil, math: false, image: nil)
+        let image = TableImageView(src: "https://example.invalid/pic", alt: "Photo", width: 100, height: 100)
+        let rows = [TableRowView(cells: [TableCellView(header: true, colspan: 2, rowspan: 1, runs: [label], images: [image])])]
+        let blocks = [
+            BlockView(id: "p", quoteDepth: 0, commentDepth: 0, kind: .paragraph(runs: [text, math, label])),
+            BlockView(id: "m", quoteDepth: 0, commentDepth: 0, kind: .math(tex: "L=\\sum_{i=1}^n w_i L_i")),
+            BlockView(id: "t", quoteDepth: 0, commentDepth: 0, kind: .table(rows: rows))
+        ]
+        let doc = DocumentView(contentHash: "f", origin: .feed, format: .article, sourceUrl: nil, blocks: blocks, pages: [])
+        let tr = TranslationView(contentHash: "f", targetLanguage: "zh", segments: ["t#r0c0": "画面"], cached: true, complete: true)
+        for mode in [ReadingLanguage.original, .bilingual, .translation] {
+            let style = MobileTextStyle(typography: ReaderTypography(), language: mode, translationRevision: 0)
+            let article = MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: tr,
+                                               illustrations: MobileImageCache()).build(doc)
+            let pos = try XCTUnwrap(article.location(of: ReadingTarget(block: "p", offset: 3)))
+            XCTAssertEqual(article.anchor(at: pos)?.offset, 3)
+            XCTAssertEqual(article.text.noteText(in: article.blocks[0].range), "🌊$\\frac{a}{b}$Frame")
+            XCTAssertEqual((article.text.string as NSString).substring(with: NSRange(location: pos, length: 5)), "Frame")
+            for index in [pos - 1, article.blocks[1].range.location] {
+                let formula = try XCTUnwrap(article.text.attribute(.attachment, at: index, effectiveRange: nil) as? ReaderFormula)
+                XCTAssertGreaterThan(formula.image?.size.height ?? 0, 0)
+            }
+            let table = try XCTUnwrap(article.text.attribute(.attachment, at: article.blocks[2].range.location, effectiveRange: nil) as? ReaderTable)
+            XCTAssertEqual(table.cells[0].title.string, mode == .original ? "Frame" : mode == .translation ? "画面" : "Frame\n画面")
+            XCTAssertEqual(table.cells[0].images, [image])
+            XCTAssertGreaterThan(table.gridSize.width, 200)
+            if mode == .bilingual {
+                let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+                let window = UIWindow(windowScene: scene)
+                let host = UIViewController()
+                window.rootViewController = host
+                window.isHidden = false
+                defer { window.isHidden = true }
+                let view = ArticleTextView.ReaderTextView(usingTextLayoutManager: true)
+                view.frame = CGRect(x: 0, y: 0, width: 215, height: 650)
+                view.isEditable = false
+                view.attributedText = article.text
+                host.view.addSubview(view)
+                view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(100))
+                let grid = try XCTUnwrap(view.subviews.compactMap { $0 as? UIScrollView }.first { $0.contentSize == table.gridSize })
+                XCTAssertGreaterThan(grid.contentSize.width, grid.bounds.width)
+                let cell = try XCTUnwrap(grid.subviews.first { $0.subviews.contains { $0 is UILabel } })
+                XCTAssertEqual(cell.subviews.compactMap { ($0 as? UILabel)?.text }.first, "Frame\n画面")
+                XCTAssertTrue(cell.subviews.contains { $0 is UIImageView })
+            }
         }
     }
 

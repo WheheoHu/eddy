@@ -209,13 +209,21 @@ export function parseTranslatedRuns(text) {
   return runs;
 }
 
-export function renderRunsHtml(runs) {
+function readerImage(src, alt, pageUrl, cls) {
+  const proxy = escapeAttr(imageProxyUrl(String(src), pageUrl));
+  const original = escapeAttr(sanitizeHref(String(src)) || "");
+  return `<img class="reader-img ${cls}" src="${proxy}" data-orig-src="${original}" alt="${escapeAttr(alt || "")}" loading="lazy" data-utf16-len="1">`;
+}
+
+export function renderRunsHtml(runs, pageUrl = "") {
   if (!Array.isArray(runs) || runs.length === 0) return "";
   let out = "";
   for (const run of runs) {
     if (!run) continue;
     let piece;
-    if (run.math) {
+    if (run.image) {
+      piece = readerImage(run.image, run.text, pageUrl, "inline-image");
+    } else if (run.math) {
       piece = `<span class="math-inline" data-utf16-len="1">${renderMathToHtml(run.text, false)}</span>`;
     } else {
       piece = escapeHtml(run.text);
@@ -257,6 +265,75 @@ function renderTranslationHtml(text) {
   return `<div class="block-translation">${renderRunsHtml(runs)}</div>`;
 }
 
+// Determine subtree boundaries on the source sequence. Filtering before
+// folding would attach an OP reply to the wrong, still-visible parent.
+export function projectThread(blocks, { opOnly = false, collapsed = new Set() } = {}) {
+  const visible = [];
+  const hidden = new Map();
+  const fallback = new Map();
+  let folded = null;
+  let include = true;
+  let replies = 0;
+  let opReplies = 0;
+  let nested = false;
+  for (const block of blocks) {
+    if (!block?.kind) continue;
+    const depth = block.comment_depth || 0;
+    let fold = false;
+    if (!depth) {
+      folded = null;
+      include = true;
+    } else if (block.kind.type === "comment_header") {
+      replies++;
+      if (block.kind.is_op) opReplies++;
+      if (depth > 1) nested = true;
+      if (folded && depth <= folded.comment_depth) folded = null;
+      include = !opOnly || block.kind.is_op;
+      if (folded) {
+        if (include) hidden.set(folded.id, hidden.get(folded.id) + 1);
+        include = false;
+      } else if (include && collapsed.has(block.id)) {
+        folded = block;
+        hidden.set(block.id, 0);
+        fold = true;
+      }
+    }
+    if (include) visible.push(block);
+    else if (visible.length) fallback.set(block.id, visible.at(-1).id);
+    if (fold) include = false;
+  }
+  return { visible, hidden, fallback, replies, opReplies, nested, opOnly };
+}
+
+// Folding a whole thread should leave descendants expanded when a
+// branch is reopened. A filtered parent still ends the previous subtree.
+export function collapsedReplies(blocks, opOnly, nestedOnly) {
+  const result = new Set();
+  let depth = 0;
+  for (const block of blocks) {
+    if (!block?.comment_depth) depth = 0;
+    if (block?.kind?.type !== "comment_header") continue;
+    if (depth && block.comment_depth > depth) continue;
+    depth = 0;
+    if ((opOnly && !block.kind.is_op) || block.comment_depth < (nestedOnly ? 2 : 1)) continue;
+    depth = block.comment_depth;
+    result.add(block.id);
+  }
+  return result;
+}
+
+function threadControls(thread) {
+  const { replies, opReplies, nested, opOnly } = thread;
+  const count = opOnly ? opReplies : replies;
+  return `<div class="thread-controls" role="group" aria-label="Thread">
+    <strong>${count} ${opOnly ? "OP " : ""}${count === 1 ? "reply" : "replies"}</strong>
+    ${opReplies ? `<button type="button" data-thread-action="op" aria-pressed="${opOnly}">OP Only (${opReplies})</button>` : ""}
+    <button type="button" data-thread-action="collapse">Collapse All</button>
+    ${nested ? '<button type="button" data-thread-action="nested">Collapse Nested</button>' : ""}
+    <button type="button" data-thread-action="expand">Expand All</button>
+  </div>`;
+}
+
 export function renderBlocksHtml(blocks, options = {}) {
   if (!Array.isArray(blocks) || blocks.length === 0) return "";
   const readingMode =
@@ -265,23 +342,45 @@ export function renderBlocksHtml(blocks, options = {}) {
   const segs = options.segments || {};
   let out = "";
 
-  for (const block of blocks) {
-    if (!block || !block.kind) continue;
+  const thread = options.projection || projectThread(blocks, options.thread);
+  let started = false;
+  for (const block of thread.visible) {
+    if (!started && block.comment_depth > 0) {
+      out += threadControls(thread);
+      started = true;
+    }
     const idAttr = escapeAttr(block.id || "");
     const quoteDepth = Math.min(4, Number(block.quote_depth) || 0);
-    const qAttr = quoteDepth > 0 ? ` data-quote-depth="${quoteDepth}"` : "";
+    const depth = Math.max(0, Math.min(6, Number(block.comment_depth) || 0));
+    const qAttr = (quoteDepth > 0 ? ` data-quote-depth="${quoteDepth}"` : "") +
+      (depth ? ` data-comment-depth="${depth}"` : "");
     const kind = block.kind;
     const tr = showTr && segs[block.id] ? renderTranslationHtml(segs[block.id]) : "";
     const trCls = tr ? " has-translation" : "";
 
     switch (kind.type) {
+      case "comment_header": {
+        const count = thread.hidden.get(block.id);
+        const expanded = count === undefined;
+        const meta = [kind.time, kind.score].filter(Boolean).map(escapeHtml).join(" · ");
+        const hidden = count ? `<span>${count} ${count === 1 ? "reply" : "replies"} hidden</span>` : "";
+        out += `<div class="doc-block reply-header" data-block-id="${idAttr}"${qAttr}>
+          <button type="button" class="reply-toggle block-content" aria-expanded="${expanded}">
+            <span aria-hidden="true">${expanded ? "▾" : "▸"}</span>
+            ${kind.floor ? `<span>${escapeHtml(kind.floor)}</span>` : ""}
+            <strong>${escapeHtml(kind.author || "Anonymous")}</strong>
+            ${kind.is_op ? '<span class="op-badge">OP</span>' : ""}
+            ${meta ? `<span>${meta}</span>` : ""}${hidden}
+          </button></div>`;
+        break;
+      }
       case "heading": {
         const lvl = Math.min(6, Math.max(2, (Number(kind.level) || 2) + 1));
-        out += `<div class="doc-block doc-heading${trCls}" data-block-id="${idAttr}"${qAttr}><h${lvl} class="block-content">${renderRunsHtml(kind.runs)}</h${lvl}>${tr}</div>`;
+        out += `<div class="doc-block doc-heading${trCls}" data-block-id="${idAttr}"${qAttr}><h${lvl} class="block-content">${renderRunsHtml(kind.runs, options.pageUrl)}</h${lvl}>${tr}</div>`;
         break;
       }
       case "paragraph": {
-        out += `<div class="doc-block doc-paragraph${trCls}" data-block-id="${idAttr}"${qAttr}><p class="block-content">${renderRunsHtml(kind.runs)}</p>${tr}</div>`;
+        out += `<div class="doc-block doc-paragraph${trCls}" data-block-id="${idAttr}"${qAttr}><p class="block-content">${renderRunsHtml(kind.runs, options.pageUrl)}</p>${tr}</div>`;
         break;
       }
       case "list_item": {
@@ -291,7 +390,7 @@ export function renderBlocksHtml(blocks, options = {}) {
             ? `${Number(kind.index) || 1}.`
             : "\u2022"
           : "";
-        out += `<div class="doc-block doc-list-item${trCls}" data-block-id="${idAttr}" data-list-depth="${depth}"${qAttr}><span class="list-marker" aria-hidden="true">${escapeHtml(marker)}</span><div class="list-body"><div class="block-content">${renderRunsHtml(kind.runs)}</div>${tr}</div></div>`;
+        out += `<div class="doc-block doc-list-item${trCls}" data-block-id="${idAttr}" data-list-depth="${depth}"${qAttr}><span class="list-marker" aria-hidden="true">${escapeHtml(marker)}</span><div class="list-body"><div class="block-content">${renderRunsHtml(kind.runs, options.pageUrl)}</div>${tr}</div></div>`;
         break;
       }
       case "code": {
@@ -313,7 +412,7 @@ export function renderBlocksHtml(blocks, options = {}) {
           kind.width && kind.height
             ? ` width="${Number(kind.width)}" height="${Number(kind.height)}"`
             : "";
-        const capRuns = renderRunsHtml(kind.caption);
+        const capRuns = renderRunsHtml(kind.caption, options.pageUrl);
         const capTr = showTr && segs[`${block.id}#caption`]
           ? renderTranslationHtml(segs[`${block.id}#caption`])
           : "";
@@ -343,11 +442,13 @@ export function renderBlocksHtml(blocks, options = {}) {
             const cellTr = showTr && segs[`${block.id}#r${r}c${c}`]
               ? renderTranslationHtml(segs[`${block.id}#r${r}c${c}`])
               : "";
-            const cellRuns = renderRunsHtml(cell.runs);
+            const images = (cell.images || []).filter(img => img.src)
+              .map(img => readerImage(img.src, img.alt, options.pageUrl, "cell-image")).join("");
+            const cellRuns = renderRunsHtml(cell.runs, options.pageUrl);
             if (cellTr && readingMode === "translation") {
-              cellsHtml += `<${tag}${cs}${rs} class="has-translation"><span class="cell-original">${cellRuns}</span>${cellTr}</${tag}>`;
+              cellsHtml += `<${tag}${cs}${rs} class="has-translation">${images}<span class="cell-original">${cellRuns}</span>${cellTr}</${tag}>`;
             } else {
-              cellsHtml += `<${tag}${cs}${rs}>${cellRuns}${cellTr}</${tag}>`;
+              cellsHtml += `<${tag}${cs}${rs}>${images}${cellRuns}${cellTr}</${tag}>`;
             }
           }
           rowsHtml += `<tr>${cellsHtml}</tr>`;
@@ -390,6 +491,7 @@ export function renderBlocksHtml(blocks, options = {}) {
  * a rendered `.doc-block`, matching `eddy_model::Block::layout_text()`.
  */
 export function utf16OffsetFromDomPoint(blockEl, targetNode, targetOffset) {
+  if ((targetNode?.nodeType === 1 ? targetNode : targetNode?.parentElement)?.closest?.(".block-translation")) return 0;
   const root = blockEl.querySelector(".block-content") || blockEl;
   let acc = 0;
   let found = false;
@@ -443,6 +545,7 @@ export function domPointFromUtf16Offset(blockEl, targetUtf16) {
   const root = blockEl.querySelector(".block-content") || blockEl;
   let remaining = Math.max(0, Number(targetUtf16) || 0);
   let match = null;
+  let tail = null;
 
   function walk(node) {
     if (match) return;
@@ -451,11 +554,12 @@ export function domPointFromUtf16Offset(blockEl, targetUtf16) {
       const atomicLen = node.getAttribute?.("data-utf16-len");
       if (atomicLen !== null && atomicLen !== undefined) {
         const n = Number(atomicLen) || 1;
-        if (remaining <= n) {
+        if (remaining < n) {
           match = { node, offset: 0, element: node };
           return;
         }
         remaining -= n;
+        tail = { node, offset: 0, element: node };
         return;
       }
       for (let i = 0; i < node.childNodes.length; i++) {
@@ -466,14 +570,17 @@ export function domPointFromUtf16Offset(blockEl, targetUtf16) {
     }
     if (node.nodeType === 3) {
       const len = (node.nodeValue || "").length;
-      if (remaining <= len) {
+      if (remaining < len) {
         match = { node, offset: remaining, element: null };
         return;
       }
       remaining -= len;
+      tail = { node, offset: len, element: null };
     }
   }
 
   walk(root);
-  return match;
+  // At a boundary prefer the following run, but the end of the last
+  // text node still has a valid caret position.
+  return match || (remaining === 0 ? tail : null);
 }

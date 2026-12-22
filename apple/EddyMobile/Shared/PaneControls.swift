@@ -76,6 +76,8 @@ struct PaneColumnBars: ViewModifier {
     let visible: Bool
     var isList = false
     var onSidebar: (() -> Void)?
+    var searching = false
+    var toggleSearch: (() -> Void)?
 
     func body(content: Content) -> some View {
         content
@@ -92,6 +94,11 @@ struct PaneColumnBars: ViewModifier {
                         .minimumScaleFactor(0.7)
                         .accessibilityAddTraits(.isHeader)
                         .frame(maxWidth: .infinity, minHeight: isList ? 46 : 40, alignment: .leading)
+                    if let toggleSearch {
+                        Button(searching ? "Close Search" : "Search", systemImage: searching ? "xmark" : "magnifyingglass", action: toggleSearch)
+                            .labelStyle(.iconOnly)
+                            .paneButton(scale: 0.92)
+                    }
                 }
                 .padding(.leading, onSidebar == nil ? 20 : 12)
                 .padding(.trailing, 16)
@@ -180,6 +187,7 @@ struct ReadConfirmation: View {
 /// zoomed PDF panning stay with their own recognizers.
 struct PaneSwipe: UIGestureRecognizerRepresentable {
     var leftEdgeOnly = false
+    var enabled = true
     let update: (CGFloat) -> Void
     let finish: (_ distance: CGFloat, _ commit: Bool) -> Void
 
@@ -198,6 +206,10 @@ struct PaneSwipe: UIGestureRecognizerRepresentable {
         pan.maximumNumberOfTouches = 1
         pan.delegate = context.coordinator
         return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        pan.isEnabled = enabled
     }
 
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {

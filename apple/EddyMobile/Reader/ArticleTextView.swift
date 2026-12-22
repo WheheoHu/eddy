@@ -47,7 +47,9 @@ struct ArticleTextView: UIViewRepresentable {
     let document: DocumentView
     let style: MobileTextStyle
     let target: ReadingTarget?
+    var findRequest = 0
     let visible: Bool
+    let width: CGFloat
     let insets: UIEdgeInsets
     let previous: ItemView?
     let next: ItemView?
@@ -65,11 +67,13 @@ struct ArticleTextView: UIViewRepresentable {
         var afterLayout: (() -> Void)?
         var onResize: (() -> Void)?
         private var lastLimit: CGFloat?
+        private lazy var tables = VisibleTables()
 
         override func layoutSubviews() {
             super.layoutSubviews()
             guard window != nil, bounds.width > 0,
                   bounds.height > 80, contentSize.height > 0 else { return }
+            tables.update(in: self, manager: textLayoutManager, origin: CGPoint(x: textContainerInset.left, y: textContainerInset.top))
             let limit = max(0, contentSize.height - bounds.height)
             defer { lastLimit = limit }
             if let afterLayout {
@@ -94,6 +98,8 @@ struct ArticleTextView: UIViewRepresentable {
         }
         let coordinator = context.coordinator
         view.delegate = coordinator
+        view.isFindInteractionEnabled = true
+        view.textLayoutManager?.delegate = coordinator
         let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tap(_:)))
         tap.cancelsTouchesInView = false
         tap.delegate = coordinator
@@ -113,11 +119,14 @@ struct ArticleTextView: UIViewRepresentable {
             text.linkTextAttributes = [.foregroundColor: style.palette.accent, .underlineStyle: NSUnderlineStyle.single.rawValue]
             text.tintColor = style.palette.accent
         }
+        if old.findRequest != findRequest {
+            text.findInteraction?.presentFindNavigator(showingReplace: false)
+        }
         let rebuild = coordinator.article == nil || old.document.contentHash != document.contentHash || old.style != style
         let jump = coordinator.lastTarget != target?.token
-        let resize = text.textContainerInset != insets
+        let resize = old.width != width || text.textContainerInset != insets
         guard rebuild || jump || resize else { return }
-        let anchor = jump ? target : coordinator.position()
+        let anchor = jump ? target : coordinator.pendingAnchor ?? coordinator.position()
         coordinator.lastTarget = target?.token
         if resize { text.textContainerInset = insets }
         if rebuild {
@@ -129,11 +138,11 @@ struct ArticleTextView: UIViewRepresentable {
                 text.attributedText = article.text
             }
         }
-        coordinator.restore(anchor, userJump: jump && !rebuild)
+        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: old.width != width)
     }
 
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, NSTextLayoutManagerDelegate {
         weak var textView: ReaderTextView?
         var owner: ArticleTextView
         var article: ReaderArticle?
@@ -142,11 +151,38 @@ struct ArticleTextView: UIViewRepresentable {
         var lastTarget: UUID?
         private var layoutRevision = 0
         private var positioning = false
+        private(set) var pendingAnchor: ReadingTarget?
         private var tapStart = CGPoint.zero
         private var travel = ReadingTravel()
         private var lastY: CGFloat = 0
 
         init(_ owner: ArticleTextView) { self.owner = owner }
+
+        nonisolated func textLayoutManager(_ manager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation,
+                                           in element: NSTextElement) -> NSTextLayoutFragment {
+            if let p = element as? NSTextParagraph, p.attributedString.length > 0 {
+                let attrs = p.attributedString.attributes(at: 0, effectiveRange: nil)
+                if attrs[.readerLevel] != nil || attrs[.readerQuote] != nil || attrs[.readerDivider] != nil {
+                    let fragment = ReplyFragment(textElement: element, range: element.elementRange)
+                    fragment.level = attrs[.readerLevel] as? Int ?? 0
+                    fragment.quotes = attrs[.readerQuote] as? Int ?? 0
+                    fragment.divider = attrs[.readerDivider] != nil
+                    fragment.color = attrs[.foregroundColor] as? UIColor
+                    return fragment
+                }
+            }
+            return NSTextLayoutFragment(textElement: element, range: element.elementRange)
+        }
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard range.length > 0 else { return nil }
+            let text = textView.textStorage.noteText(in: range)
+            let save = UIAction(title: "Save Selection as Note", image: UIImage(systemName: "note.text.badge.plus")) { [weak self] _ in
+                guard let session = self?.owner.session else { return }
+                Task { await session.saveSelection(text) }
+            }
+            return UIMenu(children: suggestedActions + [save])
+        }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             tapStart = touch.location(in: nil)
@@ -161,6 +197,24 @@ struct ArticleTextView: UIViewRepresentable {
             guard let view = textView, owner.visible, view.selectedRange.length == 0 else { return }
             let end = tap.location(in: nil)
             guard hypot(end.x - tapStart.x, end.y - tapStart.y) < 12 else { return }
+            if let manager = view.textLayoutManager {
+                let point = tap.location(in: view)
+                let local = CGPoint(x: point.x - view.textContainerInset.left, y: point.y - view.textContainerInset.top)
+                if let frag = manager.textLayoutFragment(for: local), frag.layoutFragmentFrame.contains(local) {
+                    let start = manager.offset(from: manager.documentRange.location, to: frag.rangeInElement.location)
+                    if start >= 0, start < view.textStorage.length {
+                        let attrs = view.textStorage.attributes(at: start, effectiveRange: nil)
+                        if let id = attrs[.readerReply] as? String {
+                            owner.session.thread.toggle(id)
+                            return
+                        }
+                        if let id = attrs[.readerCode] as? String {
+                            owner.session.codeMenu = id
+                            return
+                        }
+                    }
+                }
+            }
             if let p = view.closestPosition(to: tap.location(in: view)) {
                 let index = view.offset(from: view.beginningOfDocument, to: p)
                 if index >= 0, index < view.textStorage.length,
@@ -187,8 +241,9 @@ struct ArticleTextView: UIViewRepresentable {
             return article.anchor(at: start + (line?.characterRange.location ?? 0))
         }
 
-        func restore(_ target: ReadingTarget?, userJump: Bool) {
+        func restore(_ target: ReadingTarget?, userJump: Bool, reflow: Bool) {
             positioning = true
+            pendingAnchor = target
             layoutRevision += 1
             let revision = layoutRevision
             textView?.afterLayout = { [weak self] in
@@ -196,17 +251,38 @@ struct ArticleTextView: UIViewRepresentable {
                 view.layoutIfNeeded()
                 if let target, let location = self.article?.location(of: target) {
                     self.scroll(view, to: location)
+                    // TextKit can adjust estimated fragment heights again after
+                    // a width change. Verify once after the new viewport settles.
+                    if reflow, self.position()?.block != target.block {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.layoutRevision == revision else { return }
+                            view.layoutIfNeeded()
+                            if !view.isDragging, !view.isDecelerating, self.position()?.block != target.block {
+                                if let manager = view.textLayoutManager {
+                                    manager.invalidateLayout(for: manager.documentRange)
+                                }
+                                self.scroll(view, to: location)
+                            }
+                            self.didPosition(view, target: target, userJump: userJump)
+                        }
+                        return
+                    }
                 } else {
                     view.setContentOffset(.zero, animated: false)
                 }
-                self.positioning = false
-                self.measure()
-                if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
-                    self.report(view)
-                }
-                self.owner.onPositioned(view)
+                self.didPosition(view, target: target, userJump: userJump)
             }
             textView?.setNeedsLayout()
+        }
+
+        private func didPosition(_ view: UITextView, target: ReadingTarget?, userJump: Bool) {
+            pendingAnchor = nil
+            positioning = false
+            measure()
+            if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
+                report(view)
+            }
+            owner.onPositioned(view)
         }
 
         private func scroll(_ view: UITextView, to offset: Int) {
@@ -214,6 +290,7 @@ struct ArticleTextView: UIViewRepresentable {
                   let location = manager.location(manager.documentRange.location, offsetBy: offset) else { return }
             if let prefix = NSTextRange(location: manager.documentRange.location, end: location) {
                 manager.ensureLayout(for: prefix)
+                view.layoutIfNeeded()
             }
             guard let fragment = manager.textLayoutFragment(for: location) else {
                 view.scrollRangeToVisible(NSRange(location: offset, length: 1))
@@ -275,5 +352,46 @@ struct ArticleTextView: UIViewRepresentable {
                   id == (pull.next ? owner.next : owner.previous)?.id else { return }
             owner.navigate(id)
         }
+    }
+}
+
+extension NSAttributedString.Key {
+    static let readerLevel = Self("eddy.readerLevel")
+    static let readerQuote = Self("eddy.readerQuote")
+    static let readerDivider = Self("eddy.readerDivider")
+    static let readerReply = Self("eddy.readerReply")
+    static let readerCode = Self("eddy.readerCode")
+}
+
+private final class ReplyFragment: NSTextLayoutFragment {
+    var level = 0
+    var quotes = 0
+    var divider = false
+    var color: UIColor?
+
+    override var renderingSurfaceBounds: CGRect {
+        let width = textLayoutManager?.textContainer?.size.width ?? layoutFragmentFrame.width
+        return super.renderingSurfaceBounds.union(CGRect(x: -layoutFragmentFrame.minX, y: 0,
+            width: width, height: layoutFragmentFrame.height))
+    }
+
+    override func draw(at point: CGPoint, in context: CGContext) {
+        context.saveGState()
+        let ink = color ?? .label
+        context.setFillColor(ink.withAlphaComponent(0.22).cgColor)
+        let frame = layoutFragmentFrame
+        let left = point.x - frame.minX
+        if divider {
+            context.fill(CGRect(x: left, y: point.y + 2, width: textLayoutManager?.textContainer?.size.width ?? frame.width, height: 1))
+        }
+        for i in 0..<level {
+            context.fill(CGRect(x: left + CGFloat(i * 12 + 1), y: point.y, width: 1, height: frame.height))
+        }
+        context.setFillColor(ink.withAlphaComponent(0.65).cgColor)
+        for i in 0..<quotes {
+            context.fill(CGRect(x: left + CGFloat((level + i) * 12 + 1), y: point.y, width: 3, height: frame.height))
+        }
+        context.restoreGState()
+        super.draw(at: point, in: context)
     }
 }

@@ -6,6 +6,7 @@ struct MobileTextStyle: Equatable {
     let language: ReadingLanguage
     let translationRevision: Int
     var palette: ReaderPalette = .standard
+    var thread = ThreadViewOptions()
 }
 
 /// Locations refer to the original block in UTF-16. Rendered list markers,
@@ -14,10 +15,12 @@ struct ReaderArticle {
     struct Block {
         let id: String
         let range: NSRange
+        var translated: NSRange?
     }
 
     let text: NSAttributedString
     let blocks: [Block]
+    var fallback: [String: String] = [:]
 
     func anchor(at location: Int) -> ReadingTarget? {
         var lo = 0
@@ -28,11 +31,20 @@ struct ReaderArticle {
         }
         guard lo > 0 else { return nil }
         let block = blocks[lo - 1]
+        if let t = block.translated, NSLocationInRange(location, t) {
+            return ReadingTarget(block: block.id, translationOffset: location - t.location)
+        }
         return ReadingTarget(block: block.id, offset: min(location - block.range.location, block.range.length))
     }
 
     func location(of target: ReadingTarget) -> Int? {
-        guard let range = blocks.first(where: { $0.id == target.block })?.range else { return nil }
+        let id = fallback[target.block] ?? target.block
+        guard let block = blocks.first(where: { $0.id == id }) else { return nil }
+        let range = block.range
+        if id != target.block { return range.location }
+        if let translationOffset = target.translationOffset, let t = block.translated {
+            return t.location + min(translationOffset, max(0, t.length - 1))
+        }
         return range.location + min(max(0, target.offset), max(0, range.length - 1))
     }
 }
@@ -69,28 +81,47 @@ struct MobileArticleBuilder {
         }
 
         var ranges: [ReaderArticle.Block] = []
-        for block in doc.blocks {
+        let projection = style.thread.project(doc.blocks)
+        var started = false
+        for entry in projection.entries {
+            let block = entry.block
+            let first = !started && block.commentDepth > 0
+            if first {
+                started = true
+                let op = style.thread.opOnly
+                let count = op ? projection.opReplies : projection.replies
+                let noun = count == 1 ? "REPLY" : "REPLIES"
+                line("\(count) " + (op ? "OP " : "") + noun, .systemFont(ofSize: 12, weight: .bold), palette.muted)
+            }
             let start = output.length
             let paragraph = style.typography.paragraph()
-            let inset = CGFloat(min(5, Int(block.quoteDepth) + Int(block.commentDepth))) * 12
+            let level = min(5, max(0, Int(block.commentDepth) - 1))
+            let quotes = min(3, Int(block.quoteDepth))
+            let inset = CGFloat(level + quotes) * 12
             paragraph.firstLineHeadIndent = inset
             paragraph.headIndent = inset
             var range: NSRange?
+            var translated: NSRange?
             switch block.kind {
             case let .heading(level, runs):
                 let scale = level <= 1 ? 1.38 : (level == 2 ? 1.23 : 1.1)
                 paragraph.paragraphSpacingBefore = size * 0.75
                 paragraph.lineHeightMultiple = 1.14
-                range = prose(block.id, runs, style.typography.font(size: size * scale, bold: true), paragraph)
+                (range, translated) = prose(block.id, runs, style.typography.font(size: size * scale, bold: true), paragraph)
             case let .paragraph(runs):
-                range = prose(block.id, runs, bodyFont, paragraph, muted: block.quoteDepth > 0)
+                (range, translated) = prose(block.id, runs, bodyFont, paragraph, muted: block.quoteDepth > 0)
             case let .listItem(ordered, depth, index, marker, runs):
                 paragraph.paragraphSpacing *= 0.5
                 paragraph.headIndent += CGFloat(min(depth, 5)) * 14 + 22
                 paragraph.firstLineHeadIndent = paragraph.headIndent - (marker ? 22 : 0)
                 if marker { append(ordered ? "\(index). " : "•  ", bodyFont, paragraph, palette.secondary) }
-                range = prose(block.id, runs, bodyFont, paragraph)
-            case let .code(_, text, highlights):
+                (range, translated) = prose(block.id, runs, bodyFont, paragraph)
+            case let .code(language, text, highlights):
+                let label = language?.uppercased() ?? "CODE"
+                append(label + "  ▾\n", .systemFont(ofSize: 12, weight: .semibold), paragraph, palette.accent)
+                output.addAttribute(.readerCode, value: block.id, range: NSRange(location: start, length: output.length - start))
+                let start = output.length
+                range = NSRange(location: start, length: text.utf16.count)
                 let mono = UIFont.monospacedSystemFont(ofSize: size * 0.84, weight: .regular)
                 append(text, mono, paragraph, palette.ink)
                 output.addAttribute(.backgroundColor, value: palette.codeBackground, range: NSRange(location: start, length: output.length - start))
@@ -107,41 +138,65 @@ struct MobileArticleBuilder {
                 append("\n", mono, paragraph, palette.ink)
             case let .math(tex):
                 paragraph.alignment = .center
-                append(tex + "\n", .monospacedSystemFont(ofSize: size * 0.95, weight: .regular), paragraph, palette.ink)
+                let formula = ReaderFormula(tex, size: size * 1.1, color: palette.ink, display: true)
+                output.append(NSAttributedString(attachment: formula, attributes: [.paragraphStyle: paragraph]))
+                range = NSRange(location: start, length: 1)
+                append("\n", bodyFont, paragraph, palette.ink)
             case let .image(src, alt, width, height, caption):
                 picture(src, label: alt, width: width, height: height, paragraph: paragraph)
+                range = NSRange(location: start, length: 1)
                 if !caption.isEmpty {
                     paragraph.alignment = .center
                     _ = prose(block.id + "#caption", caption, style.typography.font(size: size * 0.82), paragraph, muted: true)
                 }
             case let .table(rows):
-                for row in rows {
-                    let fields = row.cells.map { $0.runs.map(\.text).joined() }
-                    let header = row.cells.contains { $0.header }
-                    line(fields.joined(separator: "   │   "), style.typography.font(size: size * 0.87, bold: header),
-                         header ? palette.ink : palette.secondary, spacing: 6)
-                    for cell in row.cells {
-                        for image in cell.images {
-                            picture(image.src, label: image.alt, width: image.width, height: image.height, paragraph: paragraph)
-                        }
-                    }
+                let displayed = readerRows(rows, id: block.id, translations: translations,
+                                           translationOnly: style.language == .translation,
+                                           parse: { engine.translatedRuns(text: $0) })
+                let table = ReaderTable(rows: displayed, style: style) { [engine, illustrations, page = item.url] url in
+                    await illustrations.image(engine: engine, url: url, page: page, pixels: 800)
                 }
+                paragraph.lineHeightMultiple = 1
+                output.append(NSAttributedString(attachment: table, attributes: [.paragraphStyle: paragraph]))
+                range = NSRange(location: start, length: 1)
+                append("\n", bodyFont, paragraph, palette.ink)
             case let .media(kind, source, poster, title):
                 if let poster { picture(poster, label: title ?? "", paragraph: paragraph) }
                 let label = title ?? (kind == .audio ? "Open audio" : "Open video")
                 append(label + " ↗\n", bodyFont, paragraph, palette.accent, link: source)
-            case .commentHeader:
-                line(block.kind.plainText, .systemFont(ofSize: size * 0.83, weight: .semibold), palette.secondary, spacing: 4)
+            case let .commentHeader(author, op, floor, time, score):
+                paragraph.paragraphSpacingBefore = first ? 0 : (level == 0 ? 18 : 6)
+                paragraph.paragraphSpacing = 5
+                let header = UIFont.systemFont(ofSize: size * 0.84, weight: .semibold)
+                let minor = UIFont.systemFont(ofSize: size * 0.76)
+                let prefix = entry.hiddenReplies == nil ? "▾ " : "▸ "
+                append(prefix + (floor.map { $0 + "  " } ?? ""), minor, paragraph, palette.muted)
+                append(author.isEmpty ? "Anonymous" : author, header, paragraph, op ? palette.accent : palette.ink)
+                if op { append("  OP", .systemFont(ofSize: size * 0.72, weight: .bold), paragraph, palette.accent) }
+                for value in [time, score].compactMap({ $0 }) where !value.isEmpty {
+                    append("  ·  " + value, minor, paragraph, palette.secondary)
+                }
+                if let n = entry.hiddenReplies, n > 0 {
+                    append(n == 1 ? "  ·  1 reply hidden" : "  ·  \(n) replies hidden", minor, paragraph, palette.secondary)
+                }
+                append("\n", minor, paragraph, palette.secondary)
+                let headerRange = NSRange(location: start, length: output.length - start)
+                output.addAttribute(.readerReply, value: block.id, range: headerRange)
+                if !first && level == 0 { output.addAttribute(.readerDivider, value: true, range: headerRange) }
+                range = NSRange(location: start, length: 0)
             case .rule:
                 paragraph.alignment = .center
                 append("·   ·   ·\n", bodyFont, paragraph, palette.muted)
             }
             if output.length > start {
-                ranges.append(.init(id: block.id, range: range ?? NSRange(location: start, length: output.length - start)))
+                let whole = NSRange(location: start, length: output.length - start)
+                if level > 0 { output.addAttribute(.readerLevel, value: level, range: whole) }
+                if quotes > 0 { output.addAttribute(.readerQuote, value: quotes, range: whole) }
+                ranges.append(.init(id: block.id, range: range ?? whole, translated: translated))
             }
         }
         style.typography.typeset(output)
-        return ReaderArticle(text: output, blocks: ranges)
+        return ReaderArticle(text: output, blocks: ranges, fallback: projection.fallback)
     }
 
     private var bodyFont: UIFont { style.typography.font(size: size) }
@@ -185,13 +240,16 @@ struct MobileArticleBuilder {
         output.append(NSAttributedString(string: text, attributes: attrs))
     }
 
-    private func prose(_ key: String, _ runs: [RunView], _ font: UIFont, _ p: NSParagraphStyle, muted: Bool = false) -> NSRange {
+    private func prose(_ key: String, _ runs: [RunView], _ font: UIFont, _ p: NSParagraphStyle, muted: Bool = false) -> (NSRange, NSRange?) {
         let start = output.length
         let translation = translations[key].flatMap { $0.isEmpty || $0 == runs.map(\.text).joined() ? nil : $0 }
         let showOriginal = translation == nil || style.language != .translation
         func render(_ parts: [RunView], color: UIColor) {
             for run in parts {
-                if let src = run.image {
+                if run.math {
+                    let formula = ReaderFormula(run.text, size: font.pointSize, color: color, display: false)
+                    output.append(NSAttributedString(attachment: formula, attributes: [.paragraphStyle: p]))
+                } else if let src = run.image {
                     picture(src, label: run.text, paragraph: p, inline: true)
                 } else {
                     let text = run.text.replacingOccurrences(of: "\n", with: "\u{2028}")
@@ -205,7 +263,9 @@ struct MobileArticleBuilder {
         if let translation {
             render(engine.translatedRuns(text: translation), color: showOriginal ? palette.secondary : palette.ink)
         }
-        return NSRange(location: start, length: max(0, (showOriginal ? end : output.length) - start - 1))
+        let source = NSRange(location: start, length: max(0, end - start - 1))
+        let translated = translation.map { _ in NSRange(location: end, length: max(0, output.length - end - 1)) }
+        return (source, translated)
     }
 
     private func picture(_ src: String, label: String, width: UInt32? = nil, height: UInt32? = nil,

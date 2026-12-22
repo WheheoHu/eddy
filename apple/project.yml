@@ -30,6 +30,7 @@ targets:
     platform: macOS
     sources:
       - path: Eddy
+      - path: ReaderShared
       - path: ../extensions/chrome
         type: folder
         buildPhase: resources

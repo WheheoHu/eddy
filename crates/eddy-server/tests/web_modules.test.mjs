@@ -3,6 +3,8 @@ import {
   codeLanguageDisplayName,
   domPointFromUtf16Offset,
   parseTranslatedRuns,
+  projectThread,
+  collapsedReplies,
   renderBlocksHtml,
   renderRunsHtml,
   sanitizeHref,
@@ -21,6 +23,7 @@ import {
   createWheelTracker,
   edgePullTravel,
   firstVisibleBlock,
+  holdScroll,
   fitTier,
   resolveSwipeTarget,
   resolveTouchPull,
@@ -213,6 +216,11 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
 
   // Layout text is "AB\uFFFCCD": offset of 'D' in textB (index 1) = 2 + 1 + 1 = 4
   assertEq(utf16OffsetFromDomPoint(blockEl, textB, 1), 4, "UTF-16 offset counts math as 1");
+  assertEq(domPointFromUtf16Offset(blockEl, 2).element, mathSpan, "formula begins after AB");
+  assertEq(domPointFromUtf16Offset(blockEl, 3).node, textB, "caret after object reaches next run");
+  assertEq(domPointFromUtf16Offset(blockEl, 5).node, textB, "end of text before a translation");
+  trNode.parentElement = { closest: () => trEl };
+  assertEq(utf16OffsetFromDomPoint(blockEl, trNode, 1), 0, "translated text has no source character offset");
   const pt = domPointFromUtf16Offset(blockEl, 4);
   assertEq(pt.node, textB, "domPointFromUtf16Offset finds textB");
   assertEq(pt.offset, 1, "domPointFromUtf16Offset restores offset 1");
@@ -259,9 +267,14 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(tierAt(1164, "wide"), "wide", "keeps wide down to 1164 (16px slack)");
   assertEq(tierAt(1163, "wide"), "medium", "drops to medium at 1163");
   assertEq(tierAt(940, "narrow"), "medium", "enters medium at 940");
-  assertEq(tierAt(700, "narrowest"), "narrow", "enters narrow at 700");
-  assertEq(tierAt(684, "narrow"), "narrow", "keeps narrow down to 684");
-  assertEq(tierAt(683, "narrow"), "narrowest", "drops to narrowest at 683");
+  for (const from of ["wide", "narrow", "narrowest"]) {
+    assertEq(tierAt(700, from), "narrowest", "phone controls at the boundary");
+    assertEq(tierAt(701, from), "narrow", "desktop controls above the boundary");
+    assertEq(tierAt(844, from, 390, true), "narrowest", "landscape phone keeps its track");
+    assertEq(tierAt(956, from, 440, true), "narrowest", "large landscape phone");
+    assertEq(tierAt(844, from, 390, false), "narrow", "short desktop window");
+    assertEq(tierAt(820, from, 820, true), "narrow", "tablet portrait");
+  }
 
   // fitTier rules
   assertEq(fitTier("wide", "narrow", "list", true), "reader", "wide->narrow keeps reader when open");
@@ -382,6 +395,36 @@ assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari
   assertEq(firstVisibleBlock(blocks, 3), blocks[0], "first block partly visible");
   assertEq(firstVisibleBlock(blocks, 15), blocks[1], "second block partly visible");
   assertEq(firstVisibleBlock(blocks, 10400), blocks[1023], "footer keeps progress at the end");
+}
+
+// Rotation reflows rows even when both orientations use the phone tier.
+{
+  let height = 100;
+  const scroll = {
+    scrollTop: 4028, clientHeight: 750, offsetHeight: 750,
+    get scrollHeight() { return height * 100; },
+    getBoundingClientRect() { return { top: 60, height: this.offsetHeight }; },
+  };
+  const blocks = Array.from({ length: 100 }, (_, i) => ({
+    getBoundingClientRect() {
+      const top = 60 + i * height - scroll.scrollTop;
+      return { top, bottom: top + height, height };
+    },
+  }));
+  for (const next of [50, 100, 50, 100]) {
+    const restore = holdScroll(scroll, blocks);
+    height = next;
+    restore();
+    assertEq(scroll.scrollTop, height * 40 + height * 0.4 - 12, "keeps position within block");
+  }
+  scroll.scrollTop = 0;
+  assertEq(holdScroll(scroll, blocks), null, "leave the title at the top");
+  scroll.scrollTop = scroll.scrollHeight - scroll.clientHeight;
+  scroll.clientHeight = 320; // The height changed before the resize event.
+  const restoreEnd = holdScroll(scroll, blocks, true);
+  height = 50;
+  restoreEnd();
+  assert(scroll.scrollTop >= scroll.scrollHeight - scroll.clientHeight, "stay at the end after reflow");
 }
 
 // Touch page turns need a distinct hold, even after a long, fast flick.
@@ -846,6 +889,46 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   assertEq(formatBytes(2048), "2.0 KB", "format KB");
   assertEq(formatBytes(5 * 1024 * 1024), "5.0 MB", "format MB");
   assertEq(isStandalonePwa(), false, "non-browser standalone check returns false");
+}
+
+{
+  const header = (n, depth, op) => ({
+    id: "h" + n, comment_depth: depth,
+    kind: { type: "comment_header", floor: "#" + n, is_op: op, author: op ? "A & B" : "", score: "+8", time: "18:00" },
+  });
+  const body = (n, depth) => ({
+    id: "p" + n, comment_depth: depth, quote_depth: n === 2 ? 1 : 0,
+    kind: { type: "paragraph", runs: [{ text: "Body " + n }] },
+  });
+  const blocks = [body(0, 0), header(1, 1, true), body(1, 1), header(2, 2, false), body(2, 2),
+    header(3, 1, false), body(3, 1), header(4, 2, true), body(4, 2)];
+  const html = renderBlocksHtml(blocks);
+  assertEq((html.match(/class="doc-block /g) || []).length, 9, "every reply header is addressable");
+  assert(html.includes('data-block-id="h3"') && html.includes("Anonymous") && html.includes("A &amp; B"), "author and anonymous fallback");
+  assert(html.includes('data-quote-depth="1" data-comment-depth="2"'), "quotes and nesting are independent");
+  assertEq([...collapsedReplies(blocks, false, false)].join(), "h1,h3", "expand a parent to see its whole subtree");
+  assertEq([...collapsedReplies(blocks, true, false)].join(), "h1,h4", "OP reply under hidden parent is a root");
+  assertEq([...collapsedReplies(blocks, false, true)].join(), "h2,h4", "collapse nested replies only");
+  const folded = projectThread(blocks, { collapsed: new Set(["h1"]) });
+  assertEq(folded.hidden.get("h1"), 1, "only nested replies count");
+  assertEq(folded.fallback.get("p2"), "h1", "hidden body returns to parent");
+  const filtered = projectThread(blocks, { opOnly: true, collapsed: new Set(["h1"]) });
+  assertEq(filtered.visible.map(b => b.id).join(), "p0,h1,h4,p4", "filtered sibling still ends a branch");
+  assertEq(filtered.hidden.get("h1"), 0, "do not count invisible non-OP replies");
+  assert(!renderBlocksHtml([blocks[0]]).includes("thread-controls"), "ordinary articles have no thread UI");
+  const src = "https://example.invalid/image?a=1&b=2";
+  const images = [
+    { id: "r", kind: { type: "paragraph", runs: [{ image: src, text: '"><script>' }] } },
+    { id: "t", kind: { type: "table", rows: [{ cells: [{ runs: [{ text: "Frame" }], images: [{ src: src + "2", alt: "Bridge" }] }] }] } },
+  ];
+  const rich = renderBlocksHtml(images, { readingMode: "translation", segments: { "t#r0c0": "画面" }, pageUrl: "https://source.example" });
+  assert(rich.includes("inline-image") && rich.includes("cell-image") && rich.includes("画面"), "translated cells keep images");
+  assert(!rich.includes("<script>") && rich.includes("&amp;r=https"), "escape alternate text and proxy against the page");
+  assertEq(extractBundleImageUrls({ document: { blocks: images } }).length, 2, "inline and table media are cached");
+  const local = applyOpToBundle({ item: { id: "a" } }, { itemId: "a", type: "progress", payload: { block_id: "h4", offset: 0 } });
+  assertEq(local.browserPosition.block_id, "h4", "browser keeps its last position");
+  const reset = applyOpToBundle(local, { itemId: "a", type: "mark", mark: "unread" });
+  assert(!reset.browserPosition, "starting over removes local return point");
 }
 
 if (typeof print === "function") print("web_modules.test.mjs: all assertions passed");
