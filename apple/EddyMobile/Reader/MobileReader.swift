@@ -54,6 +54,13 @@ private enum ReaderSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+private struct ProgressSlot: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = value ?? nextValue()
+    }
+}
+
 private struct DismissOnCover: ViewModifier {
     let track: PaneTrack?
     let visible: Bool
@@ -82,7 +89,10 @@ private struct OpenReader: View {
 
     @Environment(\.readerBar) private var readerBar
     @Environment(\.readerFocus) private var focus
-    @Environment(\.showReaderSources) private var showSources
+    @Environment(\.readerBarPinned) private var pinned
+    @Environment(\.readerInlineBrowser) private var inlineBrowser
+    @State private var page: BrowserPage?
+    @State private var browserSheet: BrowserLink?
     @State private var session: ReadingSession
     @State private var arrived = false
     @State private var expanded = true
@@ -109,7 +119,7 @@ private struct OpenReader: View {
 
     private func setExpanded(_ show: Bool) {
         if completion != .idle { completion = .idle }
-        if !voiceOver && expanded != show { withAnimation(animation) { expanded = show } }
+        if !pinned && !voiceOver && expanded != show { withAnimation(animation) { expanded = show } }
     }
 
     private func toggleControls() {
@@ -222,7 +232,17 @@ private struct OpenReader: View {
                 }
             }
         }
+        .allowsHitTesting(page == nil)
+        .accessibilityHidden(page != nil)
         .preference(key: ReaderBarContent.self, value: barContent)
+        .overlay {
+            if let page {
+                InAppBrowser(page: page, visible: input.visible) { self.page = nil }
+                    .background(Color(uiColor: palette.page))
+            }
+        }
+        .onChange(of: pinned) { if pinned { expanded = true } }
+        .onChange(of: readerBar) { completion = .idle }
         .task(id: turn?.id) {
             // Normally positioning starts the slide. If a fetch is slow,
             // slide to the loading state instead of freezing the old page.
@@ -283,7 +303,16 @@ private struct OpenReader: View {
         .onChange(of: session.codeMenu) { _, id in
             if id != nil { sheet = .code }
         }
-        .sheet(item: $session.browser) { InAppBrowser(url: $0.url, engine: session.engine) }
+        .onChange(of: session.browser?.id) {
+            guard let link = session.browser else { return }
+            session.browser = nil
+            completion = .idle
+            if inlineBrowser {
+                session.flush()
+                page = BrowserPage(url: link.url, engine: session.engine)
+            } else { browserSheet = link }
+        }
+        .sheet(item: $browserSheet) { InAppBrowser(url: $0.url, engine: session.engine) }
         .environment(\.openURL, OpenURLAction { url in
             guard let link = BrowserLink(url) else { return .systemAction }
             session.browser = link
@@ -311,7 +340,7 @@ private struct OpenReader: View {
         if session.loading || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
-            PageReader(document: pdf, target: session.pageTarget, visible: input.visible,
+            PageReader(document: pdf, target: session.pageTarget, visible: input.visible && page == nil,
                        top: top, bottom: bottom, onPage: { session.report(page: $0) },
                        onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
         } else if let doc = session.document, !doc.blocks.isEmpty {
@@ -320,7 +349,7 @@ private struct OpenReader: View {
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
                                         translationRevision: session.translationRevision, palette: palette, thread: session.thread)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
-                            target: session.textTarget, findRequest: session.findRequest, visible: input.visible, width: width,
+                            target: session.textTarget, findRequest: session.findRequest, visible: input.visible && page == nil, width: width,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
@@ -398,7 +427,8 @@ private struct OpenReader: View {
                     Button(action.rawValue, systemImage: "text.page", action: switchVersion)
                         .disabled(session.switching)
                 }
-                Link(destination: url) { Label("Open in Eddy", systemImage: "safari") }
+                // The vertical menu is hosted outside this reader's openURL environment.
+                Button("Open in Eddy", systemImage: "safari") { session.browser = BrowserLink(url) }
                 ShareLink(item: url)
             }
             Button(session.read ? "Mark as Unread" : "Mark as Read",
@@ -420,7 +450,7 @@ private struct OpenReader: View {
     }
 
     private var barContent: AnyView? {
-        guard input.visible, let readerBar else { return nil }
+        guard input.visible, page == nil, let readerBar else { return nil }
         return AnyView(verticalControls(height: readerBar.frame.height)
             .environment(\.readerPalette, palette)
             .environment(\.colorScheme, scheme)
@@ -432,15 +462,13 @@ private struct OpenReader: View {
         let available = max(0, height - 8)
         let spacing: CGFloat = 6
         let slots = Int((available - spacing) / (Theme.paneControlSize + spacing))
-        let extras = expanded ? slots - (focus == nil ? 4 : 5) : 0
+        let extras = expanded ? slots - 3 - (input.back == nil ? 0 : 1) - (focus == nil ? 0 : 1) : 0
         let layout = ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
                                       fullText: session.fullTextAction != nil, hasSummary: session.summary != nil)
         return ScrollView(.vertical) {
             VStack(spacing: spacing) {
                 if let back = input.back {
                     Button("Back to list", systemImage: "chevron.backward", action: back).paneButton()
-                } else if let showSources {
-                    Button("Sources", systemImage: "sidebar.left") { showSources.wrappedValue = true }.paneButton()
                 }
                 if let focus {
                     Button(focus.wrappedValue ? "Show list" : "Focus", systemImage: focus.wrappedValue ?
@@ -473,9 +501,8 @@ private struct OpenReader: View {
                     Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents }.paneButton()
                 }
                 Spacer(minLength: 0)
-                ReadingProgress(session: session, expanded: expanded, width: Theme.paneControlSize,
-                                checked: completion == .checked, confirming: completion == .confirming,
-                                toggle: toggleControls, hold: askToFinish, vertical: true)
+                Color.clear.frame(width: Theme.paneControlSize, height: Theme.paneControlSize)
+                    .anchorPreference(key: ProgressSlot.self, value: .bounds) { $0 }
                 more(layout)
             }
             .frame(maxWidth: .infinity, minHeight: available)
@@ -484,9 +511,35 @@ private struct OpenReader: View {
         .scrollIndicators(.hidden)
         .labelStyle(.iconOnly)
         .padding(.vertical, 4)
-        .confirmationDialog("Mark as Read", isPresented: Binding(get: { completion == .confirming },
-                            set: { if !$0 && completion == .confirming { completion = .idle } })) {
-            Button("Mark as Read", action: finishReading)
+        // The expanded capsule extends beyond the narrow scroll view. Follow
+        // its slot, keeping the outer end fixed on either system edge.
+        .overlayPreferenceValue(ProgressSlot.self) { slot in
+            if let slot {
+                GeometryReader { proxy in
+                    let rect = proxy[slot]
+                    let left = readerBar?.edge == .leading
+                    let confirming = completion == .confirming
+                    let width = confirming ? 154 : rect.width
+                    ZStack(alignment: left ? .leading : .trailing) {
+                        if confirming {
+                            ReadConfirmation(title: "Mark as Read", confirm: finishReading, cancel: { completion = .idle })
+                                .frame(width: width, height: rect.height)
+                                .transition(.opacity)
+                        } else {
+                            ReadingProgress(session: session, expanded: expanded, width: rect.width,
+                                            checked: completion == .checked, confirming: false,
+                                            toggle: toggleControls, hold: askToFinish, vertical: true)
+                                .frame(width: rect.width, height: rect.height)
+                                .transition(.opacity)
+                        }
+                    }
+                    .frame(width: width, height: rect.height, alignment: left ? .leading : .trailing)
+                    .clipShape(Capsule())
+                    .paneGlass(interactive: true)
+                    .position(x: left ? rect.minX + width / 2 : rect.maxX - width / 2, y: rect.midY)
+                    .animation(animation, value: confirming)
+                }
+            }
         }
     }
 
@@ -1042,7 +1095,7 @@ private struct ReadingProgress: View {
         Group {
             if vertical {
                 Button(action: toggle) { ring }
-                    .paneButton()
+                    .buttonStyle(DockIconButtonStyle())
                     .highPriorityGesture(press.onEnded { _ in hold() })
                     .accessibilityLabel(expanded ? "Hide extra reading controls" : "Show extra reading controls")
             } else {

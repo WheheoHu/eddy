@@ -143,6 +143,7 @@ extension View {
                         .onTapGesture(perform: target.cancel)
                         .accessibilityHidden(true)
                 }
+                .ignoresSafeArea(.container)
                 .transition(.identity)
             }
         }

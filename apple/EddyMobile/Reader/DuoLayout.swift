@@ -4,7 +4,8 @@ import UIKit
 extension EnvironmentValues {
     @Entry var readerBar: ReaderBarRegion? = nil
     @Entry var readerFocus: Binding<Bool>? = nil
-    @Entry var showReaderSources: Binding<Bool>? = nil
+    @Entry var readerBarPinned = false
+    @Entry var readerInlineBrowser = false
 }
 
 /// A window-relative bar slot. The safe area has already excluded its width.
@@ -89,24 +90,95 @@ struct BarEdgeObserver: UIViewRepresentable {
 }
 
 struct ReaderColumns {
+    let duo: Bool
     let split: Bool
+    let baseWidth: CGFloat
     let listWidth: CGFloat
     let gap: CGFloat
+    let range: ClosedRange<CGFloat>
 
-    init(size: CGSize, edge: Edge?, division: CGRect?) {
+    init(size: CGSize, edge: Edge?, division: CGRect?, hasInactiveDivision: Bool = false,
+         preferred: CGFloat = 0, resizing: CGFloat = 0) {
         let divider = division.flatMap { $0.height > $0.width ? $0 : nil }
+        duo = edge != nil || division != nil || hasInactiveDivision
         split = (edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
-        listWidth = min(max(280, divider?.minX ?? size.width * 0.35), max(280, size.width - 380))
         gap = max(1, divider?.width ?? 0)
+        range = 280...max(280, size.width - gap - 380)
+        let initial = preferred > 0 ? preferred : divider?.minX ?? size.width * 0.35
+        baseWidth = min(range.upperBound, max(range.lowerBound, initial))
+        listWidth = min(range.upperBound, max(range.lowerBound, baseWidth + resizing))
     }
 
-    init(_ geo: GeometryProxy, edge: Edge?) {
+    init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat, resizing: CGFloat) {
         var division: CGRect?
+        var hasInactiveDivision = false
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
-            division = geo.reservedRegions(kind: .division).first(where: { $0.isActive })?.frame
+            // A flat display can still have a fold. Only an active division
+            // should reserve space or determine the default list width.
+            let divisions = geo.reservedRegions(kind: .division, options: .includeInactive)
+            division = divisions.first(where: { $0.isActive })?.frame
+            hasInactiveDivision = division == nil && !divisions.isEmpty
         }
         #endif
-        self.init(size: geo.size, edge: edge, division: division)
+        self.init(size: geo.size, edge: edge, division: division, hasInactiveDivision: hasInactiveDivision,
+                  preferred: preferred, resizing: resizing)
+    }
+}
+
+/// The list and sidebar share a leading edge. Only the second reveal
+/// covers an already docked reader, whose text width stays unchanged.
+struct DuoLayer: ViewModifier {
+    let track: PaneTrack
+
+    func body(content: Content) -> some View {
+        content.offset(x: track.offset - track.sidebar)
+    }
+}
+
+extension PaneTrack {
+    func duoDestination(for distance: CGFloat) -> Place {
+        switch place {
+        case .reader: return distance < 0 ? .list : .reader
+        case .list: return distance < 0 ? .sidebar : (canRead ? .reader : .list)
+        case .sidebar: return distance > 0 ? .list : .sidebar
+        }
+    }
+}
+
+struct DuoReaderDepth: ViewModifier {
+    let track: PaneTrack?
+
+    func body(content: Content) -> some View {
+        let depth = track?.side ?? 0
+        content
+            .clipShape(RoundedRectangle(cornerRadius: 14 * depth, style: .continuous))
+            .overlay(Theme.scrim.opacity(depth).allowsHitTesting(false))
+            .scaleEffect(1 - 0.04 * depth)
+    }
+}
+
+struct DuoDivider: View {
+    let columns: ReaderColumns
+    let resize: GestureState<CGFloat>
+    let setWidth: (CGFloat) -> Void
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Theme.line).frame(width: columns.gap)
+            Capsule().fill(Theme.text3).frame(width: 4, height: 40)
+        }
+        .frame(width: 26)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating(resize) { value, state, _ in state = value.translation.width }
+            .onEnded { value in setWidth(columns.baseWidth + value.translation.width) })
+        .accessibilityElement()
+        .accessibilityLabel("Article list width")
+        .accessibilityIdentifier("Duo.divider")
+        .accessibilityValue("\(Int(columns.listWidth))")
+        .accessibilityAdjustableAction { direction in
+            setWidth(columns.listWidth + (direction == .increment ? 24 : -24))
+        }
     }
 }

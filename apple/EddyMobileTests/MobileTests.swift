@@ -759,6 +759,36 @@ extension MobileTests {
                                   division: CGRect(x: 470, y: 0, width: 11, height: 669))
         XCTAssertEqual(split.listWidth + split.gap, 481)
         XCTAssertFalse(ReaderColumns(size: CGSize(width: 844, height: 390), edge: nil, division: nil).split)
+        let portrait = ReaderColumns(size: CGSize(width: 669, height: 951), edge: nil, division: nil,
+                                     hasInactiveDivision: true)
+        XCTAssertTrue(portrait.duo)
+        XCTAssertFalse(portrait.split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 1024, height: 768), edge: nil, division: nil).duo)
+    }
+
+    func testDuoListWidthAndLayerTravel() {
+        let size = CGSize(width: 951, height: 669)
+        let division = CGRect(x: 470, y: 0, width: 11, height: 669)
+        func columns(_ width: CGFloat, _ resizing: CGFloat = 0) -> ReaderColumns {
+            ReaderColumns(size: size, edge: .trailing, division: division, preferred: width, resizing: resizing)
+        }
+        XCTAssertEqual(columns(0, -60).listWidth, 410)
+        XCTAssertEqual(columns(410).listWidth, 410)
+        XCTAssertEqual(columns(410, -300).listWidth, 280)
+        XCTAssertEqual(columns(800).listWidth + columns(800).gap, size.width - 380)
+        let drag = PaneDrag()
+        func track(_ place: PaneTrack.Place, canRead: Bool = true) -> PaneTrack {
+            PaneTrack(drag: drag, place: place, width: 360, sidebar: 276, canRead: canRead)
+        }
+        XCTAssertEqual(track(.reader).duoDestination(for: -120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: -120), .sidebar)
+        XCTAssertEqual(track(.sidebar).duoDestination(for: 120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: 120), .reader)
+        XCTAssertEqual(track(.list, canRead: false).duoDestination(for: 120), .list)
+        drag.distance = 138
+        XCTAssertEqual(track(.list).offset, 138)
+        XCTAssertEqual(track(.list).side, 0.5)
+        XCTAssertEqual(track(.reader).side, 0)
     }
 
     @MainActor

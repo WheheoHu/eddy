@@ -3,6 +3,107 @@ import XCTest
 @MainActor
 final class MobileNavigationTests: XCTestCase {
     #if compiler(>=6.4) && targetEnvironment(simulator)
+    private func capture(_ name: String, fullScreen: Bool = false) {
+        let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : XCUIApplication().screenshot())
+        picture.name = name
+        picture.lifetime = .keepAlways
+        add(picture)
+    }
+
+    private func launchReader() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
+        app.launch()
+        return app
+    }
+
+    func testDuoReaderInteractions() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let progress = app.buttons["Reader.progress"].firstMatch
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        let focus = app.buttons["Focus"].firstMatch
+        let summary = app.buttons["Summary"].firstMatch
+        let outside = app.buttons["Search"].firstMatch
+        XCTAssertTrue(focus.waitForExistence(timeout: 15))
+        let original = progress.frame
+        progress.press(forDuration: 0.8)
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        capture("Confirm")
+        XCTAssertEqual(markRead.frame.midY, original.midY, accuracy: 3)
+        XCTAssertEqual(markRead.frame.maxX, original.maxX, accuracy: 3)
+        outside.tap()
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        func point(_ x: CGFloat, _ y: CGFloat = 0.5) -> XCUICoordinate {
+            app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+        }
+        let initialProgress = progress.value as? String
+        point(0.67, 0.75).press(forDuration: 0.05, thenDragTo: point(0.67, 0.3))
+        XCTAssertTrue(summary.isHittable)
+        XCTAssertNotEqual(initialProgress, progress.value as? String)
+        focus.tap()
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Search"].firstMatch.isHittable)
+        capture("Focus")
+        XCTAssertTrue(app.buttons["Show list"].isHittable)
+        point(0.7).press(forDuration: 0.05, thenDragTo: point(0.32))
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        let divider = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        XCTAssertTrue(divider.waitForExistence(timeout: 5))
+        let before = divider.frame.midX
+        let delta: CGFloat = before > app.frame.width * 0.42 ? -65 : 65
+        let handle = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        handle.press(forDuration: 0.2, thenDragTo: handle.withOffset(CGVector(dx: delta, dy: 0)))
+        capture("Resized")
+        let resized = divider.frame.midX
+        XCTAssertEqual(resized - before, delta, accuracy: 8)
+        point(0.28).press(forDuration: 0.05, thenDragTo: point(0.07))
+        let settingsButton = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settingsButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        capture("Sidebar")
+        XCTAssertEqual(divider.frame.midX, resized + 276, accuracy: 3)
+        point(0.39).press(forDuration: 0.05, thenDragTo: point(0.62))
+        XCTAssertFalse(settingsButton.isHittable)
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        let savedProgress = progress.value as? String
+        app.buttons["More actions"].firstMatch.tap()
+        let open = app.buttons["Open in Eddy"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Reader"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        XCTAssertFalse(progress.exists)
+        let navigation = app.staticTexts["Site navigation"].firstMatch
+        XCTAssertTrue(navigation.waitForExistence(timeout: 5))
+        app.buttons["Reader"].firstMatch.tap()
+        XCTAssertTrue(navigation.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(close.frame.midX, original.midX, accuracy: 3)
+        capture("Web")
+        close.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        XCTAssertEqual(progress.value as? String, savedProgress)
+        capture("Returned")
+        progress.press(forDuration: 0.8)
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        markRead.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertEqual(progress.value as? String, "Completed")
+    }
+
     func testDuoFoldAndFocus() throws {
         guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
             throw XCTSkip("Only on the Duo simulator")
@@ -14,17 +115,7 @@ final class MobileNavigationTests: XCTestCase {
         defer { hinge.angle = angle; device.orientation = orientation }
         device.orientation = .portrait
         hinge.angle = 0
-        let app = XCUIApplication()
-        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
-        app.launchEnvironment["EDDY_TEST_READER"] = "1"
-        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
-        app.launch()
-        func capture(_ name: String, fullScreen: Bool = false) {
-            let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
-            picture.name = name
-            picture.lifetime = .keepAlways
-            add(picture)
-        }
+        let app = launchReader()
         let translate = app.buttons["Translate"].firstMatch
         let progress = app.buttons["Reader.progress"].firstMatch
         func checkBar(belowStatus navigation: String) {
@@ -62,10 +153,8 @@ final class MobileNavigationTests: XCTestCase {
         progress.press(forDuration: 0.8)
         let markRead = app.buttons["Mark as Read"].firstMatch
         XCTAssertTrue(markRead.waitForExistence(timeout: 3))
-        // Duo can present a popover with light dismissal, without a Cancel button.
         let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1))
-        if app.buttons["Cancel"].firstMatch.exists { app.buttons["Cancel"].firstMatch.tap() }
-        else { outside.tap() }
+        outside.tap()
         XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
         XCTAssertTrue(summary.isHittable)
         translate.press(forDuration: 0.8)
@@ -78,18 +167,8 @@ final class MobileNavigationTests: XCTestCase {
         let focus = app.buttons["Focus"].firstMatch
         XCTAssertTrue(focus.waitForExistence(timeout: 10))
         capture("Unfolded")
-        checkBar(belowStatus: "Sources")
-        app.buttons["Sources"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 5))
-        app.buttons["All Articles"].firstMatch.tap()
-        XCTAssertTrue(focus.waitForExistence(timeout: 5))
-        focus.tap()
-        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Search"].firstMatch.waitForNonExistence(timeout: 5))
-        capture("Focus")
-        checkBar(belowStatus: "Sources")
-        app.buttons["Show list"].tap()
-        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        checkBar(belowStatus: "Focus")
+        XCTAssertFalse(app.buttons["Sources"].firstMatch.exists)
         device.orientation = .landscapeLeft
         XCTAssertTrue(focus.waitForNonExistence(timeout: 5))
         XCTAssertTrue(translate.isHittable)

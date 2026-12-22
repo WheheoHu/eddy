@@ -1,6 +1,33 @@
 import EddyKit
 import SwiftUI
 
+#if DEBUG
+/// The UI test needs a saved page with a source URL, including when offline.
+enum ReaderFixture {
+    static let url = "https://reader.example.invalid/article"
+    static let enabled = ProcessInfo.processInfo.environment["EDDY_UI_TEST_ID"].flatMap(UUID.init(uuidString:)) != nil
+        && ProcessInfo.processInfo.environment["EDDY_TEST_READER"] == "1"
+    static let html = """
+        <meta name="viewport" content="width=device-width">
+        <nav>Site navigation</nav><article><h1>A quiet walk along the river</h1>
+        \((1...40).map { "<p>Reader paragraph \($0). A quiet walk along the river.</p>" }.joined())
+        </article>
+        """
+
+    static func load(in engine: EddyEngine) async throws -> MobileReading {
+        let spool = URL(fileURLWithPath: engine.spoolDir())
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(["url": url, "title": "A quiet walk along the river", "html": html])
+        try data.write(to: spool.appendingPathComponent("reader.json"))
+        _ = try await engine.importCaptures()
+        guard let id = try engine.savedItemForUrl(url: url), let item = try engine.item(id: id) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return MobileReading(item: item, contents: [item])
+    }
+}
+#endif
+
 @main
 struct EddyMobileApp: App {
     @Environment(\.scenePhase) private var phase
@@ -65,13 +92,7 @@ struct EddyMobileApp: App {
                     let engine = try await (attempt == 0 ? initialOpen : Self.startOpening()).value
                     guard model == nil else { return }
                     #if DEBUG
-                    let env = ProcessInfo.processInfo.environment
-                    if env["EDDY_UI_TEST_ID"].flatMap(UUID.init(uuidString:)) != nil, env["EDDY_TEST_READER"] == "1" {
-                        let note = try await engine.saveSelection(
-                            body: (1...40).map { "Reader paragraph \($0). A quiet walk along the river." }.joined(separator: "\n\n"),
-                            sourceUrl: nil)
-                        initialReading = MobileReading(item: note, contents: [note])
-                    }
+                    if ReaderFixture.enabled { initialReading = try await ReaderFixture.load(in: engine) }
                     #endif
                     let opened = MobileModel(engine: engine)
                     // The first page only needs the engine. Counts, reading history

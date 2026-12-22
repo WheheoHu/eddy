@@ -52,6 +52,12 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
 
     func open() {
         guard view.url == nil, !view.isLoading else { return }
+        #if DEBUG
+        if ReaderFixture.enabled, url.absoluteString == ReaderFixture.url {
+            view.loadHTMLString(ReaderFixture.html, baseURL: url)
+            return
+        }
+        #endif
         view.load(URLRequest(url: url))
     }
 
@@ -171,41 +177,57 @@ private struct BrowserCanvas: UIViewRepresentable {
 struct InAppBrowser: View {
     @Environment(MobileModel.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.readerBar) private var readerBar
+    @Environment(\.readerFocus) private var focus
+    @Environment(\.readerPalette) private var palette
+    @Environment(\.paneInsets) private var insets
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("reader.translationMode") private var preferred = "Bilingual"
     @State private var page: BrowserPage
     @State private var clear = false
     @State private var setup: MobileAIPage?
     @State private var saving = false
-    init(url: URL, engine: EddyEngine) { _page = State(initialValue: BrowserPage(url: url, engine: engine)) }
+    private let visible: Bool
+    private let closePage: (() -> Void)?
+
+    init(url: URL, engine: EddyEngine) {
+        _page = State(initialValue: BrowserPage(url: url, engine: engine))
+        visible = true
+        closePage = nil
+    }
+
+    init(page: BrowserPage, visible: Bool, close: @escaping () -> Void) {
+        _page = State(initialValue: page)
+        self.visible = visible
+        closePage = close
+    }
 
     private var mode: ReadingLanguage { preferred == "Translation" ? .translation : .bilingual }
+    private var vertical: Bool { closePage != nil && readerBar != nil }
+    private func close() {
+        if let closePage { closePage() } else { dismiss() }
+    }
     private func back() {
         if page.view.canGoBack { page.view.goBack() }
-        else { dismiss() }
+        else { close() }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Button("Back", systemImage: "chevron.backward", action: back).paneButton()
+            HStack(spacing: 4) {
+                if !vertical { backButton }
                 Text(page.url.host ?? "Website").font(.caption).lineLimit(1)
                 Spacer()
                 if page.busy || page.summarizing || saving { ProgressView() }
-                Button("Reader", systemImage: page.reader ? "globe" : "text.page", action: page.toggleReader)
-                    .paneButton().disabled(page.busy)
-                Button("Translate", systemImage: page.translator.translating ? "stop.circle" : "translate") {
-                    if page.translator.translating { page.translator.cancel() }
-                    else { page.translate(page.language == .original || page.translator.stopped ? mode : .original) }
-                }.paneButton().disabled(page.busy)
-                .contextMenu {
-                    ForEach(ReadingLanguage.allCases, id: \.self) { choice in
-                        Button(choice.rawValue) { page.translate(choice) }
-                    }
-                    Button("Retranslate") { page.translate(mode, force: true) }
+                if !vertical {
+                    readerButton
+                    translateButton
+                    menu
+                    closeButton
                 }
-                menu
-                Button("Close", systemImage: "xmark") { dismiss() }.paneButton()
             }.labelStyle(.iconOnly)
+                .padding(.horizontal, vertical ? 16 : 0)
+                .padding(.vertical, vertical ? 8 : 0)
             if let message = page.message {
                 HStack {
                     Text(message).font(.footnote)
@@ -221,36 +243,113 @@ struct InAppBrowser: View {
                 }.frame(maxHeight: 180)
             }
             BrowserCanvas(page: page)
+                .accessibilityIdentifier("Reader.web")
                 .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { drag in
                     if drag.startLocation.x < 30, drag.translation.width > 70,
                        drag.translation.width > abs(drag.translation.height) * 2 { back() }
                 })
         }
+        .padding(.top, closePage == nil ? 0 : insets.top)
+        .padding(.bottom, closePage == nil ? 0 : insets.bottom)
+        .preference(key: ReaderBarContent.self, value: barContent)
+        .accessibilityAction(.escape, back)
         .onAppear { page.open() }
         .onDisappear { page.translator.cancel() }
         .sheet(item: $setup) { $0 }
         .confirmationDialog("Clear all website data and local capture permissions?", isPresented: $clear) {
             Button("Clear Website Data", role: .destructive) {
-                Task { await BrowserStorage.clear(); dismiss() }
+                Task { await BrowserStorage.clear(); close() }
             }
         }
     }
 
+    private var backButton: some View {
+        Button("Back", systemImage: "chevron.backward", action: back).paneButton()
+    }
+
+    private var closeButton: some View {
+        Button("Close", systemImage: "xmark", action: close).paneButton()
+    }
+
+    private var readerButton: some View {
+        Button("Reader", systemImage: page.reader ? "globe" : "text.page", action: page.toggleReader)
+            .paneButton().disabled(page.busy)
+    }
+
+    private var translateButton: some View {
+        Button(page.translator.translating ? "Stop Translation" : "Translate",
+               systemImage: page.translator.translating ? "stop.circle" : "translate") {
+            if page.translator.translating { page.translator.cancel() }
+            else { page.translate(page.language == .original || page.translator.stopped ? mode : .original) }
+        }.paneButton().disabled(page.busy)
+        .contextMenu {
+            ForEach(ReadingLanguage.allCases, id: \.self) { choice in
+                Button(choice.rawValue) { page.translate(choice) }
+            }
+            Button("Retranslate") { page.translate(mode, force: true) }
+        }
+    }
+
+    private var barContent: AnyView? {
+        guard visible, vertical, let readerBar else { return nil }
+        let height = max(0, readerBar.frame.height - 8)
+        return AnyView(ScrollView(.vertical) {
+            VStack(spacing: 6) {
+                backButton
+                if let focus {
+                    Button(focus.wrappedValue ? "Show list" : "Focus", systemImage: focus.wrappedValue ?
+                           "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right") {
+                        focus.wrappedValue.toggle()
+                    }.paneButton()
+                }
+                Spacer(minLength: 0)
+                readerButton
+                translateButton.foregroundStyle(page.language == .original ? palette.text : palette.tint)
+                if height >= 7 * (Theme.paneControlSize + 6) {
+                    summaryButton.paneButton()
+                }
+                if height >= 8 * (Theme.paneControlSize + 6) {
+                    saveButton.paneButton()
+                }
+                Spacer(minLength: 0)
+                menu
+                closeButton
+            }
+            .frame(maxWidth: .infinity, minHeight: height)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .labelStyle(.iconOnly)
+        .padding(.vertical, 4)
+        .environment(\.colorScheme, scheme)
+        .foregroundStyle(palette.text)
+        .tint(palette.tint))
+    }
+
+    private var summaryButton: some View {
+        Button("Summarize", systemImage: "sparkles") { Task { await page.summarize() } }
+            .disabled(page.busy || page.summarizing)
+    }
+
+    private var saveButton: some View {
+        Button("Save URL to Library", systemImage: "bookmark") {
+            let url = page.url
+            saving = true
+            Task {
+                defer { saving = false }
+                do {
+                    _ = try await page.engine.saveUrl(url: url.absoluteString)
+                    store.changed()
+                    page.message = "Saved to Library."
+                } catch { page.message = "Could not save the URL." }
+            }
+        }.disabled(saving || page.busy)
+    }
+
     private var menu: some View {
         Menu {
-            Button("Summarize", systemImage: "sparkles") { Task { await page.summarize() } }.disabled(page.busy)
-            Button("Save URL to Library", systemImage: "bookmark") {
-                let url = page.url
-                saving = true
-                Task {
-                    defer { saving = false }
-                    do {
-                        _ = try await page.engine.saveUrl(url: url.absoluteString)
-                        store.changed()
-                        page.message = "Saved to Library."
-                    } catch { page.message = "Could not save the URL." }
-                }
-            }.disabled(saving || page.busy)
+            summaryButton
+            saveButton
             Button("Reload", systemImage: "arrow.clockwise") { page.view.reload() }
             Button("Open in Safari", systemImage: "safari") { UIApplication.shared.open(page.url) }
             Divider()
