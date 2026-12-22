@@ -1,52 +1,89 @@
 #!/usr/bin/env bash
-# Builds the Rust core for Apple platforms, generates Swift bindings and
-# packages EddyFFI.xcframework for apple/EddyKit.
-#
-# Usage: scripts/build-apple.sh [debug|release]
+# Build one EddyKit for both Xcode projects. The iOS entry point requires
+# both mobile targets. Mac-only toolchains (including CI) need neither.
+# Usage: scripts/build-apple.sh [debug|release] [auto|ios]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PROFILE="${1:-debug}"
-source "$ROOT/scripts/env.sh"
-
 cd "$ROOT"
-"$ROOT/scripts/fetch-pdfium.sh" macos
-CARGO_FLAGS=()
-if [[ "$PROFILE" == "release" ]]; then
-  CARGO_FLAGS+=(--release)
+source scripts/env.sh
+PROFILE="${1:-debug}"
+PLATFORMS="${2:-auto}"
+case "$PROFILE" in
+  debug) RUST_PROFILE=dev ;;
+  release) RUST_PROFILE=release ;;
+  *) echo "expected debug or release" >&2; exit 1 ;;
+esac
+case "$PLATFORMS" in
+  auto|ios) ;;
+  *) echo "expected auto or ios" >&2; exit 1 ;;
+esac
+
+MAC=aarch64-apple-darwin
+DEVICE=aarch64-apple-ios
+SIM=aarch64-apple-ios-sim
+has_target() {
+  local libdir
+  libdir="$(rustc --target "$1" --print target-libdir)" && [[ -d "$libdir" ]]
+}
+if has_target "$DEVICE" && has_target "$SIM"; then
+  TARGETS=("$MAC" "$DEVICE" "$SIM")
+elif [[ "$PLATFORMS" == ios ]]; then
+  echo "Install the iOS targets with: rustup target add $DEVICE $SIM" >&2
+  exit 1
+else
+  TARGETS=("$MAC")
 fi
 
-TARGET=aarch64-apple-darwin
-export MACOSX_DEPLOYMENT_TARGET=15.0
+# Both app scripts can run together. Serialize only the shared build, then
+# let Xcode use each project's own DerivedData in parallel.
+mkdir -p build
+exec 9>build/eddy-apple.lock
+lockf 9
 
-cargo build -p eddy-ffi -p eddy-capture-host -p eddy-cli --target "$TARGET" ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
-OUT="target/$TARGET/$PROFILE"
+scripts/fetch-pdfium.sh macos
+MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --profile "$RUST_PROFILE" \
+  --target "$MAC" -p eddy-ffi -p eddy-capture-host -p eddy-cli
+if [[ "${#TARGETS[@]}" -gt 1 ]]; then
+  scripts/fetch-pdfium.sh ios
+  IPHONEOS_DEPLOYMENT_TARGET=18.0 CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    cargo build --locked --profile "$RUST_PROFILE" --target "$DEVICE" --target "$SIM" -p eddy-ffi
+fi
 
-GEN="build/uniffi"
-rm -rf "$GEN" && mkdir -p "$GEN"
-cargo run -q -p uniffi-bindgen -- generate \
-  --library "$OUT/libeddy_ffi.dylib" \
-  --language swift \
-  --out-dir "$GEN"
+# All slices expose the same UniFFI API. Generate its Swift source and
+# headers once from the host library, then stage the complete framework.
+OUT="target/$MAC/$PROFILE"
+STAGE="$(mktemp -d "$ROOT/build/eddy-apple.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+cargo run --locked -q -p uniffi-bindgen -- generate \
+  --library "$OUT/libeddy_ffi.dylib" --language swift --out-dir "$STAGE"
+mkdir "$STAGE/headers"
+mv "$STAGE/EddyFFI.h" "$STAGE/headers/"
+mv "$STAGE/EddyFFI.modulemap" "$STAGE/headers/module.modulemap"
 
-HEADERS="build/xcframework-headers"
-rm -rf "$HEADERS" && mkdir -p "$HEADERS"
-cp "$GEN"/EddyFFI.h "$HEADERS/"
-cp "$GEN"/EddyFFI.modulemap "$HEADERS/module.modulemap"
+LIBRARIES=()
+for target in "${TARGETS[@]}"; do
+  LIBRARIES+=(-library "target/$target/$PROFILE/libeddy_ffi.a" -headers "$STAGE/headers")
+done
+xcodebuild -create-xcframework "${LIBRARIES[@]}" -output "$STAGE/EddyFFI.xcframework"
 
-KIT="apple/EddyKit"
-rm -rf "$KIT/EddyFFI.xcframework"
-xcodebuild -create-xcframework \
-  -library "$OUT/libeddy_ffi.a" -headers "$HEADERS" \
-  -output "$KIT/EddyFFI.xcframework" >/dev/null
+# Xcode lists the slices in a different order across identical builds.
+xcrun python3 - "$STAGE/EddyFFI.xcframework/Info.plist" <<'PY'
+import pathlib, plistlib, sys
 
-mkdir -p "$KIT/Sources/EddyKit/Generated"
-rm -f "$KIT/Sources/EddyKit/Generated/"*.swift
-cp "$GEN"/*.swift "$KIT/Sources/EddyKit/Generated/"
+path = pathlib.Path(sys.argv[1])
+info = plistlib.loads(path.read_bytes())
+info["AvailableLibraries"].sort(key=lambda lib: lib["LibraryIdentifier"])
+path.write_bytes(plistlib.dumps(info))
+PY
 
-mkdir -p build/helpers
-cp "$OUT/eddy-capture-host" build/helpers/
-# The command line, named for what the user types.
-cp "$OUT/eddy-cli" build/helpers/eddy
+# Never remove the framework from under an open project. Publish only
+# changed files so the second build leaves the first one's inputs alone.
+KIT=apple/EddyKit
+mkdir -p "$KIT/Sources/EddyKit/Generated" build/helpers
+rsync -rc --delay-updates --delete-after "$STAGE/EddyFFI.xcframework/" "$KIT/EddyFFI.xcframework/"
+rsync -c "$STAGE/EddyKit.swift" "$KIT/Sources/EddyKit/Generated/"
+rsync -c "$OUT/eddy-capture-host" build/helpers/
+rsync -c "$OUT/eddy-cli" build/helpers/eddy
 
-echo "EddyFFI.xcframework ($PROFILE) ready at $KIT"
+echo "EddyFFI.xcframework ($PROFILE) ready for ${TARGETS[*]}"

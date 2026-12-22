@@ -69,7 +69,7 @@ scripts/build-mac-app.sh        # builds the Rust core, generates bindings, buil
 open apple/DerivedData/Build/Products/Debug/Eddy.app
 ```
 
-`scripts/build-mac-app.sh` runs `scripts/build-apple.sh` first, which produces `EddyFFI.xcframework` and the Swift bindings. The Xcode project, the XCFramework and the generated bindings are build outputs and are not checked in; rerun the script after changing the exported interface of `eddy-ffi`.
+Both app scripts run `scripts/build-apple.sh` to generate one `EddyFFI.xcframework` and one set of Swift bindings for EddyKit. With both iOS Rust targets installed, either script builds all three arm64 slices (macOS, iOS device and iOS Simulator). A Mac build also works with just the macOS target. The Xcode projects, XCFramework and bindings are generated locally.
 
 To try the app without touching your real library, point it at a scratch data directory:
 
@@ -111,7 +111,9 @@ Under **Typography**, choose LXGW WenKai, Source Han Serif or System for Chinese
 
 The first build downloads and verifies [LXGW WenKai Lite v1.530](https://github.com/lxgw/LxgwWenKai-Lite/releases/tag/v1.530) and the Simplified Chinese variable font from [Source Han Serif 2.003](https://github.com/adobe-fonts/source-han-serif/releases/tag/2.003R). Both are bundled for offline reading under the SIL Open Font License 1.1. Open **More → Typography → Font License** for the [WenKai](apple/EddyMobile/Fonts/OFL.txt) and [Source Han Serif](apple/EddyMobile/Fonts/SourceHanSerif-OFL.txt) notices.
 
-The build script generates both arm64 slices and builds for the simulator by default. Use `scripts/build-ios-app.sh debug device` to compile an unsigned device build. Run the script again after changing the Rust interface, adding source files or building for Mac in the same checkout. Each platform’s script regenerates the shared EddyKit binary for its own destinations.
+The iOS script builds for the simulator by default. Use `scripts/build-ios-app.sh debug device` for an unsigned device build.
+
+To debug both apps, run `scripts/build-mac-app.sh` and `scripts/build-ios-app.sh` once in either order. Open `apple/Eddy.xcodeproj` and `apple/EddyMobile.xcodeproj` in separate Xcode windows. Each project picks its own slice, so you can run both at once. After changing Rust code or the UniFFI interface, run `scripts/build-apple.sh` once and rebuild both apps in Xcode. After adding Swift files, rerun the corresponding app script to regenerate its project. Both projects use the same Rust build profile, which defaults to debug.
 
 Use Product → Test on a simulator to run the navigation and persistence tests. The tests use temporary libraries and separate keychain services.
 
