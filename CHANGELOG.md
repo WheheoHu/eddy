@@ -71,6 +71,9 @@ Sync protocol 4 requires an updated server and all paired native apps. Open each
 
 ### Fixed
 
+- Translations now retry when the model repeats the original paragraph alongside its translation. Eddy also hides separate copies of the source in previously saved translations, even offline.
+- In the web reader, bilingual mode shows unchanged paragraphs, captions and table cells only once.
+
 - Web reading positions can now land on reply headers. Opening a post during the mobile pane animation no longer leaves the intended text far below the top, and inline images and formulas each count as one position.
 
 - The web reader keeps its single-column layout, navigation controls and reading position when you rotate a phone.

@@ -145,6 +145,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On Mac, iPhone and iPad, translations no longer repeat the original paragraph on a separate line. This also applies to saved translations.
+
 - Unfolding iPhone Duo into landscape with the sidebar open shows it alongside the article list at the saved width. Folding again keeps the list on the cover display, even when an article is open behind it.
 - On iPhone Duo, switching between full-screen reading and the article list keeps your place in the text.
 - On iPhone Duo, holding the progress ring expands it into Mark as Read. In landscape, reader controls stay visible while scrolling, and the sidebar button stays with the list.

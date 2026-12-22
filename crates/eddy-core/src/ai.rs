@@ -173,6 +173,29 @@ pub(crate) fn artifact_key(parts: &[&str]) -> String {
     )
 }
 
+pub(crate) fn article_segments(doc: &Document, title: String) -> Vec<Segment> {
+    let mut segments = translation_segments(doc);
+    segments.insert(
+        0,
+        Segment {
+            id: "title".into(),
+            text: title,
+        },
+    );
+    segments
+}
+
+// The reply format is stricter, but good translations (including ones
+// synced by older clients) remain usable offline under the same keys.
+fn read_translations(
+    payload: &str,
+    source: &[Segment],
+) -> serde_json::Result<HashMap<String, String>> {
+    let mut translations = serde_json::from_str(payload)?;
+    eddy_ai::remove_source_echoes(source, &mut translations);
+    Ok(translations)
+}
+
 fn today() -> String {
     // UTC day; good enough for a soft daily budget.
     let days = eddy_model::now_ms() / 86_400_000;
@@ -437,6 +460,7 @@ impl Inner {
         let settings = self.ai_settings()?;
         let provider = self.provider_for(&settings, AiRole::Translation)?;
         let (doc, title) = self.ai_document(item_id)?;
+        let segments = article_segments(&doc.document, title);
         let target = settings.target_language.clone();
         let identity = provider.cache_identity();
         let item_key = crate::routing::result_key(item_id, &doc.version.hash, &settings, false);
@@ -454,7 +478,7 @@ impl Inner {
         }
         if !force
             && let Some(payload) = self.store.ai_artifact(&item_key)?
-            && let Ok(segments) = serde_json::from_str::<HashMap<String, String>>(&payload)
+            && let Ok(segments) = read_translations(&payload, &segments)
         {
             if let Some(cb) = &on_batch {
                 cb(&segments);
@@ -486,19 +510,11 @@ impl Inner {
             )?;
             Ok(())
         };
-        let mut segments = translation_segments(&doc.document);
-        segments.insert(
-            0,
-            eddy_doc::Segment {
-                id: "title".into(),
-                text: title,
-            },
-        );
         // Paragraphs already in the target language never go to the model.
         let (mut segments, mut skipped) = needing_translation(segments, &target);
         // Continue on the same or an explicitly confirmed new provider.
         if !force && let Some(raw) = self.store.ai_artifact(&partial_key)? {
-            let done: HashMap<String, String> = serde_json::from_str(&raw)?;
+            let done = read_translations(&raw, &segments)?;
             segments.retain(|part| !done.contains_key(&part.id));
             skipped.extend(done);
         }
@@ -534,7 +550,7 @@ impl Inner {
             } else {
                 self.store
                     .ai_artifact(key)?
-                    .and_then(|p| serde_json::from_str::<HashMap<String, String>>(&p).ok())
+                    .and_then(|p| read_translations(&p, &batches[i]).ok())
             };
             match cached {
                 Some(r) => {
@@ -581,7 +597,7 @@ impl Inner {
                             && let Some(r) = self
                                 .store
                                 .ai_artifact(key)?
-                                .and_then(|p| serde_json::from_str(&p).ok())
+                                .and_then(|p| read_translations(&p, batch).ok())
                         {
                             return Ok(r);
                         }
@@ -1273,10 +1289,12 @@ impl Engine {
         let key = crate::routing::result_key(item_id, &doc.version.hash, &settings, false);
         for (cache, complete) in [(&key, true), (&format!("{key}.partial"), false)] {
             if let Some(payload) = self.inner.store.ai_artifact(cache)? {
+                let title = self.item(item_id)?.ok_or(EngineError::NotFound)?.item.title;
+                let source = article_segments(&doc.document, title);
                 return Ok(Some(TranslationResult {
                     content_hash: doc.version.hash,
                     target_language: settings.target_language,
-                    segments: serde_json::from_str(&payload)?,
+                    segments: read_translations(&payload, &source)?,
                     cached: true,
                     complete,
                 }));

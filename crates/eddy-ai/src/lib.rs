@@ -17,8 +17,8 @@ pub use settings::{
     AiSettings, AutoAction, AutoRule, MAX_CONCURRENCY, ProviderSettings, RuleScope, lang_code_for,
 };
 pub use tasks::{
-    PROMPT_VERSION, Summary, TagResult, batches, summarize, tag, translate_batch,
-    validate_translations,
+    PROMPT_VERSION, Summary, TagResult, batches, remove_source_echoes, summarize, tag,
+    translate_batch, validate_translations,
 };
 
 #[derive(Debug, thiserror::Error)]

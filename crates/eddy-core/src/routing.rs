@@ -432,6 +432,8 @@ impl Engine {
         }
         let mixed = !req.completed.is_empty();
         let mut reset = req.force && !p.summary;
+        // A paired server can still be running an older reply parser.
+        let mut source = None;
         loop {
             let mut r = client.reader_ai(&req).await?;
             if reset && r.error.is_none() && !r.job.is_empty() {
@@ -447,6 +449,17 @@ impl Engine {
                 r.segments.retain(|id, _| !all.contains_key(id));
             }
             if !r.segments.is_empty() {
+                let segments = source.get_or_insert_with(|| {
+                    // Don't compare a reply with a newer edition that arrived
+                    // during the request, or fail the job if it was evicted.
+                    self.inner
+                        .ai_document(&p.item)
+                        .ok()
+                        .filter(|(doc, _)| doc.version.hash == p.hash)
+                        .map(|(doc, title)| crate::ai::article_segments(&doc.document, title))
+                        .unwrap_or_default()
+                });
+                eddy_ai::remove_source_echoes(segments, &mut r.segments);
                 if let Some(callback) = &cb {
                     callback(&r.segments)
                 }
