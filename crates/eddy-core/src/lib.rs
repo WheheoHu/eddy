@@ -14,6 +14,7 @@ mod hub;
 mod images;
 mod import;
 mod media;
+mod media_policy;
 mod native_host;
 mod pdf_layout;
 mod pdf_listing;
@@ -74,6 +75,7 @@ pub use import::{
     PdfText,
 };
 pub use media::{GalleryEntry, GalleryScope};
+pub use media_policy::MediaEgressPolicy;
 pub use native_host::{CHROME_EXTENSION_ID, NATIVE_HOST_NAME, install_native_host};
 pub use platform::{LogLevel, MemoryPlatform, Platform};
 pub use progress::{ResumePoint, SeriesInfo};

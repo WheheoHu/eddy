@@ -23,12 +23,13 @@ eddy-store = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
+roxmltree = "0.20"
 scraper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 url = { workspace = true }
 uuid = { workspace = true }
 whatlang = "0.18"

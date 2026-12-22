@@ -270,6 +270,7 @@ impl EddyEngine {
             EngineOptions {
                 default_cache_limit,
                 server_role: false,
+                media_egress_policy: Default::default(),
             },
         )?;
         engine.set_pdf_reader(Some(Arc::new(eddy_pdf::PdfiumReader::new())));

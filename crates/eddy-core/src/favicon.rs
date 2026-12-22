@@ -7,6 +7,8 @@ use eddy_model::ids::sha256_hex;
 use eddy_model::now_ms;
 
 use crate::engine::{Engine, Inner};
+use crate::images::verified_image;
+use crate::media_policy::read_limited;
 use crate::{LogLevel, Result};
 
 /// A site found to have no icon is asked again after this long.
@@ -86,11 +88,10 @@ impl Inner {
         match key {
             Some(key) => match self.store.get_blob(&key)? {
                 Some(bytes) => {
-                    let mime = self
-                        .store
-                        .blob_mime(&key)?
-                        .unwrap_or_else(|| "image/*".into());
-                    Ok(Some(Some((bytes, mime))))
+                    let Ok((bytes, mime)) = verified_image(bytes, MAX_ICON_BYTES) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(Some((bytes, mime.into()))))
                 }
                 // Evicted from the cache.
                 None => Ok(None),
@@ -121,25 +122,22 @@ impl Inner {
             }
         }
         for candidate in candidates {
-            let Ok(response) = self.http.get(&candidate).timeout(TIMEOUT).send().await else {
+            let Ok(candidate) = url::Url::parse(&candidate) else {
+                continue;
+            };
+            let Ok(response) = self.get_media(candidate, None, TIMEOUT).await else {
                 continue;
             };
             reached = true;
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|n| n as usize > MAX_ICON_BYTES)
-            {
+            if !response.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = response.bytes().await else {
+            let Ok(bytes) = read_limited(response, MAX_ICON_BYTES, MAX_ICON_BYTES).await else {
                 continue;
             };
             // Sites answer a missing favicon with a page as often as with 404.
-            if bytes.len() <= MAX_ICON_BYTES
-                && let Some(mime) = image_kind(&bytes)
-            {
-                return Lookup::Found(bytes.to_vec(), mime);
+            if let Ok((bytes, mime)) = verified_image(bytes, MAX_ICON_BYTES) {
+                return Lookup::Found(bytes, mime);
             }
         }
         if reached {
@@ -153,28 +151,24 @@ impl Inner {
 impl Inner {
     /// Whether the page answered at all, and the icons it names.
     async fn icons_named_at(&self, page: &url::Url) -> (bool, Vec<String>) {
-        let response = match self.http.get(page.clone()).timeout(TIMEOUT).send().await {
+        let response = match self.get_media(page.clone(), None, TIMEOUT).await {
             Ok(response) => response,
             Err(e) => {
                 self.platform.log(
                     LogLevel::Info,
-                    &format!("icon: {} not reached: {}", host(page), e.without_url()),
+                    &format!("icon: {} not reached: {}", host(page), e),
                 );
                 return (false, Vec::new());
             }
         };
         let base = response.url().to_string();
-        let fits = response
-            .content_length()
-            .is_none_or(|n| n as usize <= MAX_PAGE_BYTES);
-        if !response.status().is_success() || !fits {
+        if !response.status().is_success() {
             return (true, Vec::new());
         }
-        let Ok(body) = response.bytes().await else {
+        let Ok(body) = read_limited(response, MAX_PAGE_BYTES, MAX_PAGE_BYTES).await else {
             return (true, Vec::new());
         };
-        let head = &body[..body.len().min(MAX_PAGE_BYTES)];
-        let mut named = eddy_extract::icon_links(&String::from_utf8_lossy(head), &base);
+        let mut named = eddy_extract::icon_links(&String::from_utf8_lossy(&body), &base);
         named.truncate(MAX_CANDIDATES);
         (true, named)
     }
@@ -184,32 +178,15 @@ fn host(url: &url::Url) -> &str {
     url.host_str().unwrap_or_default()
 }
 
-/// The kind of image the bytes are, by how they begin; `None` for anything
-/// else, whatever the server called it.
-fn image_kind(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0, 0, 1, 0]) {
-        Some("image/x-icon")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_lowercase();
-        let start = start.trim_start_matches('\u{feff}').trim_start();
-        let svg = start.starts_with("<svg")
-            || ((start.starts_with("<?xml") || start.starts_with("<!--"))
-                && start.contains("<svg"));
-        svg.then_some("image/svg+xml")
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::image_kind;
+    use super::*;
+
+    fn image_kind(bytes: &[u8]) -> Option<&'static str> {
+        verified_image(bytes.to_vec(), MAX_ICON_BYTES)
+            .ok()
+            .map(|(_, mime)| mime)
+    }
 
     #[test]
     fn images_are_told_by_how_they_begin() {
@@ -229,5 +206,67 @@ mod tests {
         assert_eq!(image_kind(b"<!doctype html><html><body>Not Found"), None);
         assert_eq!(image_kind(b"<?xml version=\"1.0\"?><rss/>"), None);
         assert_eq!(image_kind(b""), None);
+    }
+
+    #[test]
+    fn additional_raster_signatures() {
+        for (raw, expected) in [
+            (&b"\0\0\0\x10ftypavif\0\0\0\0"[..], "image/avif"),
+            (b"\0\0\0\x14ftypmif1\0\0\0\0avis", "image/avif"),
+            (b"BM\x0e\0\0\0\0\0\0\0\x0e\0\0\0", "image/bmp"),
+            (b"II*\0", "image/tiff"),
+            (b"MM\0*", "image/tiff"),
+        ] {
+            assert_eq!(image_kind(raw), Some(expected));
+        }
+        assert_eq!(image_kind(b"\0\0\0\x10ftypmp42\0\0\0\0avif"), None);
+        assert_eq!(image_kind(b"\x89PNG"), None);
+    }
+
+    #[test]
+    fn svg_requires_a_complete_safe_document() {
+        for invalid in [
+            "<svg><path></svg>",
+            "<svg",
+            "<svgish/>",
+            "<svg/><svg/>",
+            "<html><svg/></html>",
+            "<svg xmlns='http://example.invalid'/>",
+            "<!DOCTYPE svg [<!ENTITY x SYSTEM 'file:///missing'>]><svg>&x;</svg>",
+        ] {
+            assert_eq!(image_kind(invalid.as_bytes()), None);
+        }
+        let deep = format!("<svg>{}{}</svg>", "<g>".repeat(2000), "</g>".repeat(2000));
+        assert_eq!(image_kind(deep.as_bytes()), None);
+
+        let input = br##"<?xml-stylesheet href="external"?>
+            <svg xmlns="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink"
+                 onload="evil()" xml:base="https://external/">
+              <script>evil()</script><foreignObject><p>evil</p></foreignObject>
+              <style>evil</style><set attributeName="href" to="evil"/>
+              <g ONClick="evil"><a l:href="java&#x73;cript:evil()"/>
+              <a href="data:text/html,evil"/><use href="https://external/"/>
+              <path id="ok" fill="url(#gradient)"/><use l:href="#ok"/></g>
+            </svg>"##;
+        let (clean, mime) = verified_image(input.to_vec(), MAX_ICON_BYTES).unwrap();
+        assert_eq!(mime, "image/svg+xml");
+        let svg = std::str::from_utf8(&clean).unwrap();
+        for removed in [
+            "evil",
+            "external",
+            "onload",
+            "script",
+            "foreignObject",
+            "ONClick",
+            "data:",
+            "<set",
+        ] {
+            assert!(!svg.contains(removed), "{removed}");
+        }
+        assert!(svg.contains("url(#gradient)") && svg.contains("#ok"));
+        assert_eq!(
+            verified_image(clean.clone(), MAX_ICON_BYTES).unwrap().0,
+            clean
+        );
     }
 }

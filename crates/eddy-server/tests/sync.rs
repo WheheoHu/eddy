@@ -35,7 +35,7 @@ fn book() -> Vec<u8> {
 <manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="i" href="i.png" media-type="image/png"/></manifest>
 <spine><itemref idref="c"/></spine></package>"#),
         ("c.xhtml", br#"<html><body><h1>Radiance</h1><p>Radiance is constant along rays in a vacuum.</p><img src="i.png"/></body></html>"#),
-        ("i.png", b"\x89PNG-figure"),
+        ("i.png", b"\x89PNG\r\n\x1a\n-figure"),
         ("mimetype", b"application/epub+zip"),
     ];
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -188,7 +188,10 @@ async fn standalone_client_migrates_and_a_second_device_joins() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(b.image(&figure, None).await.unwrap().0, b"\x89PNG-figure");
+    assert_eq!(
+        b.image(&figure, None).await.unwrap().0,
+        b"\x89PNG\r\n\x1a\n-figure"
+    );
 
     let feed_doc = b
         .document(&find(&b, "Unread elsewhere").item.id)

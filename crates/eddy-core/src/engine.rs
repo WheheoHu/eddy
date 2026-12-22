@@ -23,6 +23,8 @@ pub struct EngineOptions {
     /// published as ops for clients, and client-side processing (full text,
     /// AI) is off.
     pub server_role: bool,
+    /// Only image and feed icon downloads use this policy.
+    pub media_egress_policy: crate::MediaEgressPolicy,
 }
 
 impl Default for EngineOptions {
@@ -30,6 +32,7 @@ impl Default for EngineOptions {
         EngineOptions {
             default_cache_limit: 2 * 1024 * 1024 * 1024,
             server_role: false,
+            media_egress_policy: Default::default(),
         }
     }
 }
@@ -114,6 +117,7 @@ pub(crate) struct Inner {
     pub platform: Arc<dyn Platform>,
     pub clock: HlcClock,
     pub http: reqwest::Client,
+    pub media_http: reqwest::Client,
     pub upstream: RwLock<Option<Arc<dyn Upstream>>>,
     pub direct: RwLock<Option<Arc<DirectUpstream>>>,
     pub refresh_lock: tokio::sync::Mutex<()>,
@@ -203,6 +207,9 @@ impl Engine {
             ))
             .build()
             .map_err(|e| EngineError::Network(e.to_string()))?;
+        let media_http = crate::media_policy::client_builder()
+            .build()
+            .map_err(|e| EngineError::Network(e.without_url().to_string()))?;
         let fetcher = Fetcher::new(Default::default(), None)
             .map_err(|e| EngineError::Network(e.to_string()))?;
         let inner = Arc::new_cyclic(|me| Inner {
@@ -211,6 +218,7 @@ impl Engine {
             platform,
             clock: HlcClock::new(device_id),
             http,
+            media_http,
             upstream: RwLock::new(None),
             direct: RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),

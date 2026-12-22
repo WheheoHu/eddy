@@ -2583,7 +2583,7 @@ impl PdfReader for FakePdfReader {
             .ok()?
             .starts_with(b"%PDF-")
             .then_some(())?;
-        (page == 1 && index == 4).then(|| (b"\x89PNG figure".to_vec(), "image/png"))
+        (page == 1 && index == 4).then(|| (b"\x89PNG\r\n\x1a\n figure".to_vec(), "image/png"))
     }
 }
 
@@ -2656,7 +2656,7 @@ async fn pdf_import_reads_text_through_the_platform_and_tracks_pages() {
     let (bytes, mime) = engine.image(&figure, None).await.unwrap();
     assert_eq!(
         (bytes.as_slice(), mime.as_str()),
-        (&b"\x89PNG figure"[..], "image/png")
+        (&b"\x89PNG\r\n\x1a\n figure"[..], "image/png")
     );
     assert!(
         engine
@@ -3437,7 +3437,7 @@ async fn images_refused_without_a_referer_are_asked_for_again_with_one() {
             if req.headers.contains_key("referer") {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "image/png")
-                    .set_body_bytes(b"\x89PNG".to_vec())
+                    .set_body_bytes(b"\x89PNG\r\n\x1a\n".to_vec())
             } else {
                 ResponseTemplate::new(403)
             }
@@ -3470,7 +3470,7 @@ async fn images_refused_without_a_referer_are_asked_for_again_with_one() {
         .unwrap();
     assert_eq!(
         (bytes.as_slice(), mime.as_str()),
-        (&b"\x89PNG"[..], "image/png")
+        (&b"\x89PNG\r\n\x1a\n"[..], "image/png")
     );
     assert_eq!(
         referers(&cdn.received_requests().await.unwrap()),
