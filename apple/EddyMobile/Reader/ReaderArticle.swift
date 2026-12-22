@@ -230,7 +230,7 @@ struct MobileArticleBuilder {
         }
         if flags & 128 != 0 { face = face.withSize(face.pointSize * 0.85) }
         if flags & 256 != 0 { attrs[.backgroundColor] = palette.highlight }
-        if let link, let url = URL(string: link), let scheme = url.scheme?.lowercased(), ["http", "https", "epub", "mailto"].contains(scheme) {
+        if let link, let url = URL(string: link), url.scheme == "epub" || BrowserLink(url) != nil {
             attrs[.link] = url
         }
         attrs[.font] = face

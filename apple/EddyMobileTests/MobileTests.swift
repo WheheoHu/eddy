@@ -822,6 +822,66 @@ extension MobileTests {
     }
 
     @MainActor
+    func testDuoFocusYieldsOnlyAtBrowserHistoryEdge() {
+        for x: CGFloat in [0, 15, 30] {
+            XCTAssertTrue(PaneSwipe.yieldsToBrowser(x: x, canGoBack: true))
+            XCTAssertFalse(PaneSwipe.yieldsToBrowser(x: x, canGoBack: false))
+        }
+        XCTAssertFalse(PaneSwipe.yieldsToBrowser(x: 31, canGoBack: true))
+    }
+
+    @MainActor
+    func testGallerySessionAndRailAcrossUnfold() {
+        let engine = ReaderEngine(noHandle: .init())
+        let browser = GalleryBrowser()
+        let compact = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        compact.listing.resize(width: 390, height: 154)
+        compact.position.anchor = "top"
+        browser.open("post", in: compact)
+        compact.position.pages["post"] = 3
+        let split = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        split.listing.resize(width: 951, height: 154)
+        XCTAssertTrue(compact.listing === split.listing)
+        XCTAssertEqual(browser.opened?.position.openedID, "post")
+        XCTAssertEqual(split.position.pages["post"], 3)
+        XCTAssertEqual(split.position.anchor, "top")
+        browser.opened = nil
+        XCTAssertEqual(compact.position.anchor, "post")
+        let unread = browser.session(engine: engine, scope: .all, unreadOnly: true, changed: {})
+        XCTAssertNil(unread.position.anchor)
+        XCTAssertNil(unread.position.pages["post"])
+        let restored = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        XCTAssertEqual(restored.position.anchor, "post")
+        XCTAssertEqual(restored.position.pages["post"], 3)
+        XCTAssertTrue(MobilePanes.readerVisible(split: true, docked: false, place: .list, sources: false, mode: .feeds))
+        XCTAssertFalse(MobilePanes.readerVisible(split: true, docked: true, place: .reader, sources: false, mode: .gallery))
+        XCTAssertFalse(MobilePanes.readerVisible(split: true, docked: true, place: .reader, sources: true, mode: .library))
+        XCTAssertFalse(MobilePanes.readerVisible(split: false, docked: false, place: .list, sources: false, mode: .feeds))
+    }
+
+    @MainActor
+    func testBrowserIgnoresCancelledAndSupersededNavigationErrors() throws {
+        let url = try XCTUnwrap(URL(string: "https://reader.example.test/"))
+        let page = BrowserPage(url: url, engine: ReaderEngine(noHandle: .init()))
+        let web = page.view
+        let first = try XCTUnwrap(web.loadHTMLString("first", baseURL: url))
+        let second = try XCTUnwrap(web.loadHTMLString("second", baseURL: url))
+        page.webView(web, didStartProvisionalNavigation: first)
+        page.webView(web, didStartProvisionalNavigation: second)
+        page.webView(web, didFail: first, withError: URLError(.timedOut))
+        page.webView(web, didFinish: first)
+        XCTAssertTrue(page.busy)
+        XCTAssertNil(page.message)
+        page.webView(web, didFailProvisionalNavigation: second, withError: URLError(.cancelled))
+        XCTAssertNil(page.message)
+        page.webView(web, didStartProvisionalNavigation: second)
+        page.message = "Previous error"
+        page.webView(web, didFinish: second)
+        XCTAssertNil(page.message)
+        XCTAssertNil(BrowserLink(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+    }
+
+    @MainActor
     func testBrowserPageIsLocalAndResetsOnNavigation() async throws {
         let engine = ReaderEngine(noHandle: .init())
         engine.settings = aiDefaults
@@ -844,7 +904,11 @@ extension MobileTests {
         XCTAssertEqual(page.language,.original)
         XCTAssertEqual(page.needsSetup?.id,.translation)
         page.summary = SummaryView(tldr: "Old", points: [], cached: false)
-        page.resetPage()
+        _ = try await page.view.evaluateJavaScript("history.pushState({}, '', '/next')")
+        for _ in 0..<100 where page.reader { try await Task.sleep(for: .milliseconds(10)) }
+        let removed = try await page.view.evaluateJavaScript("!document.getElementById('eddy-reader-style')")
+        XCTAssertEqual(removed as? Bool, true)
+        XCTAssertEqual(page.url.path, "/next")
         XCTAssertFalse(page.reader)
         XCTAssertNil(page.summary)
         XCTAssertNil(page.needsSetup)

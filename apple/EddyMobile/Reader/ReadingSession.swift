@@ -150,7 +150,7 @@ final class ReadingSession {
     var canTranslate: Bool { hasText && (canGenerateTranslation || translation?.segments.isEmpty == false) }
     var canSummarize: Bool { summary != nil || (hasText && canGenerateSummary) }
     var sourceURL: URL? {
-        guard let url = itemURL, ["http", "https"].contains(url.scheme?.lowercased()) else { return nil }
+        guard let url = itemURL, BrowserLink(url) != nil else { return nil }
         return url
     }
 

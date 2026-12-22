@@ -9,10 +9,8 @@ import WebKit
 /// owns a player, so a neighboring page cannot start audio in the background.
 struct GalleryViewer: View {
     let listing: GalleryListing
-    @State var currentID: String?
-    @Binding var hideTile: Bool
-    let destination: (String) -> CGRect?
-    let onView: (String) -> Void
+    let position: GalleryBrowser.Position
+    private var currentID: String? { position.openedID }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drag: CGFloat = 0
@@ -40,7 +38,7 @@ struct GalleryViewer: View {
                 .contentShape(Rectangle())
         }
         .gesture(PaneSwipe(leftEdgeOnly: true, update: { distance in
-            if !hideTile { hideTile = true }
+            if !position.hideTile { position.hideTile = true }
             drag = distance
         }) { _, commit in
             if commit {
@@ -55,7 +53,7 @@ struct GalleryViewer: View {
         .allowsHitTesting(!closing)
         .presentationBackground(.clear)
         .environment(\.openURL, OpenURLAction { url in
-            guard let link = BrowserLink(url) else { return .systemAction }
+            guard let link = BrowserLink(url) else { return .discarded }
             browser = link
             return .handled
         })
@@ -69,8 +67,8 @@ struct GalleryViewer: View {
 
     private func close() {
         guard !closing else { return }
-        hideTile = true
-        let tile = reduceMotion ? nil : currentID.flatMap(destination)
+        position.hideTile = true
+        let tile = !reduceMotion && position.tile?.id == currentID ? position.tile?.frame : nil
         withAnimation(tile != nil ? .spring(duration: 0.36, bounce: 0.05) : .easeOut(duration: 0.18)) {
             landing = tile
             closing = true
@@ -81,7 +79,7 @@ struct GalleryViewer: View {
         // Finish on the grid's own cover, even if a different photo in the
         // album was being viewed. Suppress the modal's second slide animation.
         withAnimation(.easeInOut(duration: 0.14).delay(landing == nil ? 0 : 0.21), completionCriteria: .removed) {
-            hideTile = false
+            position.hideTile = false
             faded = true
         } completion: {
             var transaction = Transaction()
@@ -108,7 +106,9 @@ struct GalleryViewer: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(posts) { post in
-                            GalleryAlbum(listing: listing, post: post, active: currentID == post.id, motion: motion)
+                            GalleryAlbum(listing: listing, post: post, active: currentID == post.id, motion: motion,
+                                         page: Binding(get: { position.pages[post.id] ?? 0 },
+                                                       set: { position.pages[post.id] = $0 }))
                                 .frame(width: viewport.size.width, height: viewport.size.height)
                                 .clipped()
                                 .accessibilityHidden(currentID != post.id)
@@ -120,10 +120,12 @@ struct GalleryViewer: View {
                 .contentMargins(.vertical, 0, for: .scrollContent)
                 .scrollIndicators(.hidden)
                 .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
-                .scrollPosition(id: $currentID, anchor: .center)
+                .scrollPosition(id: Binding(get: { currentID }, set: { id in
+                    // SwiftUI briefly reports no target while the viewport resizes.
+                    if let id, position.openedID != nil { position.openedID = id }
+                }), anchor: .center)
                 .onChange(of: currentID, initial: true) { _, id in
                     guard let id, let index = posts.firstIndex(where: { $0.id == id }) else { return }
-                    onView(id)
                     listing.setRead(posts[index], true)
                     if index >= posts.count - 8 { listing.loadMore() }
                 }
@@ -219,7 +221,7 @@ private struct GalleryAlbum: View {
     let post: GalleryPost
     let active: Bool
     let motion: GalleryMotion
-    @State private var page = 0
+    @Binding var page: Int
 
     var body: some View {
         let items = post.media?.items ?? []
@@ -232,7 +234,7 @@ private struct GalleryAlbum: View {
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
-                .onChange(of: items.count) { if !items.indices.contains(page) { page = 0 } }
+                .onChange(of: items.count, initial: true) { if !items.indices.contains(page) { page = 0 } }
                 if items.count > 1 { strip(items).opacity(motion.controlsOpacity) }
             } else if post.resolving || !post.resolved && post.media == nil {
                 ProgressView()

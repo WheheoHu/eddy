@@ -331,7 +331,7 @@ private struct OpenReader: View {
         }
         .sheet(item: $browserSheet) { InAppBrowser(url: $0.url, engine: session.engine) }
         .environment(\.openURL, OpenURLAction { url in
-            guard let link = BrowserLink(url) else { return .systemAction }
+            guard let link = BrowserLink(url) else { return .discarded }
             session.browser = link
             return .handled
         })
