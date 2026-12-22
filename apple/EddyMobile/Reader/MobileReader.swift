@@ -286,7 +286,7 @@ private struct OpenReader: View {
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
                                         translationRevision: session.translationRevision, palette: palette)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
-                            target: session.textTarget, visible: input.visible,
+                            target: session.textTarget, visible: input.visible, width: width,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)

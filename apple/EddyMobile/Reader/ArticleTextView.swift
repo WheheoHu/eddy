@@ -48,6 +48,7 @@ struct ArticleTextView: UIViewRepresentable {
     let style: MobileTextStyle
     let target: ReadingTarget?
     let visible: Bool
+    let width: CGFloat
     let insets: UIEdgeInsets
     let previous: ItemView?
     let next: ItemView?
@@ -115,9 +116,9 @@ struct ArticleTextView: UIViewRepresentable {
         }
         let rebuild = coordinator.article == nil || old.document.contentHash != document.contentHash || old.style != style
         let jump = coordinator.lastTarget != target?.token
-        let resize = text.textContainerInset != insets
+        let resize = old.width != width || text.textContainerInset != insets
         guard rebuild || jump || resize else { return }
-        let anchor = jump ? target : coordinator.position()
+        let anchor = jump ? target : coordinator.pendingAnchor ?? coordinator.position()
         coordinator.lastTarget = target?.token
         if resize { text.textContainerInset = insets }
         if rebuild {
@@ -129,7 +130,7 @@ struct ArticleTextView: UIViewRepresentable {
                 text.attributedText = article.text
             }
         }
-        coordinator.restore(anchor, userJump: jump && !rebuild)
+        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: old.width != width)
     }
 
     @MainActor
@@ -142,6 +143,7 @@ struct ArticleTextView: UIViewRepresentable {
         var lastTarget: UUID?
         private var layoutRevision = 0
         private var positioning = false
+        private(set) var pendingAnchor: ReadingTarget?
         private var tapStart = CGPoint.zero
         private var travel = ReadingTravel()
         private var lastY: CGFloat = 0
@@ -187,8 +189,9 @@ struct ArticleTextView: UIViewRepresentable {
             return article.anchor(at: start + (line?.characterRange.location ?? 0))
         }
 
-        func restore(_ target: ReadingTarget?, userJump: Bool) {
+        func restore(_ target: ReadingTarget?, userJump: Bool, reflow: Bool) {
             positioning = true
+            pendingAnchor = target
             layoutRevision += 1
             let revision = layoutRevision
             textView?.afterLayout = { [weak self] in
@@ -196,17 +199,38 @@ struct ArticleTextView: UIViewRepresentable {
                 view.layoutIfNeeded()
                 if let target, let location = self.article?.location(of: target) {
                     self.scroll(view, to: location)
+                    // TextKit can adjust estimated fragment heights again after
+                    // a width change. Verify once after the new viewport settles.
+                    if reflow, self.position()?.block != target.block {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.layoutRevision == revision else { return }
+                            view.layoutIfNeeded()
+                            if !view.isDragging, !view.isDecelerating, self.position()?.block != target.block {
+                                if let manager = view.textLayoutManager {
+                                    manager.invalidateLayout(for: manager.documentRange)
+                                }
+                                self.scroll(view, to: location)
+                            }
+                            self.didPosition(view, target: target, userJump: userJump)
+                        }
+                        return
+                    }
                 } else {
                     view.setContentOffset(.zero, animated: false)
                 }
-                self.positioning = false
-                self.measure()
-                if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
-                    self.report(view)
-                }
-                self.owner.onPositioned(view)
+                self.didPosition(view, target: target, userJump: userJump)
             }
             textView?.setNeedsLayout()
+        }
+
+        private func didPosition(_ view: UITextView, target: ReadingTarget?, userJump: Bool) {
+            pendingAnchor = nil
+            positioning = false
+            measure()
+            if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
+                report(view)
+            }
+            owner.onPositioned(view)
         }
 
         private func scroll(_ view: UITextView, to offset: Int) {
@@ -214,6 +238,7 @@ struct ArticleTextView: UIViewRepresentable {
                   let location = manager.location(manager.documentRange.location, offsetBy: offset) else { return }
             if let prefix = NSTextRange(location: manager.documentRange.location, end: location) {
                 manager.ensureLayout(for: prefix)
+                view.layoutIfNeeded()
             }
             guard let fragment = manager.textLayoutFragment(for: location) else {
                 view.scrollRangeToVisible(NSRange(location: offset, length: 1))

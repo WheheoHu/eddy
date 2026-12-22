@@ -180,6 +180,7 @@ struct ReadConfirmation: View {
 /// zoomed PDF panning stay with their own recognizers.
 struct PaneSwipe: UIGestureRecognizerRepresentable {
     var leftEdgeOnly = false
+    var enabled = true
     let update: (CGFloat) -> Void
     let finish: (_ distance: CGFloat, _ commit: Bool) -> Void
 
@@ -198,6 +199,10 @@ struct PaneSwipe: UIGestureRecognizerRepresentable {
         pan.maximumNumberOfTouches = 1
         pan.delegate = context.coordinator
         return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        pan.isEnabled = enabled
     }
 
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {

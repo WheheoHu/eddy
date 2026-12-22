@@ -2,6 +2,27 @@ import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
+    func testRotationKeepsListFilterAndControls() {
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        defer { device.orientation = .portrait }
+        device.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launch()
+        let unread = app.segmentedControls.buttons["Unread"]
+        XCTAssertTrue(unread.waitForExistence(timeout: 15))
+        unread.tap()
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait, .landscapeRight, .portrait] {
+            device.orientation = orientation
+            XCTAssertEqual(app.frame.width > app.frame.height, orientation.isLandscape)
+            XCTAssertTrue(unread.waitForExistence(timeout: 5))
+            XCTAssertTrue(unread.isSelected)
+            XCTAssertTrue(unread.isHittable)
+            XCTAssertTrue(app.buttons["Add"].isHittable)
+        }
+    }
+
     func testModesAndAddMenu() {
         continueAfterFailure = false
         let app = XCUIApplication()

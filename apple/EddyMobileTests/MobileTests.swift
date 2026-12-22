@@ -569,7 +569,7 @@ extension MobileTests {
 }
 
 extension MobileTests {
-    private final class ReaderEngine: EddyEngine, @unchecked Sendable {
+    private class ReaderEngine: EddyEngine, @unchecked Sendable {
         var settings: AiSettingsView?
         var keyed = false
         var cached = false
@@ -643,6 +643,105 @@ extension MobileTests {
             if force { throw URLError(.notConnectedToInternet) }
             return SummaryView(tldr: "New summary", points: ["One"], cached: false)
         }
+    }
+
+    private final class RotationEngine: ReaderEngine, @unchecked Sendable {
+        let translationGate = AsyncStream<Void>.makeStream()
+        var requests = 0
+        var cancellations = 0
+
+        override func setSyncListener(listener: SyncListener?) {}
+        override func item(id: String) throws -> ItemView? { nil }
+        override func items(query: ItemQueryView) throws -> [ItemView] { [] }
+        override func overview() throws -> OverviewView { throw URLError(.notConnectedToInternet) }
+        override func setTranslationFocus(itemId: String, blockId: String) {}
+        override func translatedRuns(text: String) -> [RunView] {
+            [RunView(text: text, style: 0, link: nil, math: false, image: nil)]
+        }
+        override func recordProgress(itemId: String, blockId: String, offset: UInt32,
+                                     atEnd: Bool, force: Bool) throws -> Double? { nil }
+
+        override func document(itemId: String) async throws -> DocumentView? {
+            let blocks = (0..<60).map { i in
+                let run = RunView(text: "Paragraph \(i) " + String(repeating: "reading ", count: 15),
+                                  style: 0, link: nil, math: false, image: nil)
+                return BlockView(id: i == 0 ? "first" : "b\(i)", quoteDepth: 0, commentDepth: 0,
+                                 kind: .paragraph(runs: [run]))
+            }
+            return DocumentView(contentHash: "v1", origin: .feed, format: .article,
+                                sourceUrl: nil, blocks: blocks, pages: [])
+        }
+
+        override func cancelTranslation(itemId: String) { cancellations += 1 }
+        override func translate(itemId: String, force: Bool, listener: TranslationListener?) async throws -> TranslationView {
+            requests += 1
+            listener?.onBatch(segments: ["first": "Partial"])
+            for await _ in translationGate.stream {}
+            return try await super.translate(itemId: itemId, force: force, listener: listener)
+        }
+    }
+
+    @MainActor
+    func testReaderRotationKeepsTranslationAndPosition() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.settings = aiDefaults
+        engine.keyed = true
+        defer { engine.translationGate.continuation.finish() }
+        let reading = MobileReading(item: readerItem, contents: [readerItem])
+        let host = UIHostingController(rootView: MobilePanes(initialReading: reading).environment(MobileModel(engine: engine)))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.isHidden = false
+        defer { window.isHidden = true }
+        parent.addChild(host)
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+
+        func article(in view: UIView) -> ArticleTextView.ReaderTextView? {
+            if let text = view as? ArticleTextView.ReaderTextView { return text }
+            for child in view.subviews {
+                if let found = article(in: child) { return found }
+            }
+            return nil
+        }
+        func resize(_ width: CGFloat, _ height: CGFloat) async throws {
+            host.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        try await resize(390, 844)
+        for _ in 0..<100 where article(in: host.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let text = try XCTUnwrap(article(in: host.view))
+        let coordinator = try XCTUnwrap(text.delegate as? ArticleTextView.Coordinator)
+        let session = coordinator.owner.session
+        session.choose(.bilingual)
+        for _ in 0..<100 where !text.text.contains("Partial") { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(text.text.contains("Partial"))
+        text.setContentOffset(CGPoint(x: 0, y: 1800), animated: false)
+        let anchor = try XCTUnwrap(coordinator.position())
+        // Cross both pane boundaries and reflow within the compact tier.
+        let sizes: [(CGFloat, CGFloat)] = [(844, 390), (390, 844), (568, 320), (699, 900),
+                                           (700, 900), (820, 1180), (1180, 820), (820, 1180)]
+        for (w, h) in sizes {
+            try await resize(w, h)
+            let current = try XCTUnwrap(article(in: host.view))
+            XCTAssertTrue(current === text)
+            XCTAssertTrue(current.text.contains("Partial"))
+            XCTAssertTrue(current.text.contains("Paragraph 0 "))
+            XCTAssertEqual(coordinator.position()?.block, anchor.block, "width \(w)")
+        }
+        engine.translationGate.continuation.finish()
+        for _ in 0..<100 where session.translating { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(session.translating)
+        XCTAssertEqual(engine.requests, 1)
+        XCTAssertEqual(engine.cancellations, 0)
+        session.choose(.translation)
+        try await resize(390, 844)
+        let current = try XCTUnwrap(article(in: host.view))
+        XCTAssertTrue(current.text.contains("New"))
+        XCTAssertFalse(current.text.contains("Paragraph 0 "))
     }
 
     private var readerItem: ItemView {

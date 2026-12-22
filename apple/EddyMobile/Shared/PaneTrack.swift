@@ -49,11 +49,11 @@ struct PaneBackdrop: View {
 }
 
 struct ReaderDepth: ViewModifier {
-    let track: PaneTrack
+    let track: PaneTrack?
     let compact: Bool
 
     func body(content: Content) -> some View {
-        let amount = track.cover
+        let amount = track?.cover ?? 0
         content
             .scaleEffect(1 - (compact ? 0.04 : 0.03) * amount)
             .clipShape(RoundedRectangle(cornerRadius: (compact ? 14 : 12) * amount, style: .continuous))
