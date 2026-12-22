@@ -408,6 +408,7 @@ struct ReaderPane: View {
                 SummaryPanel(
                     id: "\(page.id.uuidString)#\(page.loads)",
                     maxHeight: paneHeight * 0.4,
+                    livePage: true,
                     waiting: page.loads == 0,
                     regenerateToken: page.summaryRegenerateToken,
                     cached: { links.first { $0.id == page.id }?.summary },
@@ -1409,6 +1410,8 @@ struct SummaryPanel: View {
     let id: String
     /// Longer summaries scroll within this height.
     let maxHeight: CGFloat
+    var livePage = false
+    private var configured: Bool { livePage ? model.localSummaryConfigured : model.summaryConfigured }
     /// What is to be summarized isn't there yet (a page still loading).
     var waiting = false
     /// Bumped by the reader (e.g. Command Palette) to force-regenerate.
@@ -1432,7 +1435,7 @@ struct SummaryPanel: View {
                     ProgressView().controlSize(.small)
                 }
                 Spacer()
-                if (summary != nil || errorText != nil), !waiting, model.summaryConfigured {
+                if (summary != nil || errorText != nil), !waiting, configured {
                     Button { triggerLoad(force: true) } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
                         .disabled(loading)
@@ -1462,15 +1465,15 @@ struct SummaryPanel: View {
             errorText = nil
             if regenerateToken != handledRegenerateToken {
                 handledRegenerateToken = regenerateToken
-                if !waiting, model.summaryConfigured { triggerLoad(force: true) }
-            } else if summary == nil, !waiting, model.summaryConfigured {
+                if !waiting, configured { triggerLoad(force: true) }
+            } else if summary == nil, !waiting, configured {
                 triggerLoad(force: false)
             }
         }
         .onChange(of: regenerateToken) { _, new in
             guard new != handledRegenerateToken else { return }
             handledRegenerateToken = new
-            guard !waiting, model.summaryConfigured else { return }
+            guard !waiting, configured else { return }
             triggerLoad(force: true)
         }
         .onDisappear {
@@ -1504,7 +1507,7 @@ struct SummaryPanel: View {
                 }
                 .opacity(loading ? 0.55 : 1)
                 .animation(.easeInOut(duration: 0.15), value: loading)
-            } else if loading || (waiting && model.summaryConfigured) {
+            } else if loading || (waiting && configured) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(loading ? "Summarizing…" : "Waiting for the page to load…").foregroundStyle(.secondary)
@@ -1514,8 +1517,10 @@ struct SummaryPanel: View {
                     Text(errorText).foregroundStyle(.secondary)
                     Button("Try Again") { triggerLoad(force: true) }
                 }
-            } else if !model.summaryConfigured {
-                Text("Add a provider in Settings → Summaries to summarize articles.").foregroundStyle(.secondary)
+            } else if !configured {
+                Text(livePage
+                     ? "Set up a local provider and API key in Settings → Summaries to summarize this web page."
+                     : "Add a provider in Settings → Summaries to summarize articles.").foregroundStyle(Theme.text2)
             } else {
                 Button("Summarize") { triggerLoad(force: false) }
             }
@@ -1526,6 +1531,7 @@ struct SummaryPanel: View {
     }
 
     private func triggerLoad(force: Bool) {
+        guard configured, !waiting else { return }
         loadTask?.cancel()
         loadGeneration += 1
         let generation = loadGeneration
