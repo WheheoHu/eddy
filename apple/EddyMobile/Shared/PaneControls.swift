@@ -71,6 +71,8 @@ struct PaneDock<Content: View>: View, Animatable {
 }
 
 struct PaneColumnBars: ViewModifier {
+    @Environment(\.paneControlsOnRail) private var onRail
+    @Environment(\.readerTrackpad) private var trackpad
     @Environment(\.paneInsets) private var insets
     let title: String
     let visible: Bool
@@ -83,7 +85,7 @@ struct PaneColumnBars: ViewModifier {
         content
             .paneBar(edge: .top, pinnedTitle: isList) {
                 HStack(spacing: 12) {
-                    if let onSidebar {
+                    if !onRail, let onSidebar {
                         Button("Sidebar", systemImage: "sidebar.left", action: onSidebar)
                             .labelStyle(.iconOnly)
                             .paneButton(scale: 0.92)
@@ -94,21 +96,21 @@ struct PaneColumnBars: ViewModifier {
                         .minimumScaleFactor(0.7)
                         .accessibilityAddTraits(.isHeader)
                         .frame(maxWidth: .infinity, minHeight: isList ? 46 : 40, alignment: .leading)
-                    if let toggleSearch {
+                    if !onRail, let toggleSearch {
                         Button(searching ? "Close Search" : "Search", systemImage: searching ? "xmark" : "magnifyingglass", action: toggleSearch)
                             .labelStyle(.iconOnly)
                             .paneButton(scale: 0.92)
                     }
                 }
-                .padding(.leading, onSidebar == nil ? 20 : 12)
+                .padding(.leading, onRail || onSidebar == nil ? 20 : 12)
                 .padding(.trailing, 16)
                 .accessibilityHidden(!visible)
-                .padding(.top, insets.top + 6)
+                .padding(.top, (trackpad ? 0 : insets.top) + 6)
                 .padding(.bottom, isList ? 12 : 4)
             }
             // Reserve the same scroll clearance with a shared or per-column dock.
             .paneBar(edge: .bottom) {
-                Color.clear.frame(height: insets.bottom + Theme.paneControlSize + 12)
+                Color.clear.frame(height: insets.bottom + (onRail ? 0 : Theme.paneControlSize + 12))
                     .allowsHitTesting(false)
             }
     }
@@ -143,6 +145,7 @@ extension View {
                         .onTapGesture(perform: target.cancel)
                         .accessibilityHidden(true)
                 }
+                .ignoresSafeArea(.container)
                 .transition(.identity)
             }
         }

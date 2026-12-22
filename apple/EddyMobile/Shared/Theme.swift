@@ -236,7 +236,17 @@ struct PanePicker<Value: Hashable>: UIViewRepresentable {
     func makeUIView(context: Context) -> UISegmentedControl {
         let config = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
         let actions = options.map { option in
-            let image = option.symbol.flatMap { UIImage(systemName: $0, withConfiguration: config) }
+            var image = option.symbol.flatMap { UIImage(systemName: $0, withConfiguration: config) }
+            // The Duo rail turns the native control so its selection lens
+            // tracks a vertical drag. Keep the individual symbols upright.
+            if context.environment.paneControlsOnRail, let icon = image {
+                let size = CGSize(width: icon.size.height, height: icon.size.width)
+                image = UIGraphicsImageRenderer(size: size).image { context in
+                    context.cgContext.translateBy(x: 0, y: size.height)
+                    context.cgContext.rotate(by: -.pi / 2)
+                    icon.draw(at: .zero)
+                }.withRenderingMode(.alwaysTemplate)
+            }
             image?.accessibilityLabel = option.title
             return UIAction(title: option.title, image: image) { [weak coordinator = context.coordinator] _ in
                 coordinator?.select(option.value)

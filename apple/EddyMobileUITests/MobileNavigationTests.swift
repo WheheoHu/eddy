@@ -2,8 +2,391 @@ import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
+    private func capture(_ name: String, fullScreen: Bool = false) {
+        let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : XCUIApplication().screenshot())
+        picture.name = name
+        picture.lifetime = .keepAlways
+        add(picture)
+    }
+
     #if compiler(>=6.4) && targetEnvironment(simulator)
-    func testDuoFoldAndFocus() throws {
+    private func launchReader(withPDF: Bool = false) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        if withPDF { app.launchEnvironment["EDDY_TEST_READER_PDF"] = "1" }
+        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
+        app.launch()
+        return app
+    }
+
+    func testDuoHalfFold() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let focus = app.buttons["Focus"].firstMatch
+        XCTAssertTrue(focus.waitForExistence(timeout: 15))
+        let divider = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        let sources = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        func adjust(_ grip: XCUIElement, by distance: CGFloat) {
+            let start = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.15, thenDragTo: start.withOffset(CGVector(dx: distance, dy: 0)))
+        }
+        adjust(divider, by: 46)
+        let width = divider.frame.midX
+        sidebar.tap()
+        XCTAssertTrue(sources.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        adjust(sources, by: 62)
+        let sideWidth = sources.frame.midX
+        hinge.angle = .pi / 2
+        XCTAssertTrue(sources.waitForNonExistence(timeout: 5))
+        let settings = app.buttons["Settings"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 4)
+        capture("HalfSources")
+        XCTAssertTrue(settings)
+        hinge.angle = .pi
+        XCTAssertTrue(sources.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(sources.frame.midX, sideWidth, accuracy: 2)
+        sidebar.tap()
+        XCTAssertTrue(divider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(divider.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(focus.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        capture("HalfLandscape")
+        hinge.angle = .pi
+        XCTAssertTrue(divider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(divider.frame.midX, width, accuracy: 2)
+        focus.tap()
+        let show = app.buttons["Show list"].firstMatch
+        XCTAssertTrue(show.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(show.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        show.tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        device.orientation = .landscapeLeft
+        XCTAssertTrue(app.descendants(matching: .any)["Duo.trackpad"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testDuoHalfFoldTrackpad() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = launchReader()
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        let grip = app.descendants(matching: .any)["Duo.padDivider"].firstMatch
+        let slider = app.sliders["Duo.scrubber"].firstMatch
+        let progress = app.descendants(matching: .any)["Duo.progress"].firstMatch
+        XCTAssertTrue(pad.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        XCTAssertTrue(slider.exists)
+        XCTAssertGreaterThan(pad.frame.minY, app.frame.midY)
+        XCTAssertGreaterThan(app.buttons["Summary"].firstMatch.frame.minY, app.frame.midY)
+        capture("HalfPortrait")
+        func scroll() {
+            let start = pad.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82))
+            let end = pad.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pad.tap()
+        }
+        let initial = slider.normalizedSliderPosition
+        scroll()
+        XCTAssertGreaterThan(slider.normalizedSliderPosition, initial)
+        slider.adjust(toNormalizedSliderPosition: 0)
+        XCTAssertEqual(slider.normalizedSliderPosition, 0, accuracy: 0.02)
+        // XCTest drags the thumb approximately. Compare the reported
+        // percentage to the actual slider position after the drag.
+        slider.adjust(toNormalizedSliderPosition: 0.5)
+        let saved = slider.normalizedSliderPosition
+        XCTAssertTrue((0.35...0.65).contains(saved))
+        XCTAssertEqual(progress.value as? String, Double(saved).formatted(.percent.precision(.fractionLength(0))))
+        progress.press(forDuration: 0.8)
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        capture("HalfConfirm")
+        pad.tap()
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        let x = grip.frame.midX
+        let middle = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let distance: CGFloat = x < app.frame.midX ? 50 : -50
+        middle.press(forDuration: 0.15, thenDragTo: middle.withOffset(CGVector(dx: distance, dy: 0)))
+        XCTAssertEqual(grip.frame.midX, x + distance, accuracy: 5)
+        let resized = grip.frame.midX
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.02)
+        app.buttons["More actions"].firstMatch.tap()
+        app.buttons["Open in Eddy"].firstMatch.tap()
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.staticTexts["Site navigation"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(close.frame.minY, app.frame.midY)
+        let webStart = slider.normalizedSliderPosition
+        scroll()
+        XCTAssertGreaterThan(slider.normalizedSliderPosition, webStart)
+        capture("HalfWeb")
+        close.tap()
+        XCTAssertTrue(app.buttons["Summary"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.02)
+        hinge.angle = .pi
+        XCTAssertTrue(pad.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Reader.progress"].firstMatch.waitForExistence(timeout: 5))
+        capture("FlatPortrait")
+        hinge.angle = .pi / 2
+        XCTAssertTrue(grip.waitForExistence(timeout: 5))
+        XCTAssertEqual(grip.frame.midX, resized, accuracy: 2)
+        capture("HalfRestored")
+        XCTAssertEqual(slider.normalizedSliderPosition, saved, accuracy: 0.05)
+    }
+
+    func testDuoHalfFoldPDF() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = launchReader(withPDF: true)
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        let slider = app.sliders["Duo.scrubber"].firstMatch
+        let notes = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Field Notes'")).firstMatch
+        XCTAssertTrue(pad.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        XCTAssertTrue(notes.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertLessThan(notes.frame.midX, app.frame.midX)
+        XCTAssertGreaterThan(notes.frame.minY, app.frame.midY)
+        capture("HalfList")
+        notes.tap()
+        let position = app.descendants(matching: .any)["Duo.progress"].firstMatch
+        let loaded = expectation(for: NSPredicate(format: "value == '1 / 4'"), evaluatedWith: position)
+        wait(for: [loaded], timeout: 5)
+        for _ in 0..<3 where position.value as? String == "1 / 4" {
+            pad.swipeUp(velocity: .fast)
+        }
+        capture("PDFScroll")
+        let scrolled = expectation(for: NSPredicate(format: "value != '1 / 4'"), evaluatedWith: position)
+        wait(for: [scrolled], timeout: 5)
+        pad.tap()
+        slider.adjust(toNormalizedSliderPosition: 0.7)
+        XCTAssertEqual(position.value as? String, "3 / 4")
+        capture("HalfPDF")
+        hinge.angle = .pi
+        XCTAssertTrue(pad.waitForNonExistence(timeout: 5))
+        hinge.angle = .pi / 2
+        XCTAssertTrue(pad.waitForExistence(timeout: 5))
+        XCTAssertEqual(position.value as? String, "3 / 4")
+        let article = app.buttons.matching(NSPredicate(format: "label CONTAINS 'A quiet walk'")).firstMatch
+        article.tap()
+        XCTAssertTrue(app.buttons["Summary"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(pad.isHittable)
+        XCTAssertEqual(slider.normalizedSliderPosition, 0, accuracy: 0.01)
+    }
+
+    func testDuoReaderInteractions() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let progress = app.buttons["Reader.progress"].firstMatch
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        let focus = app.buttons["Focus"].firstMatch
+        let summary = app.buttons["Summary"].firstMatch
+        let outside = app.buttons["Search"].firstMatch
+        XCTAssertTrue(focus.waitForExistence(timeout: 15))
+        let original = progress.frame
+        progress.press(forDuration: 0.8)
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        capture("Confirm")
+        XCTAssertEqual(markRead.frame.midY, original.midY, accuracy: 3)
+        XCTAssertEqual(markRead.frame.maxX, original.maxX, accuracy: 3)
+        outside.tap()
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        func point(_ x: CGFloat, _ y: CGFloat = 0.5) -> XCUICoordinate {
+            app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+        }
+        let initialProgress = progress.value as? String
+        point(0.67, 0.75).press(forDuration: 0.05, thenDragTo: point(0.67, 0.3))
+        XCTAssertTrue(summary.isHittable)
+        XCTAssertNotEqual(initialProgress, progress.value as? String)
+        focus.tap()
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Search"].firstMatch.isHittable)
+        capture("Focus")
+        XCTAssertTrue(app.buttons["Show list"].isHittable)
+        point(0.32).press(forDuration: 0.05, thenDragTo: point(0.7))
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        let divider = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        XCTAssertTrue(divider.waitForExistence(timeout: 5))
+        let before = divider.frame.midX
+        let delta: CGFloat = before > 360 ? -65 : 65
+        let handle = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        handle.press(forDuration: 0.2, thenDragTo: handle.withOffset(CGVector(dx: delta, dy: 0)),
+                     withVelocity: .slow, thenHoldForDuration: 2)
+        capture("Resized")
+        let resized = divider.frame.midX
+        XCTAssertEqual(resized - before, delta, accuracy: 8)
+        let resizedProgress = progress.value as? String
+        XCTAssertNotEqual(resizedProgress, initialProgress)
+        point(0.07).press(forDuration: 0.05, thenDragTo: point(0.28))
+        let settingsButton = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settingsButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        capture("Sidebar")
+        XCTAssertFalse(divider.isHittable)
+        XCTAssertFalse(progress.isHittable)
+        XCTAssertEqual(app.buttons["Search"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        XCTAssertEqual(app.buttons["List.markAllRead"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        XCTAssertEqual(app.buttons["Add"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        let sidebarDivider = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        XCTAssertLessThan(settingsButton.frame.maxX, sidebarDivider.frame.midX)
+        point(0.77).press(forDuration: 0.05, thenDragTo: point(0.57))
+        XCTAssertFalse(settingsButton.isHittable)
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        point(0.26).press(forDuration: 0.05, thenDragTo: point(0.05))
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        point(0.08).press(forDuration: 0.05, thenDragTo: point(0.42))
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        let grip = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.15, thenDragTo: point(0.2))
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        XCTAssertFalse(divider.isHittable)
+        app.buttons["Show list"].tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        let savedProgress = progress.value as? String
+        capture("Reopened")
+        XCTAssertEqual(savedProgress, resizedProgress)
+        app.buttons["More actions"].firstMatch.tap()
+        let open = app.buttons["Open in Eddy"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Reader"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        XCTAssertFalse(progress.exists)
+        let navigation = app.staticTexts["Site navigation"].firstMatch
+        XCTAssertTrue(navigation.waitForExistence(timeout: 5))
+        app.buttons["Reader"].firstMatch.tap()
+        XCTAssertTrue(navigation.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(close.frame.midX, original.midX, accuracy: 3)
+        capture("Web")
+        focus.tap()
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        point(0.02).press(forDuration: 0.05, thenDragTo: point(0.45))
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertTrue(close.isHittable)
+        close.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        XCTAssertEqual(progress.value as? String, savedProgress)
+        capture("Returned")
+        progress.press(forDuration: 0.8)
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        markRead.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertEqual(progress.value as? String, "Completed")
+    }
+
+    func testDuoSidebarWidthAndFold() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let progress = app.buttons["Reader.progress"].firstMatch
+        let list = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        let side = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        XCTAssertTrue(progress.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        let listWidth = list.frame.midX
+        sidebar.tap()
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertGreaterThanOrEqual(side.frame.midX, 320)
+
+        func resize(to x: CGFloat) {
+            let grip = side.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = grip.withOffset(CGVector(dx: x - side.frame.midX, dy: 0))
+            grip.press(forDuration: 0.15, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
+        resize(to: 220)
+        XCTAssertEqual(side.frame.midX, 320, accuracy: 2)
+        XCTAssertTrue(app.buttons["Settings"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Add from Sidebar"].firstMatch.isHittable)
+        let modes = app.segmentedControls.buttons["Library"].firstMatch
+        XCTAssertGreaterThan(modes.frame.width, 50)
+        capture("SidebarMinimum")
+        resize(to: 398)
+        XCTAssertEqual(side.frame.midX, 398, accuracy: 5)
+        let resized = side.frame.midX
+        capture("SidebarWider")
+        sidebar.tap()
+        XCTAssertTrue(list.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(list.frame.midX, listWidth, accuracy: 2)
+        sidebar.tap()
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(side.frame.midX, resized, accuracy: 2)
+
+        // An open article still sits behind the two navigation panes.
+        // Fold directly onto the list and verify the reader remains reachable.
+        hinge.angle = 0
+        XCTAssertTrue(side.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["List.markAllRead"].firstMatch.isHittable)
+        XCTAssertFalse(progress.isHittable)
+        XCTAssertFalse(app.buttons["Settings"].firstMatch.isHittable)
+        capture("FoldedToList")
+
+        // Reopen the sidebar on the cover. Unfolding should keep both
+        // navigation panes in front, with the previously chosen width.
+        app.swipeRight()
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        capture("CoverSidebar")
+        hinge.angle = .pi
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        XCTAssertEqual(side.frame.midX, resized, accuracy: 2)
+        XCTAssertLessThan(settings.frame.maxX, side.frame.midX)
+        XCTAssertGreaterThan(app.buttons["Search"].firstMatch.frame.minX, side.frame.midX)
+        XCTAssertFalse(progress.isHittable)
+        capture("UnfoldedFromSidebar")
+        hinge.angle = 0
+        XCTAssertTrue(side.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(settings.isHittable)
+        app.swipeLeft()
+        XCTAssertTrue(progress.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    func testDuoUnfoldSidebarWithoutArticle() throws {
         guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
             throw XCTSkip("Only on the Duo simulator")
         }
@@ -16,15 +399,34 @@ final class MobileNavigationTests: XCTestCase {
         hinge.angle = 0
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
-        app.launchEnvironment["EDDY_TEST_READER"] = "1"
-        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
         app.launch()
-        func capture(_ name: String, fullScreen: Bool = false) {
-            let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
-            picture.name = name
-            picture.lifetime = .keepAlways
-            add(picture)
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        XCTAssertTrue(sidebar.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        sidebar.tap()
+        XCTAssertTrue(app.buttons["Show list"].firstMatch.waitForExistence(timeout: 5))
+        hinge.angle = .pi
+        let side = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let ready = side.wait(for: \.isHittable, toEqual: true, timeout: 8)
+        capture("UnfoldedEmpty")
+        XCTAssertTrue(ready)
+        XCTAssertTrue(app.buttons["Add from Sidebar"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        sidebar.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["Duo.divider"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testDuoFoldAndFocus() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
         }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = 0
+        let app = launchReader()
         let translate = app.buttons["Translate"].firstMatch
         let progress = app.buttons["Reader.progress"].firstMatch
         func checkBar(belowStatus navigation: String) {
@@ -62,10 +464,8 @@ final class MobileNavigationTests: XCTestCase {
         progress.press(forDuration: 0.8)
         let markRead = app.buttons["Mark as Read"].firstMatch
         XCTAssertTrue(markRead.waitForExistence(timeout: 3))
-        // Duo can present a popover with light dismissal, without a Cancel button.
         let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1))
-        if app.buttons["Cancel"].firstMatch.exists { app.buttons["Cancel"].firstMatch.tap() }
-        else { outside.tap() }
+        outside.tap()
         XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
         XCTAssertTrue(summary.isHittable)
         translate.press(forDuration: 0.8)
@@ -78,25 +478,17 @@ final class MobileNavigationTests: XCTestCase {
         let focus = app.buttons["Focus"].firstMatch
         XCTAssertTrue(focus.waitForExistence(timeout: 10))
         capture("Unfolded")
-        checkBar(belowStatus: "Sources")
-        app.buttons["Sources"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 5))
-        app.buttons["All Articles"].firstMatch.tap()
-        XCTAssertTrue(focus.waitForExistence(timeout: 5))
-        focus.tap()
-        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Search"].firstMatch.waitForNonExistence(timeout: 5))
-        capture("Focus")
-        checkBar(belowStatus: "Sources")
-        app.buttons["Show list"].tap()
-        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        checkBar(belowStatus: "Focus")
+        XCTAssertFalse(app.buttons["Sources"].firstMatch.exists)
         device.orientation = .landscapeLeft
         XCTAssertTrue(focus.waitForNonExistence(timeout: 5))
         XCTAssertTrue(translate.isHittable)
         capture("Portrait")
         hinge.angle = 0
-        // The previous horizontal toolbar still exists during the fold animation.
-        let more = app.buttons["More actions"].firstMatch
+        // Wait for the cover's scrollable rail. The outgoing horizontal
+        // toolbar can still expose a button with an invalid frame mid-fold.
+        let more = app.scrollViews.buttons["More actions"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
         XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(translate.waitForExistence(timeout: 10))
         XCTAssertTrue(translate.isHittable)
@@ -114,6 +506,13 @@ final class MobileNavigationTests: XCTestCase {
         checkBar(belowStatus: "Back to list")
     }
     #endif
+
+    private var onDuo: Bool {
+        #if compiler(>=6.4) && targetEnvironment(simulator)
+        if #available(iOS 27.1, *) { return XCUIDevice.shared.hinge != nil }
+        #endif
+        return false
+    }
 
     // Regular phone tests start on the outer display. The same physical
     // orientation maps to a different interface orientation when unfolded.
@@ -169,10 +568,30 @@ final class MobileNavigationTests: XCTestCase {
             XCTAssertTrue(unread.isSelected)
             XCTAssertTrue(unread.isHittable)
             XCTAssertTrue(app.buttons["Add"].isHittable)
+            if onDuo {
+                let all = app.segmentedControls.buttons["All"]
+                let star = app.segmentedControls.buttons["Starred"]
+                XCTAssertTrue(star.isHittable)
+                XCTAssertTrue(all.isHittable)
+                // UIKit reports segment frames along the original horizontal
+                // axis. Check the visible control and tap the actual end slots.
+                let picker = app.segmentedControls.firstMatch
+                XCTAssertGreaterThanOrEqual(picker.frame.height, 132)
+                XCTAssertLessThan(picker.frame.maxY, app.buttons["List.markAllRead"].frame.minY)
+                if orientation == .landscapeLeft {
+                    capture("ListLandscape", fullScreen: true)
+                    picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16)).tap()
+                    XCTAssertTrue(star.isSelected)
+                    picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.84)).tap()
+                    XCTAssertTrue(all.isSelected)
+                    unread.tap()
+                }
+            }
         }
     }
 
     func testModesAndAddMenu() {
+        startOnPhoneDisplay()
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
@@ -183,11 +602,25 @@ final class MobileNavigationTests: XCTestCase {
         let listAddFrame = app.buttons["Add"].frame
         let mark = app.buttons["List.markAllRead"]
         XCTAssertTrue(mark.isHittable)
-        XCTAssertEqual(mark.frame.midY, listAddFrame.midY, accuracy: 1)
+        let vertical = onDuo
+        if vertical {
+            XCTAssertEqual(mark.frame.midX, listAddFrame.midX, accuracy: 2)
+            XCTAssertGreaterThan(mark.frame.midX, app.frame.maxX - 64)
+        } else {
+            XCTAssertEqual(mark.frame.midY, listAddFrame.midY, accuracy: 1)
+        }
         if phone {
             let open = app.buttons["Sidebar"]
             XCTAssertTrue(open.isHittable)
-            XCTAssertLessThan(open.frame.midY, app.frame.height * 0.25)
+            if vertical {
+                let search = app.buttons["Search"].firstMatch
+                XCTAssertGreaterThan(open.frame.minY, 80)
+                XCTAssertLessThan(open.frame.maxY, search.frame.minY)
+                XCTAssertEqual(search.frame.midX, mark.frame.midX, accuracy: 2)
+                capture("FoldedList")
+            } else {
+                XCTAssertLessThan(open.frame.midY, app.frame.height * 0.25)
+            }
             XCTAssertEqual(open.frame.midX, mark.frame.midX, accuracy: 4)
         }
         app.buttons["Add"].tap()
@@ -206,6 +639,11 @@ final class MobileNavigationTests: XCTestCase {
         if phone {
             XCTAssertEqual(sidebarAdd.frame.midX, listAddFrame.midX, accuracy: 1)
             XCTAssertEqual(sidebarAdd.frame.midY, listAddFrame.midY, accuracy: 1)
+            if vertical {
+                XCTAssertEqual(app.buttons["Settings"].firstMatch.frame.midX, listAddFrame.midX, accuracy: 2)
+                XCTAssertEqual(segments["Library"].firstMatch.frame.midX, listAddFrame.midX, accuracy: 3)
+                capture("FoldedSidebar")
+            }
         } else if overlay {
             XCTAssertLessThan(sidebarAdd.frame.maxX, app.frame.midX)
         } else {
@@ -232,7 +670,11 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Thumbnail Size"].waitForExistence(timeout: 5))
         XCTAssertFalse(mark.exists)
         XCTAssertTrue(app.buttons["Add"].isHittable)
-        XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxX, app.buttons["Add"].frame.minX)
+        if vertical {
+            XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxY, app.buttons["Add"].frame.minY)
+        } else {
+            XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxX, app.buttons["Add"].frame.minX)
+        }
         app.buttons["Thumbnail Size"].tap()
         XCTAssertTrue(app.buttons["Small"].waitForExistence(timeout: 5))
         app.buttons["Small"].tap()
@@ -261,8 +703,14 @@ final class MobileNavigationTests: XCTestCase {
         if app.frame.width < 700 { app.swipeRight() }
         else if !settings.exists { app.buttons["Sidebar"].firstMatch.tap() }
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
-        XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
-        XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
+        if onDuo {
+            XCTAssertGreaterThan(settings.frame.midX, app.frame.maxX - 64)
+            XCTAssertGreaterThan(settings.frame.minY, app.buttons["Show list"].firstMatch.frame.maxY)
+            XCTAssertEqual(settings.frame.midX, app.buttons["Add"].firstMatch.frame.midX, accuracy: 2)
+        } else {
+            XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
+            XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
+        }
         settings.tap()
         func open(_ name: String) {
             let entry = app.buttons[name].firstMatch

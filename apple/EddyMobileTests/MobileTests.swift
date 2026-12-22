@@ -759,6 +759,137 @@ extension MobileTests {
                                   division: CGRect(x: 470, y: 0, width: 11, height: 669))
         XCTAssertEqual(split.listWidth + split.gap, 481)
         XCTAssertFalse(ReaderColumns(size: CGSize(width: 844, height: 390), edge: nil, division: nil).split)
+        let portrait = ReaderColumns(size: CGSize(width: 669, height: 951), edge: nil, division: nil,
+                                     hasInactiveDivision: true)
+        XCTAssertTrue(portrait.duo)
+        XCTAssertFalse(portrait.split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 1024, height: 768), edge: nil, division: nil).duo)
+        // The bar can disappear for a layout pass while the cover unfolds.
+        let unfolded = CGSize(width: 867, height: 635)
+        XCTAssertFalse(ReaderColumns(size: unfolded, edge: nil, division: nil).split)
+        XCTAssertTrue(ReaderColumns(size: unfolded, edge: nil, division: nil, knownDuo: true).split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 466, height: 562), edge: nil, division: nil, knownDuo: true).split)
+    }
+
+    func testDuoHalfFoldUsesPhysicalHalvesAndKeepsFlatWidths() {
+        // The window excludes the 84 pt rail on the trailing half.
+        let size = CGSize(width: 867, height: 669)
+        let fold = CGRect(x: 455.5, y: 0, width: 40, height: 669)
+        let folded = ReaderColumns(size: size, edge: .trailing, division: fold, preferred: 386)
+        XCTAssertTrue(folded.locked)
+        XCTAssertNil(folded.horizontalFold)
+        XCTAssertEqual(folded.listWidth, fold.minX)
+        XCTAssertEqual(folded.clampedSidebarWidth(349), fold.minX)
+        XCTAssertEqual(folded.listWidth + folded.gap, fold.maxX)
+        let flat = ReaderColumns(size: size, edge: .trailing, division: nil, hasInactiveDivision: true, preferred: 386)
+        XCTAssertFalse(flat.locked)
+        XCTAssertEqual(flat.listWidth, 386)
+        XCTAssertEqual(flat.clampedSidebarWidth(349), 349)
+        let portrait = CGSize(width: 669, height: 951)
+        XCTAssertFalse(ReaderColumns(size: portrait, edge: nil, division: fold).locked)
+        let across = CGRect(x: 0, y: 455.5, width: 669, height: 40)
+        XCTAssertNil(ReaderColumns(size: size, edge: nil, division: across).horizontalFold)
+        let columns = ReaderColumns(size: portrait, edge: nil, division: across)
+        XCTAssertEqual(columns.horizontalFold, across)
+        XCTAssertFalse(columns.split)
+        let pad = DuoPadLayout(fold: columns.horizontalFold, size: portrait, fraction: 0.5)
+        XCTAssertEqual(pad?.top, across.minY)
+        XCTAssertEqual(pad?.bottom, across.minY)
+        XCTAssertEqual(pad?.list, portrait.width / 2)
+        XCTAssertEqual(pad?.resized(-400), 230)
+        XCTAssertEqual(pad?.resized(400), portrait.width - 270)
+        XCTAssertNil(DuoPadLayout(fold: nil, size: portrait, fraction: 0.5))
+    }
+
+    @MainActor
+    func testDuoPortraitFoldRestoresOnlyStaleTextInsets() {
+        let text = UITextView(usingTextLayoutManager: true)
+        text.frame = CGRect(x: 0, y: 0, width: 669, height: 455)
+        text.textContainerInset = UIEdgeInsets(top: 142, left: 20, bottom: 162, right: 20)
+        text.contentSize.height = 2073
+        text.contentOffset.y = 760
+        let before = ArticleTextView.Coordinator.Viewport(text)
+        text.textContainerInset = UIEdgeInsets(top: 92, left: 20, bottom: 10, right: 20)
+        text.contentSize.height = 2073
+        text.contentOffset.y = 724
+        before.restore(in: text)
+        XCTAssertEqual(text.contentOffset.y, 760)
+        XCTAssertEqual(text.contentSize.height, 1871)
+        text.contentSize.height = 1900
+        before.restore(in: text)
+        XCTAssertEqual(text.contentSize.height, 1900)
+    }
+
+    @MainActor
+    func testDuoTrackpadStaysWithinVisibleContent() {
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        scroll.contentSize = CGSize(width: 500, height: 1200)
+        scroll.contentInset = UIEdgeInsets(top: 30, left: 0, bottom: 10, right: 0)
+        scroll.contentOffset = CGPoint(x: 70, y: 0)
+        let driver = DuoScrollDriver()
+        driver.move(-500, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: -30))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 0)
+        driver.seek(0.5, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: 390))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 0.5)
+        driver.move(900, in: scroll)
+        XCTAssertEqual(scroll.contentOffset, CGPoint(x: 70, y: 810))
+        XCTAssertFalse(driver.move(20, in: scroll))
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 1)
+        scroll.contentSize.height = 100
+        driver.seek(0.5, in: scroll)
+        XCTAssertEqual(scroll.contentOffset.y, -30)
+        XCTAssertEqual(DuoScrollDriver.fraction(scroll), 1)
+    }
+
+    func testDuoListWidthAndLayerTravel() {
+        let size = CGSize(width: 951, height: 669)
+        func columns(_ width: CGFloat) -> ReaderColumns {
+            ReaderColumns(size: size, edge: .trailing, division: nil, preferred: width)
+        }
+        XCTAssertEqual(columns(470).previewWidth(translation: -60, canRead: true), 410)
+        XCTAssertEqual(columns(410).listWidth, 410)
+        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: false), 280)
+        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: true), 110)
+        XCTAssertEqual(columns(410).previewWidth(translation: -500, canRead: true), 0)
+        XCTAssertEqual(columns(410).previewWidth(translation: -130, canRead: true), 280)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 0), 410)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 1) + 336, size.width)
+        XCTAssertEqual(columns(800).listWidth + columns(800).gap, size.width - 380)
+        let drag = PaneDrag()
+        func track(_ place: PaneTrack.Place, canRead: Bool = true) -> PaneTrack {
+            PaneTrack(drag: drag, place: place, width: 360, sidebar: 336, canRead: canRead)
+        }
+        XCTAssertEqual(track(.reader).duoDestination(for: 120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: 120), .sidebar)
+        XCTAssertEqual(track(.sidebar).duoDestination(for: -120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: -120), .reader)
+        XCTAssertEqual(track(.list, canRead: false).duoDestination(for: -120), .list)
+        XCTAssertEqual(track(.reader).duoDestination(for: -120), .reader)
+        XCTAssertEqual(track(.sidebar).duoDestination(for: 120), .sidebar)
+        XCTAssertEqual(track(.list).duoDestination(for: 0), .list)
+        drag.distance = 168
+        XCTAssertEqual(track(.reader).offset, -360 + 168)
+        XCTAssertEqual(track(.list).offset, 168)
+        XCTAssertEqual(track(.list).side, 0.5)
+        XCTAssertEqual(track(.reader).side, 0)
+        drag.distance = -168
+        XCTAssertEqual(track(.sidebar).side, 0.5)
+        XCTAssertEqual(track(.list).offset, -168)
+    }
+
+    func testDuoSidebarWidthPreservesRoomForBothPanes() {
+        for width: CGFloat in [760, 867, 951] {
+            let columns = ReaderColumns(size: CGSize(width: width, height: 669), edge: .trailing,
+                                        division: nil, preferred: 410)
+            XCTAssertEqual(columns.clampedSidebarWidth(210), 320)
+            XCTAssertEqual(columns.clampedSidebarWidth(393), 393)
+            let widest = columns.clampedSidebarWidth(900)
+            XCTAssertEqual(widest, width - 280)
+            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 1), 280)
+            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 0), columns.listWidth)
+        }
     }
 
     @MainActor

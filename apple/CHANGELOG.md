@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Read side by side on iPhone Duo, switch to a focused article, or browse a book's chapters alongside the text. Reader controls sit below the status icons in the same side bar, leaving the full reading width available.
+- On an unfolded iPhone Duo in landscape, swipe right from a focused article to show the list. Swipe right again on the list to fill the screen with the sidebar and list. Swipe left to close one pane at a time.
+- Drag the iPhone Duo divider to preview a new list width with both panes blurred. Release to reflow the text, or drag past the minimum width and release for full-screen reading. Reopening the list restores its previous width.
+- On iPhone Duo, list controls move below the status icons when the sidebar and list fill the screen. On the cover display, the same controls switch between the list, sidebar and reader as you swipe.
+- On an unfolded iPhone Duo in landscape, the sidebar gives its bottom controls more room. Drag the divider between the sidebar and the list to resize them. Eddy remembers this width separately from the article list width.
+- Half-fold iPhone Duo in landscape to put each open pane on its own side of the hinge. Unfold to restore your preferred list and sidebar widths. Focused reading stays full screen.
+- Half-fold iPhone Duo in portrait to read above the hinge. Below it, choose an article or chapter, resize the list, or use the trackpad to scroll, switch articles with a two-finger swipe, and adjust your position in text, PDFs and web pages.
 - On iOS, open web pages in Eddy with reader mode, Local translation and summaries, URL saving and a Safari shortcut. Clear website data or allow local capture to use a specific site's login.
 - Choose Local or Server separately for translations and summaries. Each Mac, iPhone and iPad keeps its provider settings. Live pages use Local.
 - Tap Translate to start, stop, continue or return to the original. Hold the button or right-click on Mac for bilingual or translation-only reading. Eddy remembers your choices per article version on this device.
@@ -139,7 +145,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- On iPhone Duo, the entire side bar matches the reading page in Comfort mode. Translate and reading progress use the same round buttons as the other controls. Tap progress to hide or show extra actions, or hold to mark the article as read.
+- Unfolding iPhone Duo into landscape with the sidebar open shows it alongside the article list at the saved width. Folding again keeps the list on the cover display, even when an article is open behind it.
+- On iPhone Duo, switching between full-screen reading and the article list keeps your place in the text.
+- On iPhone Duo, holding the progress ring expands it into Mark as Read. In landscape, reader controls stay visible while scrolling, and the sidebar button stays with the list.
+- On iPhone Duo, original pages and article links open inside the reader. The side controls switch to web actions, and closing the page takes you back to the same reading position.
+- On iPhone Duo, the entire side bar matches the reading page in Comfort mode. Translate and reading progress use the same round buttons as the other controls. Tap progress to hide or show extra actions.
 - On Mac, folding a branch while showing only the original poster’s replies no longer hides replies in another branch.
 - Reading positions on Mac, iPhone and iPad no longer send offsets within a translation as though they were offsets in the original paragraph.
 
