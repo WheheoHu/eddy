@@ -12,18 +12,18 @@
 <meta name="robots" content="noindex">
 <title>Eddy</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png">
-<link rel="icon" type="image/png" sizes="128x128" href="/assets/icon-128.png">
-<link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png">
-<link rel="apple-touch-icon" sizes="180x180" href="/assets/icon-180.png">
-<link rel="stylesheet" href="/assets/web.css">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/__EDDY_SW_VERSION__/icon-32.png">
+<link rel="icon" type="image/png" sizes="128x128" href="/assets/__EDDY_SW_VERSION__/icon-128.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/assets/__EDDY_SW_VERSION__/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/assets/__EDDY_SW_VERSION__/icon-180.png">
+<link rel="stylesheet" href="/assets/__EDDY_SW_VERSION__/web.css">
 </head>
 <body>
 
 <main id="pair-view" class="pair-shell" hidden>
   <section class="panel pair-card" aria-labelledby="pair-title">
     <div class="pair-brand">
-      <img class="brand-logo" src="/assets/icon-128.png" width="38" height="38" alt="">
+      <img class="brand-logo" src="/assets/__EDDY_SW_VERSION__/icon-128.png" width="38" height="38" alt="">
       <div>
         <h1 id="pair-title">Eddy</h1>
         <p class="muted small">Sign in to your Eddy server</p>
@@ -913,8 +913,11 @@
   <img id="lightbox-img" alt="">
 </div>
 
+<button id="update-banner" type="button" class="toast" hidden>
+  Refresh to use the new version of Eddy. Your offline changes will be kept.
+</button>
 <div id="toast" class="toast" hidden role="status"></div>
 
-<script type="module" src="/assets/app.mjs"></script>
+<script type="module" src="/assets/__EDDY_SW_VERSION__/app.mjs"></script>
 </body>
 </html>

@@ -1267,7 +1267,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed, refreshUpdatedApp };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1319,6 +1319,39 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await offline.saveSessionCache(session);
     return { saved, cache };
   }
+
+  test("a controlled tab offers refresh and preserves queued work through reload", async t => {
+    const { createPwaController } = await import("../assets/web/pwa.mjs");
+    let changed;
+    let updates = 0;
+    let reloads = 0;
+    const previous = globalThis.location;
+    globalThis.window = { addEventListener() {} };
+    globalThis.location = { reload() { reloads++; } };
+    nav.serviceWorker = {
+      controller: null, register: async () => ({ update: async () => {} }),
+      addEventListener(type, callback) { if (type === "controllerchange") changed = callback; },
+    };
+    t.after(() => {
+      delete nav.serviceWorker;
+      delete globalThis.window;
+      globalThis.location = previous;
+      state.session = null;
+    });
+    createPwaController({ onUpdate: () => updates++ }).init();
+    nav.serviceWorker.controller = {};
+    changed();
+    assert.equal(updates, 0);
+    state.session = session;
+    await offline.enqueueOfflineOp(mark("pending"));
+    changed();
+    assert.equal(updates, 1);
+    assert.equal(reloads, 0);
+    await app.refreshUpdatedApp();
+    assert.equal(reloads, 1);
+    assert.equal((await offline.loadOfflineQueue())[0].itemId, "pending");
+    await offline.flushOfflineQueue(() => {});
+  });
 
   test("opening a subscription offline preserves progress and replays opened", async t => {
     const previous = globalThis.CSS;
@@ -1575,6 +1608,34 @@ if (typeof process !== "undefined" && process.versions?.node) {
     events.message({ data: { type: "CLEAR_PRIVATE_CACHE" }, waitUntil(p) { cleared = p; } });
     await cleared;
     assert.deepEqual([...names], ["eddy-shell-test", "other"]);
+  });
+
+  test("an SW takeover cannot substitute the wrong shell or mix modules", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const events = {};
+    let skipped = false, installed, assets;
+    const sw = {
+      self: {
+        location: { origin: "https://example.org" },
+        addEventListener: (key, fn) => { events[key] = fn; },
+        skipWaiting: () => { skipped = true; },
+      },
+      caches: { open: async () => ({
+        addAll: async requests => { assets = requests.map(r => r.url); },
+        match: async () => new Response("old", { headers: { "x-eddy-shell": "v3" } }),
+      }) },
+      Request: class { constructor(url) { this.url = url; } }, URL,
+    };
+    const script = (await readFile(new URL("sw.js", web), "utf8")).replaceAll("__EDDY_SW_VERSION__", "v4");
+    runInNewContext(script, sw);
+    events.install({ waitUntil(p) { installed = p; } });
+    await assert.rejects(installed, /updated during installation/);
+    assert(!skipped);
+    assert(assets.includes("/assets/v4/app.mjs"));
+    for (const path of assets.filter(path => path.endsWith(".mjs"))) assert(path.startsWith("/assets/v4/"));
+    for (const path of ["/assets/v3/app.mjs", "/assets/app.mjs"]) {
+      events.fetch({ request: new Request("https://example.org" + path), respondWith() { assert.fail("wrong shell"); } });
+    }
   });
 
   test("failed shell install cannot skip waiting, and trimming skips pinned PDF and images", async () => {

@@ -904,6 +904,7 @@ async function queueChange(op) {
     notifyQueueChange();
   } catch (err) {
     storageError(err);
+    return false;
   }
 }
 
@@ -3109,7 +3110,7 @@ async function flushProgress(force = false, keepalive = false) {
     if (state.reader.resume) state.reader.resume.progression = updated.progress;
   } catch (err) {
     if (!current()) return;
-    if (isNetworkError(err)) await queueChange(op);
+    if (isNetworkError(err)) return await queueChange(op);
     else handleError(err);
   } finally {
     if (current()) state.progressWrites.delete(id);
@@ -6879,6 +6880,21 @@ function wireEvents() {
 
 /* ---------- Boot ---------- */
 
+async function refreshUpdatedApp() {
+  try {
+    if (state.session) {
+      persistReadingState();
+      if (await flushProgress(true) === false) return;
+      // Wait for earlier IndexedDB writes to commit. The next shell will
+      // drain this same queue even when the server is on upgrade hold.
+      await loadOfflineQueue();
+    }
+    location.reload();
+  } catch (err) {
+    storageError(err);
+  }
+}
+
 async function boot() {
   applyPrefs();
   wireEvents();
@@ -6895,13 +6911,12 @@ async function boot() {
     onInstalled() {
       toast("Eddy installed.");
     },
+    onUpdate() {
+      $("update-banner").hidden = false;
+    },
   });
+  $("update-banner").addEventListener("click", refreshUpdatedApp);
   state.pwa.init();
-  if (navigator.serviceWorker?.controller) {
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      toast("Eddy was updated. Refresh this page to continue syncing. Offline changes are kept.", 10000);
-    });
-  }
 
   await restoreSession();
 }

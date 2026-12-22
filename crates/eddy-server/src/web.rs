@@ -68,9 +68,9 @@ const MAX_LOCKOUT: Duration = Duration::from_secs(300);
 const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const MEDIA_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
-fn service_worker_script() -> &'static str {
-    static SCRIPT: OnceLock<String> = OnceLock::new();
-    SCRIPT.get_or_init(|| {
+fn shell_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
         let mut combined = Vec::new();
         for part in [
             PAGE.as_bytes(),
@@ -86,14 +86,23 @@ fn service_worker_script() -> &'static str {
             ASSET_OFFLINE.as_bytes(),
             ASSET_PWA.as_bytes(),
             ASSET_APP.as_bytes(),
+            ASSET_ICON_32,
+            ASSET_ICON_128,
+            ASSET_ICON_180,
+            ASSET_ICON_192,
+            ASSET_ICON_512,
+            ASSET_ICON_MASKABLE_512,
         ] {
             combined.extend_from_slice(part);
             combined.push(0);
         }
-        let digest = sha256_hex(&combined);
-        let version = &digest[..12];
-        SERVICE_WORKER_TEMPLATE.replace("__EDDY_SW_VERSION__", version)
+        sha256_hex(&combined)[..16].to_owned()
     })
+}
+
+fn service_worker_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| SERVICE_WORKER_TEMPLATE.replace("__EDDY_SW_VERSION__", shell_version()))
 }
 
 /// Tracks consecutive failed web pairing attempts to slow brute-force tries.
@@ -255,7 +264,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/favicon.ico", get(favicon))
-        .route("/assets/{file}", get(asset))
+        .route("/assets/{file}", get(public_asset))
+        .route("/assets/{version}/{file}", get(shell_asset))
         .route("/api/pair", post(pair))
         .route("/api/logout", post(logout))
         .route("/api/session", get(session))
@@ -296,6 +306,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 async fn page() -> Response {
+    static HTML: OnceLock<String> = OnceLock::new();
+    let page = HTML.get_or_init(|| PAGE.replace("__EDDY_SW_VERSION__", shell_version()));
     (
         [
             (header::CACHE_CONTROL, "no-cache"),
@@ -303,8 +315,12 @@ async fn page() -> Response {
             (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+            (
+                header::HeaderName::from_static("x-eddy-shell"),
+                shell_version(),
+            ),
         ],
-        Html(PAGE),
+        Html(page.as_str()),
     )
         .into_response()
 }
@@ -354,7 +370,22 @@ async fn favicon() -> Response {
         .into_response()
 }
 
-async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
+async fn public_asset(Path(file): Path<String>) -> Result<Response, ApiError> {
+    // Legacy unversioned imports must never receive a newer module.
+    if file.ends_with(".mjs") || file.ends_with(".css") {
+        return Err(not_found());
+    }
+    asset(file, false)
+}
+
+async fn shell_asset(Path((version, file)): Path<(String, String)>) -> Result<Response, ApiError> {
+    if version != shell_version() {
+        return Err(not_found());
+    }
+    asset(file, true)
+}
+
+fn asset(file: String, versioned: bool) -> Result<Response, ApiError> {
     let (content_type, body): (&str, &'static [u8]) = match file.as_str() {
         "web.css" => ("text/css; charset=utf-8", ASSET_CSS.as_bytes()),
         "format.mjs" => ("text/javascript; charset=utf-8", ASSET_FORMAT.as_bytes()),
@@ -389,7 +420,7 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
         "icon-maskable-512.png" => ("image/png", ASSET_ICON_MASKABLE_512),
         _ => return Err(not_found()),
     };
-    let cache = if content_type == "font/woff2" {
+    let cache = if versioned || content_type == "font/woff2" {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -465,6 +496,12 @@ async fn pair(
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "This request has to come from the Eddy web app.".into(),
+        ));
+    }
+    if headers.get(WEB_HEADER).is_none_or(|h| h != "4") {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Upgrade pending. Refresh Eddy before pairing this browser.".into(),
         ));
     }
     if let Err(wait) = s.web_auth.check_lockout() {

@@ -246,7 +246,13 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     assert!(csp.contains("manifest-src 'self'"));
     assert!(csp.contains("worker-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
+    let version = page.headers()["x-eddy-shell"].to_str().unwrap().to_owned();
+    assert!(!version.is_empty());
     let html = page.text().await.unwrap();
+    assert!(!html.contains("__EDDY_SW_VERSION__"));
+    for path in ["app.mjs", "web.css"] {
+        assert!(html.contains(&format!("/assets/{version}/{path}")));
+    }
     assert!(html.contains("Pair This Browser"));
     assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
     assert!(html.contains(r#"name="theme-color""#));
@@ -338,20 +344,41 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     assert!(sw_body.contains("eddy-shell-"));
     assert!(sw_body.contains("eddy-media-v1"));
 
+    assert!(sw_body.contains(&format!("/assets/{version}/web.css")));
+    for path in ["v3/app.mjs", "app.mjs", "wrong/api.mjs"] {
+        let response = browser
+            .http
+            .get(format!("{}/assets/{path}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     for asset_name in [
         "app.mjs",
+        "format.mjs",
+        "math.mjs",
+        "doc-render.mjs",
+        "api.mjs",
         "layout.mjs",
         "reading.mjs",
         "offline.mjs",
         "pwa.mjs",
     ] {
+        assert!(sw_body.contains(&format!("/assets/{version}/{asset_name}")));
         let asset = browser
             .http
-            .get(format!("{}/assets/{asset_name}", server.url))
+            .get(format!("{}/assets/{version}/{asset_name}", server.url))
             .send()
             .await
             .unwrap();
         assert_eq!(asset.status(), StatusCode::OK);
+        assert!(
+            asset.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
         assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
         assert!(
             asset.headers()["content-type"]
@@ -417,6 +444,16 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     let server2 = TestServer::start(dir2.path()).await;
     let mut browser2 = WebBrowser::new(&server2);
     let code = server2.code();
+    // An older shell cannot spend a pairing code before refreshing.
+    let old_pair = browser2
+        .http
+        .post(format!("{}/api/pair", server2.url))
+        .header(WEB_HEADER, "3")
+        .json(&json!({"code":code}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_pair.status(), StatusCode::SERVICE_UNAVAILABLE);
     let paired = browser2.pair(&code, "Safari on Mac").await;
     assert_eq!(paired.status(), StatusCode::OK);
     let sc = paired.headers()[reqwest::header::SET_COOKIE]
@@ -820,8 +857,9 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
     // the new version and the change reaches the sync notification channel.
     let before = engine.server_cursor().unwrap();
     let mut changes = server.state.changes.subscribe();
+    let explicit_open = format!("{reader}/open");
     let (a, b) = tokio::join!(
-        web.post_json(&reader, json!({})),
+        web.post_json(&explicit_open, json!({})),
         web.post_json(&reader, json!({}))
     );
     for full in [a, b] {
@@ -834,6 +872,15 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
         assert_ne!(full["full_text_failed"], true);
     }
     assert!(changes.try_recv().unwrap() > before);
+
+    // A delayed position from the feed cannot finish the newly opened text.
+    let latest: Value = web.get(&reader).await.json().await.unwrap();
+    let stale = web.post_json(&format!("items/{}/progress",post.id),json!({
+        "content_hash":feed["content_hash"], "block_id":latest["document"]["blocks"][0]["id"],
+        "force":true,"at_end":true
+    })).await;
+    assert_eq!(stale["finished"], false);
+    assert_eq!(stale["progress"], 0.0);
 
     // A deliberate switch back to a readable feed version sticks.
     let toggle = format!("items/{}/full-text", post.id);
@@ -858,8 +905,17 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_reader_and_native_client_sync_roundtrip() {
-    let (fresh, _fresh_state) = stateful_freshrss().await;
+    let (fresh, fresh_state) = stateful_freshrss().await;
     let site = MockServer::start().await;
+    fresh_state.lock().unwrap().articles.insert(
+        2,
+        (
+            format!("{}/feed", site.uri()),
+            (1..=10)
+                .map(|i| format!("<p>This is paragraph {i} of the long morning news story.</p>"))
+                .collect(),
+        ),
+    );
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-web-image";
     Mock::given(method("GET"))
         .and(path("/pic.png"))
@@ -969,6 +1025,27 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .unwrap()
         .item;
     assert!(opened.read && !opened.finished);
+    web.post_json(
+        &format!("items/{new_post_id}/progress"),
+        json!({
+            "block_id":bundle["document"]["blocks"][4]["id"],
+            "content_hash":bundle["content_hash"], "client_timestamp":100,
+            "force":true, "at_end":false
+        }),
+    )
+    .await;
+    mac_a.refresh().await.unwrap();
+    let continuing = mac_a
+        .items(&eddy_core::ItemQuery {
+            filter: eddy_core::ItemFilter::ContinueReading,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        continuing
+            .iter()
+            .any(|r| r.item.id == new_post_id && r.item.read && !r.item.finished)
+    );
 
     // 2. Web refuses server filesystem commands on /api/rpc.
     let bad_file = web
