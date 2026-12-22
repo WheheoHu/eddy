@@ -80,7 +80,7 @@ private struct OpenReader: View {
     @Environment(\.readerPalette) private var palette
     private var typographyPreferences = ReaderTypographyPreferences()
 
-    @Environment(\.readerEdge) private var edge
+    @Environment(\.readerBar) private var readerBar
     @Environment(\.readerFocus) private var focus
     @Environment(\.showReaderSources) private var showSources
     @State private var session: ReadingSession
@@ -191,9 +191,7 @@ private struct OpenReader: View {
         GeometryReader { geo in
             ZStack {
                 Color(uiColor: palette.page)
-                let rail: CGFloat = edge == nil ? 0 : 56
-                pages(size: CGSize(width: max(1, geo.size.width - rail), height: geo.size.height))
-                    .padding(edge == .leading ? .leading : .trailing, rail)
+                pages(size: geo.size)
                 if input.visible && session.hasText && !session.showsPDF {
                     ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
                         .opacity(turn == nil || arrived ? 1 : 0)
@@ -215,18 +213,16 @@ private struct OpenReader: View {
                         Spacer()
                     }
                 }
-                Group {
-                    if let edge {
-                        verticalControls(height: geo.size.height)
-                            .frame(maxWidth: .infinity, alignment: edge == .leading ? .leading : .trailing)
-                    } else { controls(width: geo.size.width) }
+                if readerBar == nil {
+                    controls(width: geo.size.width)
+                        .foregroundStyle(palette.text)
+                        .tint(palette.tint)
+                        .allowsHitTesting(input.visible)
+                        .accessibilityHidden(!input.visible)
                 }
-                    .foregroundStyle(palette.text)
-                    .tint(palette.tint)
-                    .allowsHitTesting(input.visible)
-                    .accessibilityHidden(!input.visible)
             }
         }
+        .preference(key: ReaderBarContent.self, value: barContent)
         .task(id: turn?.id) {
             // Normally positioning starts the slide. If a fetch is slow,
             // slide to the loading state instead of freezing the old page.
@@ -310,8 +306,8 @@ private struct OpenReader: View {
     }
 
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
-        let top = insets.top + (edge == nil ? Theme.paneControlSize : 0) + 10
-        let bottom = insets.bottom + (edge == nil ? ReaderDockLayout.clearance : 10)
+        let top = insets.top + (readerBar == nil ? Theme.paneControlSize : 0) + 10
+        let bottom = insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
         if session.loading || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
@@ -365,7 +361,7 @@ private struct OpenReader: View {
 
     private func more(_ layout: ReaderDockLayout) -> some View {
         Menu {
-            if edge != nil {
+            if readerBar != nil {
                 if hasContents { Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents } }
                 Button(session.starred ? "Unstar" : "Star", systemImage: "star") { Task { await session.toggleStar() } }
             }
@@ -423,9 +419,18 @@ private struct OpenReader: View {
         .paneButton()
     }
 
+    private var barContent: AnyView? {
+        guard input.visible, let readerBar else { return nil }
+        return AnyView(verticalControls(height: readerBar.frame.height)
+            .environment(\.readerPalette, palette)
+            .environment(\.colorScheme, scheme)
+            .foregroundStyle(palette.text)
+            .tint(palette.tint))
+    }
+
     private func verticalControls(height: CGFloat) -> some View {
-        let available = height - insets.top - insets.bottom
-        let extras = Int(available / 54) - (focus == nil ? 4 : 5)
+        let available = max(0, height - 8)
+        let extras = Int((available - 10) / 56) - (focus == nil ? 4 : 5)
         let layout = ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
                                       fullText: session.fullTextAction != nil, hasSummary: session.summary != nil)
         return ScrollView(.vertical) {
@@ -467,14 +472,13 @@ private struct OpenReader: View {
                 ReadingProgress(session: session, expanded: true, width: 48, checked: completion == .checked,
                                 confirming: false, toggle: toggleControls, hold: askToFinish)
                 more(layout)
-            }.frame(width: 54, height: max(available - 12, 54 * CGFloat(focus == nil ? 4 : 5)))
+            }
+            .frame(maxWidth: .infinity, minHeight: available)
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
         .labelStyle(.iconOnly)
-        .frame(width: 56)
-        .padding(.top, insets.top + 4)
-        .padding(.bottom, insets.bottom + 4)
+        .padding(.vertical, 4)
         .confirmationDialog("Mark as Read", isPresented: Binding(get: { completion == .confirming },
                             set: { if !$0 && completion == .confirming { completion = .idle } })) {
             Button("Mark as Read", action: finishReading)

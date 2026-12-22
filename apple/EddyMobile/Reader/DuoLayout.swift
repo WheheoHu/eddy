@@ -2,53 +2,90 @@ import SwiftUI
 import UIKit
 
 extension EnvironmentValues {
-    @Entry var readerEdge: Edge? = nil
+    @Entry var readerBar: ReaderBarRegion? = nil
     @Entry var readerFocus: Binding<Bool>? = nil
     @Entry var showReaderSources: Binding<Bool>? = nil
 }
 
-/// UIKit updates the preferred edge when posture, multitasking or the
-/// user's handedness changes, even if the window dimensions stay the same.
+/// A window-relative bar slot. The safe area has already excluded its width.
+struct ReaderBarRegion: Equatable {
+    let edge: Edge
+    let frame: CGRect
+}
+
+/// The reader owns the actions, but they need to be drawn outside the
+/// clipped panes, including when the system puts them on the list side.
+struct ReaderBarContent: PreferenceKey {
+    static var defaultValue: AnyView? { nil }
+
+    static func reduce(value: inout AnyView?, nextValue: () -> AnyView?) {
+        value = value ?? nextValue()
+    }
+}
+
 struct BarEdgeObserver: UIViewRepresentable {
-    @Binding var edge: Edge?
+    @Binding var region: ReaderBarRegion?
 
     final class Probe: UIView {
-        var changed: ((Edge?) -> Void)?
+        var changed: ((ReaderBarRegion?) -> Void)?
+        private var lastRegion: ReaderBarRegion?
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if window != nil { update() }
+            setNeedsLayout()
         }
 
-        func update() {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard window != nil, !bounds.isEmpty else { return }
+            let next = barRegion()
+            guard next != lastRegion else { return }
+            lastRegion = next
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lastRegion == next else { return }
+                self.changed?(next)
+            }
+        }
+
+        private func barRegion() -> ReaderBarRegion? {
             #if compiler(>=6.4)
             if #available(iOS 27.1, *) {
+                let edge: NSDirectionalRectEdge
                 switch traitCollection.verticalBarEdge {
-                case .leading: changed?(.leading)
-                case .trailing: changed?(.trailing)
-                default: changed?(nil)
+                case .leading: edge = .leading
+                case .trailing: edge = .trailing
+                default: return nil
                 }
+                let bar: UIView.LayoutRegion
+                if #available(iOS 27.2, *) {
+                    bar = .bar(onEdge: edge)
+                } else {
+                    bar = .bar(onEdge: edge, extent: Theme.paneControlSize)
+                }
+                let frame = bounds.inset(by: edgeInsets(for: bar))
+                guard !frame.isEmpty else { return nil }
+                return ReaderBarRegion(edge: edge == .leading ? .leading : .trailing, frame: frame)
             }
             #endif
+            return nil
         }
     }
 
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
         view.isUserInteractionEnabled = false
-        view.changed = { value in
-            DispatchQueue.main.async { if value != edge { edge = value } }
-        }
+        view.changed = { region = $0 }
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             view.registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
-                (view: Probe, _: UITraitCollection) in view.update()
+                (view: Probe, _: UITraitCollection) in view.setNeedsLayout()
             }
         }
         #endif
         return view
     }
 
-    func updateUIView(_ view: Probe, context: Context) { view.update() }
+    func updateUIView(_ view: Probe, context: Context) { view.setNeedsLayout() }
 }
 
 struct ReaderColumns {

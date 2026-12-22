@@ -58,7 +58,7 @@ struct MobilePanes: View {
 
     // Layer state for compact / portrait
     @State private var place: PaneTrack.Place = .list
-    @State private var edge: Edge?
+    @State private var readerBar: ReaderBarRegion?
     @State private var focus = false
     @State private var sources = false
     @State private var chapters = false
@@ -80,7 +80,7 @@ struct MobilePanes: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
-            let columns = ReaderColumns(geo, edge: edge)
+            let columns = ReaderColumns(geo, edge: readerBar?.edge)
             let tier = columns.split ? WidthTier.medium : paneTier(for: width)
             let fullScreen = place == .reader && canRead &&
                 (tier == .compact || (tier == .medium && surfaceMode == .feeds))
@@ -100,8 +100,7 @@ struct MobilePanes: View {
                 }
             }
             .frame(width: width)
-            .background(BarEdgeObserver(edge: $edge))
-            .environment(\.readerEdge, edge)
+            .environment(\.readerBar, readerBar)
             .environment(\.readerFocus, columns.split && surfaceMode != .gallery ? $focus : nil)
             .environment(\.showReaderSources, columns.split ? $sources : nil)
             .onChange(of: columns.split) { if !columns.split { sources = false } }
@@ -121,6 +120,19 @@ struct MobilePanes: View {
                     sidebarOpenWide = true
                     place = .list
                 }
+            }
+        }
+        .background {
+            BarEdgeObserver(region: $readerBar).ignoresSafeArea(.container)
+        }
+        .overlayPreferenceValue(ReaderBarContent.self) { controls in
+            if let controls, let readerBar, !sources {
+                GeometryReader { _ in
+                    controls
+                        .frame(width: readerBar.frame.width, height: readerBar.frame.height)
+                        .position(x: readerBar.frame.midX, y: readerBar.frame.midY)
+                }
+                .ignoresSafeArea(.container)
             }
         }
         .onChange(of: filter) { readHere.removeAll(); cancelMarkAll() }

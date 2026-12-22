@@ -18,22 +18,41 @@ final class MobileNavigationTests: XCTestCase {
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
         app.launchEnvironment["EDDY_TEST_READER"] = "1"
         app.launch()
-        func capture(_ name: String) {
-            let picture = XCTAttachment(screenshot: app.screenshot())
+        func capture(_ name: String, fullScreen: Bool = false) {
+            let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
             picture.name = name
             picture.lifetime = .keepAlways
             add(picture)
         }
         let translate = app.buttons["Translate"].firstMatch
+        func checkBar(belowStatus navigation: String) {
+            let first = app.buttons[navigation].firstMatch
+            let more = app.buttons["More actions"].firstMatch
+            let screen = app.frame
+            let axis = translate.frame.midX
+            // A second column inside the safe area was tappable but put
+            // these controls over 100 points away from the display edge.
+            XCTAssertLessThan(min(axis - screen.minX, screen.maxX - axis), 64)
+            if screen.height > 500 {
+                XCTAssertGreaterThan(first.frame.minY, screen.minY + 80)
+            }
+            for item in [first, translate, more] {
+                XCTAssertTrue(item.isHittable)
+                XCTAssertEqual(item.frame.midX, axis, accuracy: 2)
+            }
+            XCTAssertLessThan(first.frame.maxY, translate.frame.minY)
+            XCTAssertLessThan(translate.frame.maxY, more.frame.minY)
+            XCTAssertLessThanOrEqual(more.frame.maxY, screen.maxY)
+        }
         XCTAssertTrue(translate.waitForExistence(timeout: 15))
         capture("Outer")
-        XCTAssertTrue(translate.isHittable)
+        checkBar(belowStatus: "Back to list")
         hinge.angle = .pi
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         let focus = app.buttons["Focus"].firstMatch
         XCTAssertTrue(focus.waitForExistence(timeout: 10))
         capture("Unfolded")
-        XCTAssertTrue(translate.isHittable)
+        checkBar(belowStatus: "Sources")
         app.buttons["Sources"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Settings"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["All Articles"].firstMatch.tap()
@@ -42,6 +61,7 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Search"].firstMatch.waitForNonExistence(timeout: 5))
         capture("Focus")
+        checkBar(belowStatus: "Sources")
         app.buttons["Show list"].tap()
         XCTAssertTrue(focus.waitForExistence(timeout: 5))
         device.orientation = .landscapeLeft
@@ -49,8 +69,23 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(translate.isHittable)
         capture("Portrait")
         hinge.angle = 0
+        // The previous horizontal toolbar still exists during the fold animation.
+        let more = app.buttons["More actions"].firstMatch
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(translate.waitForExistence(timeout: 10))
         XCTAssertTrue(translate.isHittable)
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        checkBar(belowStatus: "Back to list")
+        let left = translate.frame.midX < app.frame.midX
+        capture("OuterLandscape", fullScreen: true)
+        device.orientation = .landscapeRight
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        checkBar(belowStatus: "Back to list")
+        XCTAssertNotEqual(translate.frame.midX < app.frame.midX, left)
+        capture("OuterFlipped", fullScreen: true)
+        device.orientation = .portrait
+        XCTAssertTrue(app.buttons["Back to list"].firstMatch.waitForExistence(timeout: 5))
+        checkBar(belowStatus: "Back to list")
     }
     #endif
 
