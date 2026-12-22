@@ -193,6 +193,10 @@ const MIGRATIONS: &[&str] = &[
         ))
       );
     "#,
+    // Existing pairings predate classification. Never expire one on a timer.
+    r#"
+    ALTER TABLE devices ADD COLUMN client_kind TEXT NOT NULL DEFAULT 'pending';
+    "#,
 ];
 
 /// How many migrations this build knows: the schema version it writes.

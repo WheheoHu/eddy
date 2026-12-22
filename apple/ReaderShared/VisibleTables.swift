@@ -27,7 +27,14 @@ final class VisibleTables {
                   let table = paragraph.attributedString.attribute(.attachment, at: 0, effectiveRange: nil) as? TableAttachment
             else { return true }
             let line = fragment.layoutFragmentFrame
-            let frame = fragment.frameForTextAttachment(at: start).offsetBy(dx: line.minX + origin.x, dy: line.minY + origin.y)
+            var frame = fragment.frameForTextAttachment(at: start).offsetBy(dx: line.minX + origin.x, dy: line.minY + origin.y)
+            #if os(iOS)
+            if frame.width <= 0 || frame.height <= 0 {
+                // TextKit may return zero bounds for a view-only attachment.
+                frame = CGRect(x: line.minX + origin.x, y: line.minY + origin.y,
+                               width: min(table.gridSize.width, line.width), height: table.gridSize.height)
+            }
+            #endif
             guard frame.width > 0, frame.height > 0 else { return true }
             let key = ObjectIdentifier(table)
             let view: TableHost

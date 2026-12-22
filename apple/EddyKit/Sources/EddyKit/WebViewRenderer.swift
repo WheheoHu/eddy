@@ -1,9 +1,51 @@
 import Foundation
 import WebKit
 
+#if os(iOS)
+@MainActor
+public enum BrowserStorage {
+    private static let key = "browser.allowedHosts"
+    public static let data = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "BA67B065-A440-4F7B-B7AE-701BF9570F11")!)
+
+    public static func allowed(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        return UserDefaults.standard.stringArray(forKey: key)?.contains(host) == true
+    }
+
+    public static func toggle(_ url: URL) {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return }
+        var hosts = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        if !hosts.insert(host).inserted { hosts.remove(host) }
+        UserDefaults.standard.set(Array(hosts), forKey: key)
+    }
+
+    public static func clear() async {
+        UserDefaults.standard.removeObject(forKey: key)
+        await data.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+    }
+
+    static func captureStore(for url: URL) async -> WKWebsiteDataStore {
+        let isolated = WKWebsiteDataStore.nonPersistent()
+        guard allowed(url), let host = url.host?.lowercased() else { return isolated }
+        for cookie in await data.httpCookieStore.allCookies() {
+            let domain = cookie.domain.lowercased()
+            guard host == domain || domain.hasPrefix(".") &&
+                (host == domain.dropFirst() || host.hasSuffix(domain)) else { continue }
+            // Scope parent-domain cookies to the authorized origin.
+            guard var props = cookie.properties else { continue }
+            props[.domain] = host
+            props[.secure] = "TRUE"
+            if let scoped = HTTPCookie(properties: props) {
+                await isolated.httpCookieStore.setCookie(scoped)
+            }
+        }
+        return isolated
+    }
+}
+#endif
+
 /// Renders pages in an offscreen WKWebView for the `webview` fetch strategy.
-/// It shares the default website data store, so sites the user signed in to
-/// from Eddy's in-app browser render with that session.
+/// On iOS only explicitly authorized sites can reuse browser cookies.
 public final class WebViewRenderer: NSObject, WebPageRenderer, @unchecked Sendable {
     private let timeout: TimeInterval
     private let settleDelay: TimeInterval
@@ -33,10 +75,15 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
     }
 
     func run(_ url: URL) async -> String? {
-        await withCheckedContinuation { continuation in
+        #if os(iOS)
+        let data = await BrowserStorage.captureStore(for: url)
+        #else
+        let data = WKWebsiteDataStore.default()
+        #endif
+        return await withCheckedContinuation { continuation in
             self.continuation = continuation
             let config = WKWebViewConfiguration()
-            config.websiteDataStore = .default()
+            config.websiteDataStore = data
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 2000), configuration: config)
             view.navigationDelegate = self
             webView = view

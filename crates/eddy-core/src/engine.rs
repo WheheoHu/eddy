@@ -250,6 +250,7 @@ impl Engine {
         });
         let _ = inner.store.recover_interrupted_video_jobs(now_ms());
         let _ = inner.migrate_ai_keys();
+        inner.migrate_execution_settings()?;
         inner.rebuild_fetcher()?;
         inner.store.upsert_source(&Source {
             id: ids::saved_source_id(),

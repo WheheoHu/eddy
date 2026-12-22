@@ -58,6 +58,10 @@ struct MobilePanes: View {
 
     // Layer state for compact / portrait
     @State private var place: PaneTrack.Place = .list
+    @State private var edge: Edge?
+    @State private var focus = false
+    @State private var sources = false
+    @State private var chapters = false
     @State private var sidebarOpenWide: Bool = true
     @State private var drag = PaneDrag()
 
@@ -72,19 +76,35 @@ struct MobilePanes: View {
         _place = State(initialValue: initialReading == nil ? .list : .reader)
     }
 
+    @State private var browser: BrowserLink?
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
-            let tier = paneTier(for: width)
+            let columns = ReaderColumns(geo, edge: edge)
+            let tier = columns.split ? WidthTier.medium : paneTier(for: width)
             let fullScreen = place == .reader && canRead &&
                 (tier == .compact || (tier == .medium && surfaceMode == .feeds))
 
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
 
-                panes(tier: tier)
+                panes(tier: tier, columns: columns)
+                    .accessibilityHidden(sources && columns.split)
+                    .allowsHitTesting(!(sources && columns.split))
+                if sources && columns.split {
+                    Color.black.opacity(0.18).onTapGesture { sources = false }
+                    sidebarColumn { sources = false }
+                        .overlay(alignment: .bottom) { sidebarDock }
+                        .frame(width: Self.sidebarWidth)
+                        .transition(.move(edge: .leading))
+                }
             }
             .frame(width: width)
+            .background(BarEdgeObserver(edge: $edge))
+            .environment(\.readerEdge, edge)
+            .environment(\.readerFocus, columns.split && surfaceMode != .gallery ? $focus : nil)
+            .environment(\.showReaderSources, columns.split ? $sources : nil)
+            .onChange(of: columns.split) { if !columns.split { sources = false } }
             .clipped()
             .dismissReadConfirmationOnOutsideTap()
             // Move the whole pane, including the areas behind the status and home bars.
@@ -105,7 +125,7 @@ struct MobilePanes: View {
         }
         .onChange(of: filter) { readHere.removeAll(); cancelMarkAll() }
         .onChange(of: scope) { cancelMarkAll() }
-        .onChange(of: surfaceMode) { cancelMarkAll() }
+        .onChange(of: surfaceMode) { cancelMarkAll(); focus = false; chapters = false }
         .onChange(of: place) { cancelMarkAll() }
         .onChange(of: phase) { cancelMarkAll() }
         .onChange(of: action) { cancelMarkAll() }
@@ -122,6 +142,12 @@ struct MobilePanes: View {
                 reading?.item = current
             }
         }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = BrowserLink(url) else { return .systemAction }
+            browser = link
+            return .handled
+        })
+        .sheet(item: $browser) { InAppBrowser(url: $0.url, engine: store.engine) }
         .sheet(item: $action) { selected in
             MobileActionSheet(action: selected, engine: store.engine, status: store.status,
                               changed: store.changed, saved: openSaved, subscribed: { id in
@@ -181,9 +207,10 @@ struct MobilePanes: View {
 
     // The reader must occupy the same structural slot at every width. Moving it
     // between layout branches closes the session and cancels live translation.
-    private func panes(tier: WidthTier) -> some View {
-        let dockSidebar = tier == .wide || (tier == .medium && surfaceMode != .feeds)
-        let dockList = tier == .wide && surfaceMode == .feeds
+    private func panes(tier: WidthTier, columns: ReaderColumns) -> some View {
+        let dockSidebar = !columns.split && (tier == .wide || (tier == .medium && surfaceMode != .feeds))
+        let dockList = (tier == .wide && surfaceMode == .feeds) ||
+            (columns.split && surfaceMode != .gallery && (!focus || !canRead))
         return HStack(spacing: 0) {
             if dockSidebar && sidebarOpenWide {
                 sidebarColumn()
@@ -193,25 +220,42 @@ struct MobilePanes: View {
                 Hairline(vertical: true)
             }
             if dockList {
-                dockedCollection().frame(width: 330)
-                Hairline(vertical: true)
+                VStack(spacing: 0) {
+                    if columns.split, surfaceMode == .library, let reading, reading.isBook {
+                        Button(chapters ? "Bookshelf" : "Chapters", systemImage: chapters ? "books.vertical" : "list.bullet") {
+                            chapters.toggle()
+                        }.paneAction().padding(.top, 54)
+                        if chapters {
+                            List(reading.contents, id: \.id) { chapter in
+                                Button { navigate(chapter.id) } label: {
+                                    HStack {
+                                        Text(chapter.title)
+                                        if chapter.id == selectedItemID { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }.listStyle(.plain)
+                        } else { dockedCollection(duo: true) }
+                    } else { dockedCollection(duo: columns.split) }
+                }
+                .frame(width: columns.split ? columns.listWidth : 330)
+                Hairline(vertical: true).frame(width: columns.gap)
             }
             GeometryReader { column in
-                layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList)
+                layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList, duo: columns.split)
             }
         }
     }
 
-    private func layeredPanes(width: CGFloat, tier: WidthTier, dockList: Bool) -> some View {
+    private func layeredPanes(width: CGFloat, tier: WidthTier, dockList: Bool, duo: Bool) -> some View {
         let compact = tier == .compact
-        let drawer = tier == .medium && surfaceMode == .feeds
-        let visible = dockList || place == .reader
+        let drawer = !duo && tier == .medium && surfaceMode == .feeds
+        let visible = dockList || place == .reader && !(duo && surfaceMode == .gallery)
         let track = PaneTrack(drag: drag, place: place,
                               width: drawer ? min(width - 96, Self.sidebarWidth + 336) : width,
                               sidebar: compact ? min(width * 0.82, 300) : 0, canRead: canRead)
         let back: () -> Void = { withAnimation(.snappy(duration: 0.26)) { place = .list } }
         return ZStack(alignment: .leading) {
-            readerPane(visible: visible, track: dockList ? nil : track, onBack: dockList ? nil : back)
+            readerPane(visible: visible, track: dockList ? nil : track, onBack: dockList || (duo && focus) ? nil : back)
                 .accessibilityHidden(!visible)
                 .modifier(ReaderDepth(track: compact || drawer ? track : nil, compact: compact))
                 .overlay {
@@ -226,8 +270,8 @@ struct MobilePanes: View {
                 compactColumns(track: track)
             } else if drawer {
                 feedDrawer(track: track)
-            } else if !dockList {
-                dockedCollection(track: track)
+            } else if !dockList && !(duo && focus && surfaceMode != .gallery) {
+                dockedCollection(track: track, duo: duo)
                     .frame(width: width)
                     .modifier(PaneOffset(track: track))
                     .accessibilityHidden(visible)
@@ -236,7 +280,7 @@ struct MobilePanes: View {
         .frame(width: width)
         .clipped()
         .contentShape(Rectangle())
-        .gesture(paneSwipe(drawer: !compact, enabled: !dockList))
+        .gesture(paneSwipe(drawer: !compact, enabled: !dockList && !duo))
         .overlay(alignment: .bottom) {
             // Keep the dock outside the gesture and in screen coordinates.
             if compact {
@@ -248,9 +292,9 @@ struct MobilePanes: View {
         }
     }
 
-    private func dockedCollection(track: PaneTrack? = nil) -> some View {
+    private func dockedCollection(track: PaneTrack? = nil, duo: Bool = false) -> some View {
         collectionColumn {
-            withAnimation(.snappy(duration: 0.24)) { sidebarOpenWide.toggle() }
+            withAnimation(.snappy(duration: 0.24)) { if duo { sources.toggle() } else { sidebarOpenWide.toggle() } }
         }
         .overlay(alignment: .bottom) {
             listDock().modifier(SlidingControls(track: track, surface: .list, drawer: true))

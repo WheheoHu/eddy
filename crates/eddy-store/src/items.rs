@@ -820,10 +820,43 @@ impl Store {
             c.execute(
                 "INSERT INTO ai_artifacts(key,item_id,kind,content_hash,lang,model,payload,sync,uploaded,created_at)
                  VALUES(?,?,?,?,?,?,?,?,0,?)
-                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, sync=excluded.sync, uploaded=0, created_at=excluded.created_at",
+                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, model=excluded.model, sync=excluded.sync, uploaded=0, created_at=excluded.created_at",
                 params![key, item_id, kind, content_hash, lang, model, payload, sync, now_ms()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Re-key only matching pre-upgrade artifacts. Keep their original
+    /// publication flags, including private and already-uploaded results.
+    pub fn rekey_ai_artifacts(
+        &self,
+        replacement: impl Fn(&str, &str, &str, &str) -> Option<String>,
+    ) -> Result<()> {
+        self.with(|c| {
+            let tx=c.transaction()?;
+            let keys = {
+                let mut stmt=tx.prepare("SELECT key,item_id,content_hash,kind FROM ai_artifacts WHERE kind IN ('summary','translation','translation_partial')")?;
+                stmt.query_map([],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (old,id,hash,kind) in keys {
+                if let Some(new)=replacement(&old,&id,&hash,&kind) {
+                    tx.execute("UPDATE OR IGNORE ai_artifacts SET key=? WHERE key=?", params![new,old])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn shared_artifact(&self, key: &str) -> Result<bool> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_artifacts WHERE key=? AND sync=1)",
+                [key],
+                |r| r.get(0),
+            )?)
         })
     }
 

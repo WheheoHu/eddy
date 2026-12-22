@@ -21,6 +21,7 @@ struct GalleryViewer: View {
     @State private var closing = false
     @State private var faded = false
 
+    @State private var browser: BrowserLink?
     var body: some View {
         GeometryReader { geometry in
             let frame = geometry.frame(in: .global)
@@ -53,6 +54,12 @@ struct GalleryViewer: View {
         .onChange(of: closing) { if closing { finishClose() } }
         .allowsHitTesting(!closing)
         .presentationBackground(.clear)
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = BrowserLink(url) else { return .systemAction }
+            browser = link
+            return .handled
+        })
+        .sheet(item: $browser) { InAppBrowser(url: $0.url, engine: listing.engine) }
         .interactiveDismissDisabled()
         .preferredColorScheme(.dark)
         .alert("Couldn’t Update Media", isPresented: Binding(
@@ -146,7 +153,7 @@ struct GalleryViewer: View {
                 }
                 .disabled(post.settingRead)
                 if let url = galleryWebURL(post.item.url) {
-                    Link("Open in Browser", destination: url)
+                    Link("Open in Eddy", destination: url)
                     Button("Copy Link", systemImage: "doc.on.doc") { UIPasteboard.general.url = url }
                 }
                 Button("Reload Media", systemImage: "arrow.clockwise") { listing.resolve(post, force: true) }
@@ -280,7 +287,7 @@ private struct GalleryAlbum: View {
             }
             Button("Try Again") { listing.resolve(post, force: true) }
                 .paneAction()
-            if let source = galleryWebURL(post.item.url) { Link("Open in Browser", destination: source) }
+            if let source = galleryWebURL(post.item.url) { Link("Open in Eddy", destination: source) }
         }
         .multilineTextAlignment(.center)
         .padding()
@@ -378,7 +385,7 @@ private struct GalleryVideo: View {
                 VStack(spacing: 14) {
                     Label("Couldn’t play this video.", systemImage: "video.slash")
                     Button("Try Again", action: play).paneAction()
-                    if let source { Link("Open in Browser", destination: source) }
+                    if let source { Link("Open in Eddy", destination: source) }
                 }
             } else if let player, let item = player.currentItem {
                 VideoPlayer(player: player)

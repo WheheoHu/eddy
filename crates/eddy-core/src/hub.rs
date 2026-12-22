@@ -330,6 +330,8 @@ impl Upstream for HubUpstream {
 
     async fn push(&self, inner: &Inner) -> Result<()> {
         let _one = inner.push_lock.lock().await;
+        // Background uploads can run independently of sync().
+        self.handshake(inner).await?;
         // Only an upload of several batches (a first sync, a long time
         // offline) is worth showing.
         let total = u64::from(inner.store.upload_counts()?.0);
@@ -373,7 +375,6 @@ impl Upstream for HubUpstream {
     }
 
     async fn sync(&self, inner: &Inner) -> Result<RefreshSummary> {
-        self.handshake(inner).await?;
         self.push(inner).await?;
         if let Err(e) = self.client.refresh().await {
             inner
@@ -742,6 +743,7 @@ impl Engine {
                 other => EngineError::Network(other.to_string()),
             }));
         let info = info?;
+        info.check_protocol()?;
         self.inner.adopt_server(&info)?;
         let cursor = self
             .inner

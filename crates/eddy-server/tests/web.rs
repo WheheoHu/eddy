@@ -39,7 +39,7 @@ impl WebBrowser {
         let res = self
             .http
             .post(format!("{}/api/pair", self.base))
-            .header(WEB_HEADER, "1")
+            .header(WEB_HEADER, "4")
             .json(&json!({ "code": code, "device_name": name }))
             .send()
             .await
@@ -64,7 +64,7 @@ impl WebBrowser {
     async fn post(&self, path: &str, body: Value) -> reqwest::Response {
         self.http
             .post(format!("{}/api/{path}", self.base))
-            .header(WEB_HEADER, "1")
+            .header(WEB_HEADER, "4")
             .json(&body)
             .send()
             .await
@@ -687,6 +687,18 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .unwrap();
     let _initial = read_ws_text(&mut ws).await.unwrap();
 
+    // The old PWA preserves pending writes on 503. Never return a 401
+    // that would wipe its local queue while the pairing is still valid.
+    let old = web
+        .http
+        .post(format!("{}/api/rpc", server.url))
+        .header(WEB_HEADER, "1")
+        .json(&json!({"cmd":"feeds.list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::SERVICE_UNAVAILABLE);
+
     // 1. Web lists feeds, folders, unread items, and opens a feed article.
     let feeds = web.rpc("feeds.list", None).await;
     assert_eq!(feeds["feeds"].as_array().unwrap().len(), 1);
@@ -1067,6 +1079,24 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(saved_ai["translation_configured"], true);
     assert_eq!(saved_ai["summary_configured"], true);
 
+    // The server is the only endpoint with a provider. Native and Web
+    // requests for the same edition share results, including after sync.
+    mac_a.refresh().await.unwrap();
+    mac_a.document(&saved_id).await.unwrap().unwrap();
+    assert!(mac_a.ai_settings().unwrap().translation_provider.is_none());
+    assert!(!mac_a.has_ai_role_key(eddy_core::AiRole::Summary));
+    let plan = mac_a.ai_plan(&saved_id, false).unwrap();
+    assert_eq!(
+        server.state.engine.ai_plan(&saved_id, false).unwrap().key,
+        plan.key
+    );
+    let stream_path = format!("items/{saved_id}/translate");
+    let (native, simultaneous) = tokio::join!(
+        mac_a.translate(&saved_id, false, None),
+        web.post(&stream_path, json!({ "force": false }))
+    );
+    assert!(native.unwrap().complete);
+    assert!(simultaneous.text().await.unwrap().contains("done"));
     let tr_stream = web
         .post(
             &format!("items/{saved_id}/translate"),
@@ -1087,6 +1117,33 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(done["complete"], true);
     assert_eq!(done["segments"][&target_block], "这是模拟翻译结果。");
 
+    let mut config = server.state.engine.ai_settings().unwrap();
+    config.sync_summaries = false;
+    server.state.engine.set_ai_settings(config.clone()).unwrap();
+    mac_a.refresh().await.unwrap();
+    let private = mac_a.summarize(&saved_id, false).await.unwrap();
+    assert_eq!(private.summary.tldr, "Mock one-sentence summary.");
+    let reader = format!("reader/{saved_id}");
+    let hidden: Value = web.get(&reader).await.json().await.unwrap();
+    assert!(hidden["summary"].is_null());
+    assert!(hidden["translation"].is_object());
+    let summary_path = format!("items/{saved_id}/summarize");
+    assert_ne!(
+        web.post(&summary_path, json!({"automatic":true}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    config.sync_summaries = true;
+    server.state.engine.set_ai_settings(config).unwrap();
+    let hidden: Value = web.get(&reader).await.json().await.unwrap();
+    assert!(hidden["summary"].is_null());
+    assert_ne!(
+        web.post(&summary_path, json!({"automatic":true}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
     let sum_res: Value = web
         .post(
             &format!("items/{saved_id}/summarize"),
@@ -1100,6 +1157,22 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(sum_res["points"].as_array().unwrap().len(), 2);
 
     // Removing key clears configured state.
+    let visible: Value = web.get(&reader).await.json().await.unwrap();
+    assert_eq!(visible["summary"]["tldr"], "Mock one-sentence summary.");
+    assert_eq!(
+        site.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .count(),
+        2
+    );
+    // A different target cannot silently reuse a different server edition.
+    let mut local = mac_a.ai_settings().unwrap();
+    local.target_language = "French".into();
+    mac_a.set_ai_settings(local).unwrap();
+    assert!(mac_a.cached_translation(&saved_id).unwrap().is_none());
     let cleared: Value = web
         .post(
             "ai/settings",
@@ -1121,4 +1194,104 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(cleared["translation_configured"], false);
 
     server.stop().await;
+}
+
+/// A book with over 16 KiB of completion IDs. The second pause must not
+/// lose the first device's translations or bill the same paragraphs twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_translation_survives_two_pauses_and_a_provider_switch() {
+    use eddy_core::{AiRole, ProviderSettings, RunOptions, TextFormat};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(server_dir.path()).await;
+    let hub = &server.state.engine;
+    let local = client(local_dir.path());
+    let body = (0..420)
+        .map(|n| format!("A walk along the river at sunrise, paragraph number {n}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let id = hub
+        .save_text(None, &body, TextFormat::Markdown, None)
+        .await
+        .unwrap()
+        .item
+        .id;
+    local
+        .connect_server(&server.url, &server.code(), "Reader")
+        .await
+        .unwrap();
+    local.document(&id).await.unwrap().unwrap();
+    let llm = MockServer::start().await;
+    for (engine, name) in [(&local, "local"), (hub, "server")] {
+        let mut a = engine.ai_settings().unwrap();
+        a.translation_provider = Some(ProviderSettings {
+            base_url: format!("{}/v1", llm.uri()),
+            model: name.to_owned(),
+            max_concurrency: 1,
+            ..Default::default()
+        });
+        engine.set_ai_settings(a).unwrap();
+        engine
+            .set_ai_role_key(AiRole::Translation, Some("test"))
+            .unwrap();
+    }
+    let stop_local = local.clone();
+    let stop_hub = hub.clone();
+    let item = id.clone();
+    let local_batches = Arc::new(AtomicUsize::new(0));
+    let server_batches = Arc::new(AtomicUsize::new(0));
+    let (a, b) = (local_batches.clone(), server_batches.clone());
+    Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let model = payload["model"].as_str().unwrap();
+            if model == "local" {
+                if a.fetch_add(1, Ordering::SeqCst) == 47 {
+                    stop_local.cancel_translation(&item);
+                }
+            } else if b.fetch_add(1, Ordering::SeqCst) == 0 {
+                stop_hub.cancel_translation(&item);
+            }
+            let content = payload["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("<<<") && line.ends_with(">>>"))
+                .map(|line| format!("{line}\n译文 {model}\n"))
+                .collect::<String>();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices":[{"message":{"content":content}}]}))
+        })
+        .mount(&llm)
+        .await;
+    let first = local.translate(&id, false, None).await.unwrap();
+    assert!(!first.complete && first.segments.len() == 384);
+    let mut options = RunOptions {
+        server: Some(true),
+        ..Default::default()
+    };
+    let change = local
+        .translate_routed(&id, options, None)
+        .await
+        .unwrap_err();
+    assert!(change.to_string().contains("provider changed"));
+    assert_eq!(server_batches.load(Ordering::SeqCst), 0);
+    options.accept_change = true;
+    let second = local.translate_routed(&id, options, None).await.unwrap();
+    assert!(!second.complete && second.segments.len() > first.segments.len());
+    let full = local.translate(&id, false, None).await.unwrap();
+    assert!(full.complete);
+    for (key, value) in &first.segments {
+        assert_eq!(full.segments.get(key), Some(value));
+    }
+    assert_eq!(local_batches.load(Ordering::SeqCst), 48);
+    assert_eq!(
+        server_batches.load(Ordering::SeqCst),
+        (full.segments.len() - 384).div_ceil(8)
+    );
 }

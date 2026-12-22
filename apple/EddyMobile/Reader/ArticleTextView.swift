@@ -68,12 +68,22 @@ struct ArticleTextView: UIViewRepresentable {
         var onResize: (() -> Void)?
         private var lastLimit: CGFloat?
         private lazy var tables = VisibleTables()
+        private var tableUpdateScheduled = false
 
         override func layoutSubviews() {
             super.layoutSubviews()
             guard window != nil, bounds.width > 0,
                   bounds.height > 80, contentSize.height > 0 else { return }
-            tables.update(in: self, manager: textLayoutManager, origin: CGPoint(x: textContainerInset.left, y: textContainerInset.top))
+            // UIKit can defer viewport layout until after layoutSubviews.
+            if !tableUpdateScheduled {
+                tableUpdateScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    tableUpdateScheduled = false
+                    tables.update(in: self, manager: textLayoutManager,
+                                  origin: CGPoint(x: textContainerInset.left, y: textContainerInset.top))
+                }
+            }
             let limit = max(0, contentSize.height - bounds.height)
             defer { lastLimit = limit }
             if let afterLayout {
@@ -126,7 +136,7 @@ struct ArticleTextView: UIViewRepresentable {
         let jump = coordinator.lastTarget != target?.token
         let resize = old.width != width || text.textContainerInset != insets
         guard rebuild || jump || resize else { return }
-        let anchor = jump ? target : coordinator.pendingAnchor ?? coordinator.position()
+        let anchor = jump ? target : coordinator.pendingAnchor ?? (resize ? coordinator.stableAnchor : nil) ?? coordinator.position()
         coordinator.lastTarget = target?.token
         if resize { text.textContainerInset = insets }
         if rebuild {
@@ -152,6 +162,7 @@ struct ArticleTextView: UIViewRepresentable {
         private var layoutRevision = 0
         private var positioning = false
         private(set) var pendingAnchor: ReadingTarget?
+        private(set) var stableAnchor: ReadingTarget?
         private var tapStart = CGPoint.zero
         private var travel = ReadingTravel()
         private var lastY: CGFloat = 0
@@ -224,7 +235,11 @@ struct ArticleTextView: UIViewRepresentable {
         }
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
-            guard case let .link(url) = textItem.content, url.scheme == "epub" else { return defaultAction }
+            guard case let .link(url) = textItem.content else { return defaultAction }
+            if let link = BrowserLink(url) {
+                return UIAction(title: "Open in Eddy") { [weak self] _ in self?.owner.session.browser = link }
+            }
+            guard url.scheme == "epub" else { return defaultAction }
             guard let id = try? owner.session.engine.itemForLink(url: url.absoluteString) else { return nil }
             return UIAction(title: "Open Chapter") { [weak self] _ in self?.owner.navigate(id) }
         }
@@ -232,13 +247,10 @@ struct ArticleTextView: UIViewRepresentable {
         // TextKit locations are UTF-16. Keep the first line at the reading edge,
         // including its offset within a long paragraph.
         func position() -> ReadingTarget? {
-            guard let view = textView, let article, let layout = view.textLayoutManager else { return nil }
-            let y = view.contentOffset.y
-            guard y > 0, let fragment = layout.textLayoutFragment(for: CGPoint(x: 2, y: y + 1)) else { return nil }
-            let within = y + 1 - fragment.layoutFragmentFrame.minY
-            let line = fragment.textLineFragments.last { $0.typographicBounds.minY <= within }
-            let start = layout.offset(from: layout.documentRange.location, to: fragment.rangeInElement.location)
-            return article.anchor(at: start + (line?.characterRange.location ?? 0))
+            guard let view = textView, let article, view.contentOffset.y > 0 else { return nil }
+            let probe = CGPoint(x: view.textContainerInset.left + 2, y: view.contentOffset.y + view.textContainerInset.top + 1)
+            guard let position = view.closestPosition(to: probe) else { return nil }
+            return article.anchor(at: view.offset(from: view.beginningOfDocument, to: position))
         }
 
         func restore(_ target: ReadingTarget?, userJump: Bool, reflow: Bool) {
@@ -277,6 +289,7 @@ struct ArticleTextView: UIViewRepresentable {
 
         private func didPosition(_ view: UITextView, target: ReadingTarget?, userJump: Bool) {
             pendingAnchor = nil
+            stableAnchor = target
             positioning = false
             measure()
             if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
@@ -298,7 +311,15 @@ struct ArticleTextView: UIViewRepresentable {
             }
             let start = manager.offset(from: manager.documentRange.location, to: fragment.rangeInElement.location)
             let line = fragment.textLineFragments.first { NSLocationInRange(offset - start, $0.characterRange) }
-            let desired = fragment.layoutFragmentFrame.minY + (line?.typographicBounds.minY ?? 0)
+            var desired = fragment.layoutFragmentFrame.minY + (line?.typographicBounds.minY ?? 0)
+            // The viewport controller can still be using pre-fold fragment
+            // estimates. Resolve the actual caret after the width has settled.
+            if let caret = view.position(from: view.beginningOfDocument, offset: offset) {
+                let rect = view.caretRect(for: caret)
+                if !rect.isEmpty && rect.minY.isFinite {
+                    desired = rect.midY - view.textContainerInset.top
+                }
+            }
             let limit = max(0, view.contentSize.height - view.bounds.height)
             view.setContentOffset(CGPoint(x: 0, y: min(max(0, desired), limit)), animated: false)
         }
@@ -324,6 +345,9 @@ struct ArticleTextView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scroll: UIScrollView) {
+            if !positioning, abs(scroll.bounds.width - owner.width) < 1 {
+                stableAnchor = position()
+            }
             guard owner.visible, !positioning, let view = textView, scroll.isDragging || scroll.isDecelerating else { return }
             report(view)
             guard scroll.isDragging else { return }

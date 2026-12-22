@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Read side by side on iPhone Duo, switch to a focused article, or browse a book's chapters alongside the text. Reader controls follow the system's preferred edge.
+- On iOS, open web pages in Eddy with reader mode, Local translation and summaries, URL saving and a Safari shortcut. Clear website data or allow local capture to use a specific site's login.
+- Choose Local or Server separately for translations and summaries. Each Mac, iPhone and iPad keeps its provider settings. Live pages use Local.
+- Tap Translate to start, stop, continue or return to the original. Hold the button or right-click on Mac for bilingual or translation-only reading. Eddy remembers your choices per article version on this device.
+
 - On iPhone and iPad, search articles and books, browse by tag and use Find in Article. In discussions, follow nested replies and quotes, filter by author of the original post, and fold or expand branches.
 - The mobile reader typesets formulas and displays horizontally scrollable tables with images. On Mac, iPhone and iPad, table cells follow the original, bilingual or translated reading mode.
 - Manage tags and save a selection as a separate note on Mac, iPhone and iPad. On mobile, tap the language above code to copy it or change the highlighting language.

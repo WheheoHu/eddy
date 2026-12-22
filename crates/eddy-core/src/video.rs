@@ -290,12 +290,7 @@ impl Inner {
             .transpose()?
             .or_else(|| self.recover_legacy_video_setting().ok().flatten())
             .unwrap_or_default();
-        let ai: eddy_ai::AiSettings = self
-            .store
-            .setting("ai")?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
+        let ai = self.ai_settings()?;
 
         let fallback_protocol = ai
             .summary_provider

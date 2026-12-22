@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod progress;
+mod reader_ai;
 pub mod secrets;
 pub mod web;
 
@@ -64,6 +65,7 @@ pub struct AppState {
     pub web_auth: web::WebAuth,
     /// Where each device is in the change feed.
     pub sync_log: progress::SyncLog,
+    jobs: reader_ai::Jobs,
 }
 
 impl AppState {
@@ -98,6 +100,7 @@ impl AppState {
         let (video_events, _) = broadcast::channel(64);
         let (revoked, _) = broadcast::channel(16);
         Ok(Arc::new(AppState {
+            jobs: Default::default(),
             engine,
             secrets,
             store,
@@ -244,7 +247,18 @@ impl FromRequestParts<Arc<AppState>> for Device {
             .store
             .device_by_token(&sha256_hex(token.trim().as_bytes()))
         {
-            Ok(Some(id)) => Ok(Device(id)),
+            Ok(Some(id)) => {
+                state
+                    .store
+                    .confirm_device(&id, false)
+                    .map_err(ApiError::internal)?;
+                if parts.uri.path() != "/v1/device"
+                    && state.store.upgrade_pending().map_err(ApiError::internal)?
+                {
+                    return Err(ApiError(StatusCode::UPGRADE_REQUIRED, "Waiting for all paired devices to upgrade. Check Devices in the server admin page. Local changes are kept.".into()));
+                }
+                Ok(Device(id))
+            }
             Ok(None) => Err(ApiError(StatusCode::UNAUTHORIZED, "设备令牌无效".into())),
             Err(e) => Err(ApiError::internal(e)),
         }
@@ -282,6 +296,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/video-jobs/{id}/retry", post(retry_video_job))
         .route("/v1/video-jobs/{id}/cancel", post(cancel_video_job))
         .route("/v1/video-jobs/{id}", delete(dismiss_video_job))
+        .route(
+            "/v1/reader-ai",
+            // A resumed book may carry thousands of completed segment IDs.
+            post(reader_ai::endpoint).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/v1/ws", get(ws))
         .merge(admin::routes())
         .merge(web::routes())

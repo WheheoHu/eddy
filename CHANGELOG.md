@@ -6,9 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Sync protocol 3. Servers and devices on protocol 1 must be updated together; one on protocol 2 still syncs with one on 3 (see Changed).
+Sync protocol 4 requires an updated server and all paired native apps. Open each updated app once to resume syncing. In the server admin page, remove retired devices or identify old browser sessions. Local changes stay queued while you wait. Refresh existing Web and PWA tabs.
 
 ### Added
+
+- Use a paired server to translate and summarize matching saved articles without configuring a model on every device. Shared requests reuse the same job and completed results. Turning off result sync keeps new server results private until another device requests them.
+- In the web reader, click Translate to start, stop, continue or return to the original. Right-click or hold to choose a layout. Each browser remembers the layout and which articles you translated.
 
 - The web reader shows reply authors, floor numbers, timestamps, scores and nested branches in discussions. Filter to the original poster, fold one branch or collapse and expand replies together.
 - The web reader displays inline and table images, including smileys, and caches them for offline reading. After continuing from another device, choose Go Back to return to this browser’s previous position when available.
@@ -63,7 +66,8 @@ Sync protocol 3. Servers and devices on protocol 1 must be updated together; one
 - Feeds that FreshRSS keeps in its default category ("Uncategorized", or its name in the language FreshRSS is set to) are in no folder, instead of in a folder of that name. The name in another language is learned the first time a feed is added without a folder.
 - Refreshing from FreshRSS while the server is offline takes only feeds not listed yet; what the server said of the others stands.
 - Trimming the offline cache deletes files several at a time and records them in batches: emptying a cache of two hundred thousand files took a minute and now takes about half that.
-- Sync protocol 3: a source that is deleted takes its articles out of every list, starred ones included, as FreshRSS deletes them with the feed; before, they stayed listed as articles of no feed, marked read and unstarred by the next refresh. This holds for a feed unsubscribed from in Eddy and for one removed in FreshRSS itself. Pages saved from such articles stay. A device or server still on protocol 2 syncs as before and goes on listing those articles until it is updated.
+- Translation and summary providers, concurrency and daily limits stay on each device. Manage the server's providers in Web. Target languages, glossary and rules still sync.
+- Removing a subscription also removes its articles from lists, including starred articles. Separately saved copies remain available.
 
 ### Fixed
 

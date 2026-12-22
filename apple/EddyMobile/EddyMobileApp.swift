@@ -5,6 +5,7 @@ import SwiftUI
 struct EddyMobileApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var model: MobileModel?
+    @State private var initialReading: MobileReading?
     @State private var failed = false
     @State private var attempt = 0
 
@@ -33,7 +34,7 @@ struct EddyMobileApp: App {
         WindowGroup {
             Group {
                 if let model {
-                    MobilePanes()
+                    MobilePanes(initialReading: initialReading)
                         .environment(model)
                         .onChange(of: phase, initial: true) { _, phase in
                             model.setActive(phase == .active)
@@ -63,6 +64,15 @@ struct EddyMobileApp: App {
                 do {
                     let engine = try await (attempt == 0 ? initialOpen : Self.startOpening()).value
                     guard model == nil else { return }
+                    #if DEBUG
+                    let env = ProcessInfo.processInfo.environment
+                    if env["EDDY_UI_TEST_ID"].flatMap(UUID.init(uuidString:)) != nil, env["EDDY_TEST_READER"] == "1" {
+                        let note = try await engine.saveSelection(
+                            body: (1...40).map { "Reader paragraph \($0). A quiet walk along the river." }.joined(separator: "\n\n"),
+                            sourceUrl: nil)
+                        initialReading = MobileReading(item: note, contents: [note])
+                    }
+                    #endif
                     let opened = MobileModel(engine: engine)
                     // The first page only needs the engine. Counts, reading history
                     // and the shelf can arrive independently of the article query.

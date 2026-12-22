@@ -220,7 +220,23 @@ impl FromRequestParts<Arc<AppState>> for WebDevice {
             .store
             .device_by_token(&sha256_hex(token.trim().as_bytes()))
         {
-            Ok(Some(device_id)) => Ok(WebDevice { device_id }),
+            Ok(Some(device_id)) => {
+                state
+                    .store
+                    .confirm_device(&device_id, true)
+                    .map_err(ApiError::internal)?;
+                // v3's offline queue drops most 4xx responses. It explicitly
+                // preserves 503s, so an old tab can reload without losing edits.
+                if parts.method != Method::GET
+                    && parts.method != Method::HEAD
+                    && (parts.headers.get(WEB_HEADER).is_none_or(|h| h != "4")
+                        || (parts.uri.path() != "/api/logout"
+                            && state.store.upgrade_pending().map_err(ApiError::internal)?))
+                {
+                    return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Upgrade pending. Refresh Eddy and check paired devices. Offline changes are kept.".into()));
+                }
+                Ok(WebDevice { device_id })
+            }
             Ok(None) => Err(ApiError(
                 StatusCode::UNAUTHORIZED,
                 "This browser session is no longer paired.".into(),
@@ -394,6 +410,7 @@ struct WebPairRequest {
 
 #[derive(Serialize)]
 struct SessionView {
+    upgrade_pending: bool,
     device_id: String,
     device_name: String,
     server_id: String,
@@ -413,6 +430,7 @@ fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError>
     let overview = s.engine.server_overview().map_err(ApiError::internal)?;
     let cursor = s.engine.server_cursor().unwrap_or(0);
     Ok(SessionView {
+        upgrade_pending: s.store.upgrade_pending().map_err(ApiError::internal)?,
         device_id: device_id.to_string(),
         device_name: s.device_name(device_id),
         server_id: s.server_id.clone(),
@@ -478,6 +496,9 @@ async fn pair(
     s.store
         .add_device(&device_id, &name, &sha256_hex(token.as_bytes()))
         .map_err(ApiError::internal)?;
+    s.store
+        .confirm_device(&device_id, true)
+        .map_err(ApiError::internal)?;
     tracing::info!("web device paired: {name}");
     let body = build_session(&s, &device_id)?;
     let cookie = session_cookie(&token, is_https(&headers));
@@ -522,6 +543,9 @@ async fn rpc(
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let req = match req {
+        ControlRequest::Translation { .. } | ControlRequest::Summary { .. } => {
+            return Err(ApiError::bad("Use the reader AI endpoint."));
+        }
         ControlRequest::AddFile { .. } | ControlRequest::ExportEpub { .. } => {
             return Err(ApiError::bad(
                 "Server file paths cannot be accessed from the web client.",
@@ -550,6 +574,8 @@ struct ReaderBundle {
     document: Option<Document>,
     origin: Option<String>,
     content_hash: Option<String>,
+    auto_translate: bool,
+    auto_summarize: bool,
     full_text_on_open: bool,
     full_text_failed: bool,
     has_feed_version: bool,
@@ -604,7 +630,11 @@ struct ReaderChapterView {
     progress: f64,
 }
 
-async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle, ApiError> {
+async fn load_reader_bundle(
+    s: &Arc<AppState>,
+    id: &str,
+    device: &str,
+) -> Result<ReaderBundle, ApiError> {
     let before = s.engine.server_cursor().unwrap_or(0);
     let row = s
         .engine
@@ -655,6 +685,7 @@ async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle,
         .engine
         .cached_summary(id)
         .map_err(map_engine_error)?
+        .filter(|_| crate::reader_ai::visible(s, device, id, true))
         .map(|sum| SummaryView {
             tldr: sum.tldr,
             points: sum.points,
@@ -663,6 +694,7 @@ async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle,
         .engine
         .cached_translation(id)
         .map_err(map_engine_error)?
+        .filter(|_| crate::reader_ai::visible(s, device, id, false))
         .map(|tr| TranslationView {
             target_language: tr.target_language,
             complete: tr.complete,
@@ -713,7 +745,10 @@ async fn load_reader_bundle(s: &Arc<AppState>, id: &str) -> Result<ReaderBundle,
         None
     };
 
+    let (auto_translate, auto_summarize) = s.engine.reader_rules(id).map_err(map_engine_error)?;
     Ok(ReaderBundle {
+        auto_translate,
+        auto_summarize,
         item,
         content_hash: loaded.as_ref().map(|doc| doc.version.hash.clone()),
         full_text_on_open: s
@@ -738,7 +773,7 @@ async fn reader(
     _d: WebDevice,
     Path(id): Path<String>,
 ) -> Result<Json<ReaderBundle>, ApiError> {
-    Ok(Json(load_reader_bundle(&s, &id).await?))
+    Ok(Json(load_reader_bundle(&s, &id, &_d.device_id).await?))
 }
 
 /// Only an authenticated reader visit may switch versions. Background
@@ -755,7 +790,7 @@ async fn open_reader(
     }
     // Keep the subscription text usable after a failed extraction. Never
     // return upstream errors (which can contain private URLs) to the page.
-    let mut bundle = load_reader_bundle(&s, &id).await?;
+    let mut bundle = load_reader_bundle(&s, &id, &_d.device_id).await?;
     bundle.full_text_failed = failed;
     Ok(Json(bundle))
 }
@@ -954,6 +989,10 @@ async fn test_ai(
 #[derive(Deserialize)]
 struct TranslateItemRequest {
     #[serde(default)]
+    automatic: bool,
+    #[serde(default)]
+    accept_change: bool,
+    #[serde(default)]
     force: bool,
     focus_block_id: Option<String>,
 }
@@ -978,7 +1017,9 @@ async fn translate_item(
         .unwrap_or_else(|_| "English".into());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
     let state = Arc::clone(&s);
-    let item_id = id;
+    let plan = s.engine.ai_plan(&id, false).map_err(map_engine_error)?;
+    let mut task = crate::reader_ai::request(&plan, req.force, req.accept_change);
+    task.automatic = req.automatic;
     tokio::spawn(async move {
         let before = state.engine.server_cursor().unwrap_or(0);
         let batch_tx = tx.clone();
@@ -993,14 +1034,14 @@ async fn translate_item(
                 + "\n";
             let _ = batch_tx.send(Ok(Bytes::from(line)));
         });
-        match state.engine.translate(&item_id, req.force, Some(cb)).await {
+        match crate::reader_ai::web(&state, &_d.device_id, task, Some(cb)).await {
             Ok(res) => {
                 if state.engine.server_cursor().unwrap_or(0) > before {
                     state.announce();
                 }
                 let line = serde_json::json!({
                     "type": "done",
-                    "target_language": res.target_language,
+                    "target_language": target_lang,
                     "complete": res.complete,
                     "segments": res.segments,
                 })
@@ -1011,7 +1052,7 @@ async fn translate_item(
             Err(e) => {
                 let line = serde_json::json!({
                     "type": "error",
-                    "error": e.to_string(),
+                    "error": e.1,
                 })
                 .to_string()
                     + "\n";
@@ -1045,12 +1086,14 @@ async fn cancel_translate_item(
     _d: WebDevice,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.engine.cancel_translation(&id);
+    crate::reader_ai::stop_web(&s, &id, &_d.device_id);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
 struct SummarizeItemRequest {
+    #[serde(default)]
+    automatic: bool,
     #[serde(default)]
     force: bool,
 }
@@ -1062,17 +1105,18 @@ async fn summarize_item(
     Json(req): Json<SummarizeItemRequest>,
 ) -> Result<Json<SummaryView>, ApiError> {
     let before = s.engine.server_cursor().unwrap_or(0);
-    let res = s
-        .engine
-        .summarize(&id, req.force)
-        .await
-        .map_err(map_engine_error)?;
+    let plan = s.engine.ai_plan(&id, true).map_err(map_engine_error)?;
+    let mut task = crate::reader_ai::request(&plan, req.force, false);
+    task.automatic = req.automatic;
+    let reply = crate::reader_ai::web(&s, &_d.device_id, task, None).await?;
     if s.engine.server_cursor().unwrap_or(0) > before {
-        s.announce();
+        s.announce()
     }
+    let result: eddy_core::Summary =
+        serde_json::from_value(reply.summary.ok_or_else(not_found)?).map_err(ApiError::internal)?;
     Ok(Json(SummaryView {
-        tldr: res.summary.tldr,
-        points: res.summary.points,
+        tldr: result.tldr,
+        points: result.points,
     }))
 }
 
@@ -1095,7 +1139,7 @@ async fn set_full_text(
     if s.engine.server_cursor().unwrap_or(0) > before {
         s.announce();
     }
-    Ok(Json(load_reader_bundle(&s, &id).await?))
+    Ok(Json(load_reader_bundle(&s, &id, &_d.device_id).await?))
 }
 
 #[derive(Serialize)]
@@ -1182,7 +1226,7 @@ async fn set_item_code_language(
     s.engine
         .set_code_language(&id, &req.block_id, req.language.as_deref())
         .map_err(map_engine_error)?;
-    Ok(Json(load_reader_bundle(&s, &id).await?))
+    Ok(Json(load_reader_bundle(&s, &id, &_d.device_id).await?))
 }
 
 #[derive(Deserialize)]
