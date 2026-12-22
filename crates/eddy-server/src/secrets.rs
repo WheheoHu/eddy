@@ -21,7 +21,7 @@ pub struct EncryptedSecrets {
 impl EncryptedSecrets {
     pub fn open(path: PathBuf, master_key: &[u8; 32]) -> std::io::Result<Self> {
         let values = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e),
         };
@@ -31,6 +31,42 @@ impl EncryptedSecrets {
             cipher,
             values: Mutex::new(values),
         })
+    }
+
+    fn seal(&self, key: &str, value: &str) -> Option<String> {
+        let nonce: [u8; 12] = random_bytes();
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: key.as_bytes(),
+                },
+            )
+            .ok()?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend(ciphertext);
+        Some(STANDARD.encode(sealed))
+    }
+
+    fn unseal(&self, key: &str, sealed: &str) -> Option<String> {
+        let raw = STANDARD.decode(sealed).ok()?;
+        if raw.len() < 12 {
+            return None;
+        }
+        let (nonce, ciphertext) = raw.split_at(12);
+        let plain = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: key.as_bytes(),
+                },
+            )
+            .ok()?;
+        String::from_utf8(plain).ok()
     }
 
     fn persist(&self, values: &HashMap<String, String>) -> bool {
@@ -51,53 +87,51 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 impl Platform for EncryptedSecrets {
     fn secret_get(&self, key: &str) -> Option<String> {
         let sealed = self.values.lock().get(key).cloned()?;
-        let raw = STANDARD.decode(sealed).ok()?;
-        if raw.len() < 12 {
-            return None;
-        }
-        let (nonce, ciphertext) = raw.split_at(12);
-        let plain = self
-            .cipher
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: key.as_bytes(),
-                },
-            )
-            .ok()?;
-        String::from_utf8(plain).ok()
+        self.unseal(key, &sealed)
+    }
+
+    fn secrets_available(&self) -> bool {
+        self.values
+            .lock()
+            .iter()
+            .all(|(key, value)| self.unseal(key, value).is_some())
     }
 
     fn secret_set(&self, key: &str, value: &str) -> bool {
-        let nonce: [u8; 12] = random_bytes();
-        let Ok(ciphertext) = self.cipher.encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: value.as_bytes(),
-                aad: key.as_bytes(),
-            },
-        ) else {
-            return false;
-        };
-        let mut sealed = nonce.to_vec();
-        sealed.extend(ciphertext);
-        let mut values = self.values.lock();
-        values.insert(key.to_string(), STANDARD.encode(sealed));
-        self.persist(&values)
+        self.secret_update(&[(key, Some(value))])
     }
 
-    fn secret_delete(&self, key: &str) {
+    fn secret_update(&self, changes: &[(&str, Option<&str>)]) -> bool {
         let mut values = self.values.lock();
-        if values.remove(key).is_some() {
-            self.persist(&values);
+        let mut next = values.clone();
+        for &(key, value) in changes {
+            if let Some(value) = value {
+                let Some(sealed) = self.seal(key, value) else {
+                    return false;
+                };
+                next.insert(key.to_owned(), sealed);
+            } else {
+                next.remove(key);
+            }
         }
+        if !self.persist(&next) {
+            return false;
+        }
+        *values = next;
+        true
     }
 
-    fn secret_clear(&self) {
+    fn secret_delete(&self, key: &str) -> bool {
+        self.secret_update(&[(key, None)])
+    }
+
+    fn secret_clear(&self) -> bool {
         let mut values = self.values.lock();
+        if !self.persist(&HashMap::new()) {
+            return false;
+        }
         values.clear();
-        self.persist(&values);
+        true
     }
 
     fn log(&self, level: LogLevel, message: &str) {
@@ -175,6 +209,33 @@ mod tests {
                 .secret_get("other")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn failed_writes_do_not_change_the_encrypted_bundle_or_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let store = EncryptedSecrets::open(path.clone(), &[1; 32]).unwrap();
+        assert!(store.secret_set("first", "original"));
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(!store.secret_set("first", "new"));
+        assert!(!store.secret_delete("first"));
+        assert!(!store.secret_clear());
+        assert!(store.secret_get("first").as_deref() == Some("original"));
+        assert!(
+            !EncryptedSecrets::open(path.clone(), &[2; 32])
+                .unwrap()
+                .secrets_available()
+        );
+        assert!(
+            EncryptedSecrets::open(path.clone(), &[1; 32])
+                .unwrap()
+                .secret_get("first")
+                .as_deref()
+                == Some("original")
+        );
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(EncryptedSecrets::open(path, &[1; 32]).is_err());
     }
 
     #[test]

@@ -12,14 +12,15 @@ use crate::cli::{DevCommand, Local};
 /// A keychain for a data directory that is not the app's: secrets in
 /// `cli-secrets.json` inside it. The file is mode 0600 on Unix; on Windows
 /// it inherits the directory's ACL.
-struct FileSecrets(PathBuf);
+struct FileSecrets(PathBuf, std::sync::Mutex<()>);
 
 impl FileSecrets {
-    fn load(&self) -> std::collections::HashMap<String, String> {
-        std::fs::read(&self.0)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn load(&self) -> Option<std::collections::HashMap<String, String>> {
+        match std::fs::read(&self.0) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Default::default()),
+            Err(_) => None,
+        }
     }
 
     fn save(&self, map: &std::collections::HashMap<String, String>) -> bool {
@@ -27,38 +28,66 @@ impl FileSecrets {
             return false;
         };
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options
-            .open(&self.0)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
-            .is_ok()
+        let tmp = self.0.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(mut file) = options.open(&tmp) else {
+            return false;
+        };
+        let result = std::io::Write::write_all(&mut file, &bytes);
+        drop(file);
+        if result.is_ok() && std::fs::rename(&tmp, &self.0).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(tmp);
+        false
     }
 }
 
 impl Platform for FileSecrets {
+    fn secrets_available(&self) -> bool {
+        self.load().is_some()
+    }
+
     fn secret_get(&self, key: &str) -> Option<String> {
-        self.load().get(key).cloned()
+        self.load()?.get(key).cloned()
     }
 
     fn secret_set(&self, key: &str, value: &str) -> bool {
-        let mut map = self.load();
-        map.insert(key.into(), value.into());
+        self.secret_update(&[(key, Some(value))])
+    }
+
+    fn secret_delete(&self, key: &str) -> bool {
+        self.secret_update(&[(key, None)])
+    }
+
+    fn secret_update(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        let _lock = self.1.lock().unwrap();
+        let Some(mut map) = self.load() else {
+            return false;
+        };
+        for &(key, value) in changes {
+            if let Some(value) = value {
+                map.insert(key.into(), value.into());
+            } else {
+                map.remove(key);
+            }
+        }
         self.save(&map)
     }
 
-    fn secret_delete(&self, key: &str) {
-        let mut map = self.load();
-        map.remove(key);
-        self.save(&map);
-    }
-
-    fn secret_clear(&self) {
-        self.save(&Default::default());
+    fn secret_clear(&self) -> bool {
+        let _lock = self.1.lock().unwrap();
+        let remove = |path: &Path| match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        remove(&self.0.with_extension("tmp")) && remove(&self.0)
     }
 }
 
@@ -66,7 +95,10 @@ impl Platform for FileSecrets {
 pub fn open(data: &Path) -> Result<Engine, String> {
     std::fs::create_dir_all(data)
         .map_err(|e| format!("cannot use {} for data: {e}", data.display()))?;
-    let secrets = Arc::new(FileSecrets(data.join("cli-secrets.json")));
+    let secrets = Arc::new(FileSecrets(
+        data.join("cli-secrets.json"),
+        std::sync::Mutex::new(()),
+    ));
     let engine = Engine::open(data, secrets, EngineOptions::default())
         .map_err(|e| format!("cannot open {}: {e}", data.display()))?;
     engine.set_pdf_reader(Some(Arc::new(eddy_pdf::PdfiumReader::new())));

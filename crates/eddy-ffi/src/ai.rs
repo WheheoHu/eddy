@@ -108,6 +108,34 @@ pub struct AutoRuleView {
     pub only_foreign: bool,
 }
 
+#[derive(uniffi::Enum, Clone)]
+pub enum AiKeyActionView {
+    Keep,
+    Set { key: String },
+    Clear,
+    ReuseForNewOrigin,
+    ShareTranslation,
+}
+
+impl From<AiKeyActionView> for core::AiKeyAction {
+    fn from(action: AiKeyActionView) -> Self {
+        match action {
+            AiKeyActionView::Keep => Self::Keep,
+            AiKeyActionView::Set { key } => Self::Set(key),
+            AiKeyActionView::Clear => Self::Clear,
+            AiKeyActionView::ReuseForNewOrigin => Self::ReuseForNewOrigin,
+            AiKeyActionView::ShareTranslation => Self::ShareTranslation,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Clone)]
+pub struct AiSettingsSnapshotView {
+    pub settings: AiSettingsView,
+    pub has_translation_key: bool,
+    pub has_summary_key: bool,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct AiSettingsView {
     pub translation_provider: Option<ProviderView>,
@@ -273,6 +301,26 @@ impl EddyEngine {
         Ok(self.engine.ai_settings()?.into())
     }
 
+    pub fn ai_settings_snapshot(&self) -> R<AiSettingsSnapshotView> {
+        let snapshot = self.engine.ai_settings_snapshot()?;
+        Ok(AiSettingsSnapshotView {
+            settings: snapshot.settings.into(),
+            has_translation_key: snapshot.has_translation_key,
+            has_summary_key: snapshot.has_summary_key,
+        })
+    }
+
+    pub fn commit_ai_settings(
+        &self,
+        settings: AiSettingsView,
+        translation: AiKeyActionView,
+        summary: AiKeyActionView,
+    ) -> R<()> {
+        Ok(self
+            .engine
+            .commit_ai_settings(settings.into(), translation.into(), summary.into())?)
+    }
+
     pub fn set_ai_settings(&self, settings: AiSettingsView) -> R<()> {
         Ok(self.engine.set_ai_settings(settings.into())?)
     }
@@ -412,6 +460,32 @@ impl EddyEngine {
 
     pub fn max_ai_concurrency(&self) -> u32 {
         core::MAX_CONCURRENCY
+    }
+
+    pub async fn test_provider_connection(
+        &self,
+        role: AiRoleView,
+        provider: ProviderView,
+        key: Option<String>,
+        language: String,
+        share_translation_key: bool,
+    ) -> R<AiTestView> {
+        let r = self
+            .engine
+            .test_provider_connection(
+                role.into(),
+                provider.into(),
+                key.as_deref(),
+                &language,
+                share_translation_key,
+            )
+            .await?;
+        Ok(AiTestView {
+            total: r.total,
+            passed: r.passed,
+            elapsed_ms: r.elapsed_ms,
+            error: r.error,
+        })
     }
 
     /// Sends `provider.max_concurrency` translation requests at once with

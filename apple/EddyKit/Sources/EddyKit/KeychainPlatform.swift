@@ -2,50 +2,29 @@ import Foundation
 import os
 import Security
 
-/// Platform services backed by the macOS/iOS keychain and unified logging.
-///
-/// All secrets live in one keychain item, a JSON object of name → value,
-/// which is read once when the platform is created and kept in memory.
-/// A development build is signed ad hoc, so it is a different app to the
-/// keychain each time and every item it reads puts up its own permission
-/// dialog; with one item per secret those dialogs came up at launch, on
-/// opening an article and on opening Settings. One item means one dialog,
-/// at launch.
-///
-/// If that read is denied, every secret counts as "none" for the run, and
-/// writes are refused until a later read succeeds, so a partial set never
-/// replaces what is stored.
-public final class KeychainPlatform: PlatformServices, @unchecked Sendable {
-    /// Account name of the item that holds every secret.
-    private static let bundleAccount = "secrets"
+/// Kept injectable so failure paths can be checked without touching a user's keychain.
+protocol KeychainItems {
+    func read(_ account: String) -> (OSStatus, Data?)
+    func add(_ account: String, _ data: Data) -> OSStatus
+    func update(_ account: String, _ data: Data) -> OSStatus
+    func delete(_ account: String?) -> OSStatus
+    func accounts() -> [String]
+}
 
-    private let service: String
-    private let logger: Logger
-    /// Guards `secrets` and `loaded`, and serializes keychain access.
-    private let lock = NSLock()
-    private var secrets: [String: String] = [:]
-    /// False while the stored item could not be read (denied or failed).
-    private var loaded = false
+private struct SystemKeychain: KeychainItems {
+    let service: String
 
-    public init(service: String = "dev.eddy.Eddy") {
-        self.service = service
-        self.logger = Logger(subsystem: service, category: "core")
-        lock.lock()
-        defer { lock.unlock() }
-        _ = ensureLoaded()
-    }
-
-    private func query(_ account: String) -> [String: Any] {
-        [
+    private func query(_ account: String?) -> [String: Any] {
+        var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
         ]
+        if let account { q[kSecAttrAccount as String] = account }
+        return q
     }
 
-    /// Reads one item's data, with the status that says why there is none.
-    private func readItem(_ account: String) -> (status: OSStatus, data: Data?) {
+    func read(_ account: String) -> (OSStatus, Data?) {
         var q = query(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -54,23 +33,99 @@ public final class KeychainPlatform: PlatformServices, @unchecked Sendable {
         return (status, result as? Data)
     }
 
-    /// Loads the stored secrets if that has not succeeded yet. Call with
-    /// the lock held. This is the read that can put up the dialog.
+    func add(_ account: String, _ data: Data) -> OSStatus {
+        var q = query(account)
+        q[kSecValueData as String] = data
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(q as CFDictionary, nil)
+    }
+
+    func update(_ account: String, _ data: Data) -> OSStatus {
+        SecItemUpdate(query(account) as CFDictionary, [kSecValueData: data] as CFDictionary)
+    }
+
+    func delete(_ account: String?) -> OSStatus {
+        SecItemDelete(query(account) as CFDictionary)
+    }
+
+    func accounts() -> [String] {
+        var q = query(nil)
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return [] }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+}
+
+/// One JSON bundle per service keeps ad-hoc development builds to one ACL
+/// prompt on launch. A failed or corrupt read never permits an empty rewrite.
+public final class KeychainPlatform: PlatformServices, @unchecked Sendable {
+    private static let primary = "secrets"
+    private static let backup = "secrets.backup"
+    private let items: KeychainItems
+    private let dualSlot: Bool
+    private let retryReads: Bool
+    private let logger: Logger
+    private let lock = NSLock()
+    private var secrets: [String: String] = [:]
+    private var loaded = false
+    private var recovery: Data?
+
+    private static var adHoc: Bool {
+        #if os(macOS)
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, [], &info) == errSecSuccess,
+              let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? UInt32
+        else { return true }
+        return SecCodeSignatureFlags(rawValue: flags).contains(.adhoc)
+        #else
+        return false
+        #endif
+    }
+
+    public convenience init(service: String = "dev.eddy.Eddy") {
+        #if os(iOS)
+        let retry = true
+        #else
+        let retry = false
+        #endif
+        self.init(service: service, items: SystemKeychain(service: service), dualSlot: Self.adHoc, retryReads: retry)
+    }
+
+    init(service: String, items: KeychainItems, dualSlot: Bool, retryReads: Bool) {
+        self.retryReads = retryReads
+        self.items = items
+        self.dualSlot = dualSlot
+        self.logger = Logger(subsystem: service, category: "core")
+        _ = ensureLoaded()
+    }
+
     private func ensureLoaded() -> Bool {
         if loaded { return true }
-        let (status, data) = readItem(Self.bundleAccount)
+        var (status, data) = items.read(Self.primary)
+        let missing = status == errSecItemNotFound
+        if missing { (status, data) = items.read(Self.backup) }
         switch status {
         case errSecSuccess:
-            if let data, let stored = try? JSONDecoder().decode([String: String].self, from: data) {
-                secrets = stored
-            } else {
-                logger.error("Stored secrets are unreadable; starting empty")
-                secrets = [:]
+            guard let data, let stored = try? JSONDecoder().decode([String: String].self, from: data) else {
+                logger.error("Stored secrets are unreadable. Writes disabled.")
+                return false
+            }
+            secrets = stored
+            if missing {
+                recovery = data
+                _ = restorePrimary()
             }
         case errSecItemNotFound:
             secrets = [:]
         default:
-            logger.warning("Keychain read failed (\(status, privacy: .public)); secrets unavailable")
+            logger.warning("Keychain read failed (\(status, privacy: .public))")
             return false
         }
         loaded = true
@@ -78,129 +133,132 @@ public final class KeychainPlatform: PlatformServices, @unchecked Sendable {
         return true
     }
 
-    /// Writes `secrets` back as one item. Deleting and adding, rather than
-    /// updating, makes the item belong to this build: updating an item an
-    /// earlier build created can ask for permission again.
-    private func persist() -> Bool {
-        guard let data = try? JSONEncoder().encode(secrets) else { return false }
-        let deleted = SecItemDelete(query(Self.bundleAccount) as CFDictionary)
-        guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
-            logger.error("Keychain delete failed (\(deleted, privacy: .public))")
-            return false
-        }
-        if secrets.isEmpty { return true }
-        var add = query(Self.bundleAccount)
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let added = SecItemAdd(add as CFDictionary, nil)
-        if added != errSecSuccess {
-            logger.error("Keychain write failed (\(added, privacy: .public))")
-        }
-        return added == errSecSuccess
+    private func addVerified(_ account: String, _ data: Data) -> Bool {
+        guard items.add(account, data) == errSecSuccess else { return false }
+        let (status, copy) = items.read(account)
+        return status == errSecSuccess && copy == data
     }
 
-    /// Moves secrets from the earlier one-item-per-secret layout into the
-    /// single item. Listing the old items reads attributes only and asks
-    /// for nothing; reading each one's value asks once per item, this one
-    /// time. An item whose read is denied stays for the next launch.
-    private func migrateLegacyItems() {
-        let list: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrSynchronizable as String: false,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(list as CFDictionary, &result) == errSecSuccess,
-              let items = result as? [[String: Any]] else { return }
-        let accounts = items
-            .compactMap { $0[kSecAttrAccount as String] as? String }
-            .filter { $0 != Self.bundleAccount }
-        guard !accounts.isEmpty else { return }
+    private func remove(_ account: String) -> Bool {
+        let status = items.delete(account)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 
+    /// Never recycle the backup if it is the only valid copy.
+    private func restorePrimary() -> Bool {
+        guard let recovery else { return true }
+        let (status, copy) = items.read(Self.primary)
+        guard (status == errSecSuccess && copy == recovery) ||
+            (status == errSecItemNotFound && addVerified(Self.primary, recovery)) else { return false }
+        self.recovery = nil
+        _ = remove(Self.backup)
+        return true
+    }
+
+    private func persist(_ next: [String: String]) -> Bool {
+        guard restorePrimary(), let data = try? JSONEncoder().encode(next) else { return false }
+        if !dualSlot {
+            let status = items.update(Self.primary, data)
+            if status == errSecItemNotFound { return items.add(Self.primary, data) == errSecSuccess }
+            return status == errSecSuccess
+        }
+
+        // SecItemUpdate on another ad-hoc build's item prompts on each write.
+        // First secure and verify the replacement before touching the primary.
+        guard remove(Self.backup), addVerified(Self.backup, data),
+              remove(Self.primary) else { return false }
+        guard addVerified(Self.primary, data) else {
+            // The replacement survived in the backup. Try to restore the
+            // previous state on a failed add. Preserve the backup if denied.
+            recovery = data
+            if items.read(Self.primary).0 == errSecItemNotFound,
+               let previous = try? JSONEncoder().encode(secrets),
+               addVerified(Self.primary, previous) {
+                recovery = nil
+                _ = remove(Self.backup)
+            }
+            return false
+        }
+        _ = remove(Self.backup)
+        return true
+    }
+
+    private func migrateLegacyItems() {
+        var next = secrets
         var moved: [String] = []
-        var added: [String] = []
-        for account in accounts {
-            let (status, data) = readItem(account)
+        for account in items.accounts() where account != Self.primary && account != Self.backup {
+            let (status, data) = items.read(account)
             guard status == errSecSuccess, let data,
                   let value = String(data: data, encoding: .utf8) else { continue }
-            if secrets[account] == nil {
-                secrets[account] = value
-                added.append(account)
-            }
+            if next[account] == nil { next[account] = value }
             moved.append(account)
         }
-        guard !moved.isEmpty else { return }
-        guard added.isEmpty || persist() else {
-            for account in added { secrets[account] = nil }
-            return
-        }
-        for account in moved {
-            SecItemDelete(query(account) as CFDictionary)
-        }
-        logger.info("Moved \(moved.count, privacy: .public) keychain items into one")
+        guard next == secrets || persist(next) else { return }
+        secrets = next
+        for account in moved { _ = remove(account) }
+    }
+
+    public func secretsAvailable() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ensureLoaded()
     }
 
     public func secretGet(key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
+        // An iOS launch before first unlock can temporarily deny all reads.
+        if retryReads && !ensureLoaded() { return nil }
         return secrets[key]
     }
 
     public func secretSet(key: String, value: String) -> Bool {
+        secretUpdate(values: [key: value], removing: [])
+    }
+
+    @discardableResult
+    public func secretDelete(key: String) -> Bool {
+        secretUpdate(values: [:], removing: [key])
+    }
+
+    public func secretUpdate(values: [String: String], removing: [String]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard ensureLoaded() else { return false }
-        let previous = secrets[key]
-        if previous == value { return true }
-        secrets[key] = value
-        guard persist() else {
-            secrets[key] = previous
-            return false
-        }
+        var next = secrets
+        for key in removing { next[key] = nil }
+        next.merge(values) { _, value in value }
+        guard next != secrets else { return true }
+        guard persist(next) else { return false }
+        secrets = next
         return true
     }
 
-    public func secretDelete(key: String) {
+    /// Remove both bundle slots and any remaining per-secret legacy items.
+    @discardableResult
+    public func secretClear() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard ensureLoaded(), let previous = secrets.removeValue(forKey: key) else { return }
-        if !persist() { secrets[key] = previous }
-    }
-
-    /// Signing out: removes every item of this service, the single item
-    /// and any left over from the earlier one-item-per-secret layout.
-    public func secretClear() {
-        lock.lock()
-        defer { lock.unlock() }
-        secrets = [:]
-        let all: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrSynchronizable as String: false,
-        ]
-        // One call may remove a single match; repeat until none is left.
-        var status = SecItemDelete(all as CFDictionary)
-        var passes = 0
-        while status == errSecSuccess, passes < 200 {
-            status = SecItemDelete(all as CFDictionary)
-            passes += 1
+        for _ in 0...200 {
+            let status = items.delete(nil)
+            if status == errSecItemNotFound {
+                loaded = true
+                recovery = nil
+                secrets = [:]
+                return true
+            }
+            if status != errSecSuccess { break }
         }
-        if status == errSecItemNotFound {
-            // Known to be empty now, whatever the earlier read said.
-            loaded = true
-        } else {
-            logger.error("Keychain clear failed (\(status, privacy: .public))")
-        }
+        logger.error("Keychain clear failed")
+        return false
     }
 
     public func log(level: String, message: String) {
         switch level {
-        case "error": logger.error("\(message, privacy: .public)")
-        case "warn": logger.warning("\(message, privacy: .public)")
-        case "debug": logger.debug("\(message, privacy: .public)")
-        default: logger.info("\(message, privacy: .public)")
+        case "error": logger.error("\(message, privacy: .private)")
+        case "warn": logger.warning("\(message, privacy: .private)")
+        case "debug": logger.debug("\(message, privacy: .private)")
+        default: logger.info("\(message, privacy: .private)")
         }
     }
 }

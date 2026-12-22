@@ -62,11 +62,17 @@ type R<T> = Result<T, EddyError>;
 /// Implemented by the host app: keychain access and logging.
 #[uniffi::export(with_foreign)]
 pub trait PlatformServices: Send + Sync {
+    fn secrets_available(&self) -> bool;
     fn secret_get(&self, key: String) -> Option<String>;
     fn secret_set(&self, key: String, value: String) -> bool;
-    fn secret_delete(&self, key: String);
+    fn secret_update(
+        &self,
+        values: std::collections::HashMap<String, String>,
+        removing: Vec<String>,
+    ) -> bool;
+    fn secret_delete(&self, key: String) -> bool;
     /// Forgets every secret, for signing out.
-    fn secret_clear(&self);
+    fn secret_clear(&self) -> bool;
     fn log(&self, level: String, message: String);
 }
 
@@ -149,6 +155,10 @@ pub fn install_native_host(host_path: String) -> Result<Vec<String>, EddyError> 
 struct PlatformAdapter(Arc<dyn PlatformServices>);
 
 impl Platform for PlatformAdapter {
+    fn secrets_available(&self) -> bool {
+        self.0.secrets_available()
+    }
+
     fn secret_get(&self, key: &str) -> Option<String> {
         self.0.secret_get(key.to_string())
     }
@@ -157,11 +167,24 @@ impl Platform for PlatformAdapter {
         self.0.secret_set(key.to_string(), value.to_string())
     }
 
-    fn secret_delete(&self, key: &str) {
+    fn secret_update(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        let mut values = std::collections::HashMap::new();
+        let mut removing = Vec::new();
+        for &(key, value) in changes {
+            if let Some(value) = value {
+                values.insert(key.to_owned(), value.to_owned());
+            } else {
+                removing.push(key.to_owned());
+            }
+        }
+        self.0.secret_update(values, removing)
+    }
+
+    fn secret_delete(&self, key: &str) -> bool {
         self.0.secret_delete(key.to_string())
     }
 
-    fn secret_clear(&self) {
+    fn secret_clear(&self) -> bool {
         self.0.secret_clear()
     }
 

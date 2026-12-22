@@ -41,6 +41,8 @@ pub fn build_streaming_http_client(
     total_timeout_secs: u64,
 ) -> Result<reqwest::Client, VideoError> {
     reqwest::Client::builder()
+        // A redirect could forward a custom API-key header to another origin.
+        .redirect(reqwest::redirect::Policy::none())
         .read_timeout(Duration::from_secs(read_timeout_secs))
         .timeout(Duration::from_secs(total_timeout_secs))
         .connect_timeout(Duration::from_secs(20))

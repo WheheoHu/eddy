@@ -128,6 +128,8 @@ pub(crate) struct Inner {
     pub translation_cancels: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Block being read per item; its translation batch goes first.
     pub translation_focus: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+    /// Serializes local AI configuration and keychain transactions. Never held across await.
+    pub ai_config: parking_lot::Mutex<()>,
     /// Caps concurrent translation requests; sized by `translation_provider`.
     pub translation_gate: parking_lot::Mutex<(usize, Arc<tokio::sync::Semaphore>)>,
     /// Caps concurrent summary/tagging requests; sized by `summary_provider`.
@@ -220,6 +222,7 @@ impl Engine {
             progress_throttle: parking_lot::Mutex::new(Default::default()),
             translation_cancels: parking_lot::Mutex::new(Default::default()),
             translation_focus: parking_lot::Mutex::new(Default::default()),
+            ai_config: parking_lot::Mutex::new(()),
             translation_gate: parking_lot::Mutex::new((
                 1,
                 Arc::new(tokio::sync::Semaphore::new(1)),
@@ -249,8 +252,12 @@ impl Engine {
             export_translating: parking_lot::Mutex::new(Default::default()),
         });
         let _ = inner.store.recover_interrupted_video_jobs(now_ms());
-        let _ = inner.migrate_ai_keys();
         inner.migrate_execution_settings()?;
+        if inner.migrate_ai_keys().is_err() {
+            inner
+                .platform
+                .log(LogLevel::Warn, "AI credential migration pending");
+        }
         inner.rebuild_fetcher()?;
         inner.store.upsert_source(&Source {
             id: ids::saved_source_id(),
@@ -393,7 +400,7 @@ impl Engine {
             if old.id != account.id {
                 self.inner
                     .platform
-                    .secret_delete(&account_secret_key(&old.id));
+                    .delete_secret(&account_secret_key(&old.id))?;
                 self.inner.store.delete_account(&old.id)?;
             }
         }
@@ -413,7 +420,7 @@ impl Engine {
         for account in self.inner.store.accounts()? {
             self.inner
                 .platform
-                .secret_delete(&account_secret_key(&account.id));
+                .delete_secret(&account_secret_key(&account.id))?;
             self.inner.store.delete_account(&account.id)?;
         }
         *self.inner.direct.write() = None;

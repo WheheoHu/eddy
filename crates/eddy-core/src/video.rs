@@ -311,11 +311,6 @@ impl Inner {
             .as_ref()
             .map(|p| p.model.clone())
             .unwrap_or_default();
-        let fallback_key = self
-            .platform
-            .secret_get(crate::AiRole::Summary.secret_key())
-            .unwrap_or_default();
-
         let resolve_ep = |role: VideoStageRole,
                           ep_cfg: &eddy_video::StageEndpointSettings,
                           inherit_model: bool|
@@ -344,7 +339,8 @@ impl Inner {
                 .platform
                 .secret_get(role.secret_key())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| fallback_key.clone());
+                .or_else(|| self.saved_key_for(crate::AiRole::Summary, &url).ok())
+                .unwrap_or_default();
             StageEndpoint {
                 protocol,
                 url,
@@ -362,7 +358,12 @@ impl Inner {
         }
 
         let mut stage1 = resolve_ep(VideoStageRole::Stage1, &vs.stage1, false);
-        if stage1.api_key.is_empty() {
+        let same_stage_origin = |url: &str| {
+            eddy_ai::ChatProvider::origin(url).is_ok_and(|target| {
+                eddy_ai::ChatProvider::origin(&stage2.url).is_ok_and(|source| source == target)
+            })
+        };
+        if stage1.api_key.is_empty() && same_stage_origin(&stage1.url) {
             stage1.api_key = stage2.api_key.clone();
         }
 
@@ -370,7 +371,7 @@ impl Inner {
         if vlm.url.trim().is_empty() {
             vlm.url = stage2.url.clone();
         }
-        if vlm.api_key.trim().is_empty() {
+        if vlm.api_key.trim().is_empty() && same_stage_origin(&vlm.url) {
             vlm.api_key = stage2.api_key.clone();
         }
         if !vlm.is_configured() {
@@ -586,7 +587,7 @@ impl Engine {
     pub fn set_video_stage_key(&self, role: VideoStageRole, api_key: &str) -> Result<()> {
         let trimmed = api_key.trim();
         if trimmed.is_empty() {
-            self.inner.platform.secret_delete(role.secret_key());
+            self.inner.platform.delete_secret(role.secret_key())?;
             return Ok(());
         }
         if !self.inner.platform.secret_set(role.secret_key(), trimmed) {
@@ -626,11 +627,7 @@ impl Engine {
                     })
                     .flatten()
             })
-            .or_else(|| {
-                self.inner
-                    .platform
-                    .secret_get(crate::AiRole::Summary.secret_key())
-            })
+            .or_else(|| self.inner.saved_key_for(crate::AiRole::Summary, url).ok())
             .unwrap_or_default();
         let ep = StageEndpoint {
             protocol,
@@ -734,11 +731,11 @@ impl Engine {
         for slot in ServerVideoKeySlot::ALL {
             match update.key_patch(slot) {
                 KeyOverridePatch::Keep => {}
-                KeyOverridePatch::Clear => self.inner.platform.secret_delete(slot.secret_key()),
+                KeyOverridePatch::Clear => self.inner.platform.delete_secret(slot.secret_key())?,
                 KeyOverridePatch::Set(value) => {
                     let trimmed = value.trim();
                     if trimmed.is_empty() {
-                        self.inner.platform.secret_delete(slot.secret_key());
+                        self.inner.platform.delete_secret(slot.secret_key())?;
                     } else if !self.inner.platform.secret_set(slot.secret_key(), trimmed) {
                         return Err(EngineError::Invalid(
                             "Could not save the encrypted API key override.".into(),
@@ -755,7 +752,7 @@ impl Engine {
     pub fn reset_server_video_overrides(&self) -> Result<ServerVideoConfigView> {
         self.inner.store.meta_delete(SERVER_VIDEO_OVERRIDE_META)?;
         for slot in ServerVideoKeySlot::ALL {
-            self.inner.platform.secret_delete(slot.secret_key());
+            self.inner.platform.delete_secret(slot.secret_key())?;
         }
         self.server_video_config_view()
     }

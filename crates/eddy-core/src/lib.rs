@@ -31,7 +31,8 @@ mod upstream;
 mod video;
 
 pub use ai::{
-    AiRole, AiTestResult, BatchCallback, ItemTagsResult, SummaryResult, TagInfo, TranslationResult,
+    AiKeyAction, AiRole, AiSettingsSnapshot, AiTestResult, BatchCallback, ItemTagsResult,
+    SummaryResult, TagInfo, TranslationResult,
 };
 pub use collection::{CollectionEntry, CollectionKind};
 pub use content::LoadedDocument;

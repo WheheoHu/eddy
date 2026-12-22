@@ -719,7 +719,7 @@ impl Engine {
         let inner = &self.inner;
         self.stop_live_sync();
         self.forget_on_server(Duration::from_secs(5)).await;
-        inner.platform.secret_delete(TOKEN_KEY);
+        inner.platform.delete_secret(TOKEN_KEY)?;
         inner.store.meta_delete(URL_META)?;
         inner.store.meta_delete(CURSOR_META)?;
         inner.store.meta_delete(SERVER_ACCOUNT_META)?;
