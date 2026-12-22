@@ -80,8 +80,9 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertEqual(app.buttons["Search"].firstMatch.frame.midX, original.midX, accuracy: 3)
         XCTAssertEqual(app.buttons["List.markAllRead"].firstMatch.frame.midX, original.midX, accuracy: 3)
         XCTAssertEqual(app.buttons["Add"].firstMatch.frame.midX, original.midX, accuracy: 3)
-        XCTAssertLessThan(settingsButton.frame.midX, 276)
-        point(0.52).press(forDuration: 0.05, thenDragTo: point(0.32))
+        let sidebarDivider = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        XCTAssertLessThan(settingsButton.frame.maxX, sidebarDivider.frame.midX)
+        point(0.77).press(forDuration: 0.05, thenDragTo: point(0.57))
         XCTAssertFalse(settingsButton.isHittable)
         XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
         point(0.26).press(forDuration: 0.05, thenDragTo: point(0.05))
@@ -129,6 +130,64 @@ final class MobileNavigationTests: XCTestCase {
         markRead.tap()
         XCTAssertTrue(progress.waitForExistence(timeout: 5))
         XCTAssertEqual(progress.value as? String, "Completed")
+    }
+
+    func testDuoSidebarWidthAndFold() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader()
+        let progress = app.buttons["Reader.progress"].firstMatch
+        let list = app.descendants(matching: .any)["Duo.divider"].firstMatch
+        let side = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        XCTAssertTrue(progress.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        let listWidth = list.frame.midX
+        sidebar.tap()
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertGreaterThanOrEqual(side.frame.midX, 320)
+
+        func resize(to x: CGFloat) {
+            let grip = side.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = grip.withOffset(CGVector(dx: x - side.frame.midX, dy: 0))
+            grip.press(forDuration: 0.15, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
+        resize(to: 220)
+        XCTAssertEqual(side.frame.midX, 320, accuracy: 2)
+        XCTAssertTrue(app.buttons["Settings"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Add from Sidebar"].firstMatch.isHittable)
+        let modes = app.segmentedControls.buttons["Library"].firstMatch
+        XCTAssertGreaterThan(modes.frame.width, 50)
+        capture("SidebarMinimum")
+        resize(to: 398)
+        XCTAssertEqual(side.frame.midX, 398, accuracy: 5)
+        let resized = side.frame.midX
+        capture("SidebarWider")
+        sidebar.tap()
+        XCTAssertTrue(list.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(list.frame.midX, listWidth, accuracy: 2)
+        sidebar.tap()
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(side.frame.midX, resized, accuracy: 2)
+
+        // An open article still sits behind the two navigation panes.
+        // Fold directly onto the list and verify the reader remains reachable.
+        hinge.angle = 0
+        XCTAssertTrue(side.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["List.markAllRead"].firstMatch.isHittable)
+        XCTAssertFalse(progress.isHittable)
+        XCTAssertFalse(app.buttons["Settings"].firstMatch.isHittable)
+        capture("FoldedToList")
+        app.swipeLeft()
+        XCTAssertTrue(progress.wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     func testDuoFoldAndFocus() throws {

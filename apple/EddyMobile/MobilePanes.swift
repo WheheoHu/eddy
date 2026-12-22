@@ -62,6 +62,7 @@ struct MobilePanes: View {
     @State private var focus = false
     @State private var sources = false
     @AppStorage("reader.duoListWidth") private var listWidth: Double = 0
+    @AppStorage("reader.duoSidebarWidth") private var duoSidebarWidth: Double = 336
     @State private var chapters = false
     @State private var sidebarOpenWide: Bool = true
     @State private var drag = PaneDrag()
@@ -228,7 +229,8 @@ struct MobilePanes: View {
         let dockList = tier == .wide && surfaceMode == .feeds
         let duo = columns.split
         let track = PaneTrack(drag: drag, place: sources ? .sidebar : (focus && canRead ? .reader : .list),
-                              width: columns.listWidth + columns.gap, sidebar: Self.sidebarWidth, canRead: canRead)
+                              width: columns.listWidth + columns.gap, sidebar: columns.clampedSidebarWidth(duoSidebarWidth),
+                              canRead: canRead)
         return HStack(spacing: 0) {
             if dockSidebar && sidebarOpenWide {
                 sidebarColumn()
@@ -254,15 +256,18 @@ struct MobilePanes: View {
             if duo { duoColumns(columns, track: track) }
         }
         .overlay {
-            if duo && surfaceMode != .gallery {
+            if duo && (sources || surfaceMode != .gallery) {
                 DuoDivider(columns: columns, track: track) { width in
-                    if width < columns.range.lowerBound && canRead {
+                    if sources {
+                        duoSidebarWidth = width
+                    } else if width < columns.range.lowerBound && canRead {
                         Haptics.light()
                         setDuoPlace(.reader, animated: false)
                     } else {
                         listWidth = max(columns.range.lowerBound, width)
                     }
                 }
+                .id(sources)
             }
         }
         .transformPreference(ReaderBarContent.self) { controls in
@@ -282,7 +287,9 @@ struct MobilePanes: View {
             drag.distance = 0
             focus = destination == .reader && canRead
             sources = destination == .sidebar
-            if canRead { place = .reader }
+            // The cover display inherits the foremost content pane. Keep the
+            // article mounted behind the list when both navigation panes fill the screen.
+            place = destination == .sidebar || !canRead ? .list : .reader
         }
     }
 

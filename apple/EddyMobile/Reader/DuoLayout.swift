@@ -117,6 +117,12 @@ struct ReaderColumns {
         min(range.upperBound, max(canRead ? 0 : range.lowerBound, listWidth + translation))
     }
 
+    // At 320 pt the two buttons leave 176 pt for the three mode segments.
+    // Keep at least the normal list minimum on the other side of the grip.
+    func clampedSidebarWidth(_ proposed: CGFloat) -> CGFloat {
+        max(320, min(proposed, width - range.lowerBound))
+    }
+
     func expandedListWidth(sidebar: CGFloat, progress: CGFloat) -> CGFloat {
         listWidth + (width - sidebar - listWidth) * progress
     }
@@ -138,7 +144,7 @@ struct ReaderColumns {
     }
 }
 
-/// The sidebar pushes the list over. Only the list grows into the remaining space.
+/// The sidebar pushes the list over. The list takes the remaining space.
 struct DuoListSize: ViewModifier {
     let columns: ReaderColumns
     let track: PaneTrack
@@ -188,7 +194,7 @@ private struct DuoCapture: UIViewRepresentable {
         weak var view: UIView?
         private static let context = CIContext(options: [.cacheIntermediates: false])
 
-        func snapshot(columns: ReaderColumns) -> (UIImage, UIImage)? {
+        func snapshot(leadingWidth: CGFloat, gap: CGFloat) -> (UIImage, UIImage)? {
             guard let view, let window = view.window, !view.bounds.isEmpty else { return nil }
             let frame = view.convert(view.bounds, to: window)
             let format = UIGraphicsImageRendererFormat()
@@ -207,10 +213,10 @@ private struct DuoCapture: UIViewRepresentable {
                     .applyingGaussianBlur(sigma: 6)
                 return Self.context.createCGImage(filtered, from: rect).map { UIImage(cgImage: $0) }
             }
-            guard let list = blurred(from: 0, to: columns.listWidth),
-                  let reader = blurred(from: columns.listWidth + columns.gap, to: columns.width)
+            guard let left = blurred(from: 0, to: leadingWidth),
+                  let right = blurred(from: leadingWidth + gap, to: source.extent.width)
             else { return nil }
-            return (list, reader)
+            return (left, right)
         }
     }
 
@@ -237,23 +243,29 @@ struct DuoDivider: View {
     @State private var source = DuoCapture.Source()
     @GestureState private var preview: Preview?
 
+    private var sidebar: Bool { track.place == .sidebar }
+    private var leadingWidth: CGFloat { sidebar ? track.sidebar : columns.listWidth }
+    private var gap: CGFloat { sidebar ? 0 : columns.gap }
+
     private func width(_ delta: CGFloat) -> CGFloat {
-        columns.previewWidth(translation: delta, canRead: track.canRead)
+        if sidebar { return columns.clampedSidebarWidth(track.sidebar + delta) }
+        return columns.previewWidth(translation: delta, canRead: track.canRead)
     }
 
     var body: some View {
-        let current = preview?.width ?? columns.listWidth
-        let fullScreen = current < columns.range.lowerBound
-        let active = track.place == .list
+        let current = preview?.width ?? leadingWidth
+        let fullScreen = !sidebar && current < columns.range.lowerBound
+        let active = track.place != .reader
+        let travel = abs(track.offset - (sidebar ? track.sidebar : 0))
         GeometryReader { geo in
             if let preview {
-                HStack(spacing: columns.gap) {
-                    if let (list, reader) = preview.images {
-                        Image(uiImage: list).resizable().frame(width: current)
-                        Image(uiImage: reader).resizable()
+                HStack(spacing: gap) {
+                    if let (left, right) = preview.images {
+                        Image(uiImage: left).resizable().frame(width: current)
+                        Image(uiImage: right).resizable()
                     } else {
-                        Theme.list.frame(width: current)
-                        Theme.page
+                        (sidebar ? Theme.side : Theme.list).frame(width: current)
+                        sidebar ? Theme.list : Theme.page
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -264,7 +276,7 @@ struct DuoDivider: View {
                 .accessibilityHidden(true)
             }
             ZStack {
-                Rectangle().fill(Theme.line).frame(width: columns.gap)
+                Rectangle().fill(Theme.line).frame(width: max(1, gap))
                 Capsule().fill(fullScreen ? Theme.accent : Theme.text3).frame(width: 4, height: 40)
             }
             .frame(width: 26, height: geo.size.height)
@@ -273,21 +285,21 @@ struct DuoDivider: View {
                 .updating($preview) { value, state, _ in
                     let next = width(value.translation.width)
                     if state == nil {
-                        state = Preview(images: source.snapshot(columns: columns), width: next)
+                        state = Preview(images: source.snapshot(leadingWidth: leadingWidth, gap: gap), width: next)
                     } else { state?.width = next }
                 }
                 .onEnded { commit(width($0.translation.width)) })
             .accessibilityElement()
-            .accessibilityLabel("Article list width")
-            .accessibilityIdentifier("Duo.divider")
+            .accessibilityLabel(sidebar ? "Sidebar width" : "Article list width")
+            .accessibilityIdentifier(sidebar ? "Duo.sidebarDivider" : "Duo.divider")
             .accessibilityValue("\(Int(current))")
             .accessibilityAdjustableAction { direction in
                 commit(width(direction == .increment ? 24 : -24))
             }
-            .position(x: current + columns.gap / 2, y: geo.size.height / 2)
+            .position(x: current + gap / 2, y: geo.size.height / 2)
         }
         .background(DuoCapture(source: source).allowsHitTesting(false))
-        .opacity(max(0, 1 - abs(track.offset) / 32))
+        .opacity(max(0, 1 - travel / 32))
         .allowsHitTesting(active)
         .accessibilityHidden(!active)
     }

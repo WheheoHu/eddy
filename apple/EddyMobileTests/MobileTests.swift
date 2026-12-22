@@ -778,12 +778,12 @@ extension MobileTests {
         XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: true), 110)
         XCTAssertEqual(columns(410).previewWidth(translation: -500, canRead: true), 0)
         XCTAssertEqual(columns(410).previewWidth(translation: -130, canRead: true), 280)
-        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 276, progress: 0), 410)
-        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 276, progress: 1) + 276, size.width)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 0), 410)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 1) + 336, size.width)
         XCTAssertEqual(columns(800).listWidth + columns(800).gap, size.width - 380)
         let drag = PaneDrag()
         func track(_ place: PaneTrack.Place, canRead: Bool = true) -> PaneTrack {
-            PaneTrack(drag: drag, place: place, width: 360, sidebar: 276, canRead: canRead)
+            PaneTrack(drag: drag, place: place, width: 360, sidebar: 336, canRead: canRead)
         }
         XCTAssertEqual(track(.reader).duoDestination(for: 120), .list)
         XCTAssertEqual(track(.list).duoDestination(for: 120), .sidebar)
@@ -793,14 +793,27 @@ extension MobileTests {
         XCTAssertEqual(track(.reader).duoDestination(for: -120), .reader)
         XCTAssertEqual(track(.sidebar).duoDestination(for: 120), .sidebar)
         XCTAssertEqual(track(.list).duoDestination(for: 0), .list)
-        drag.distance = 138
-        XCTAssertEqual(track(.reader).offset, -360 + 138)
-        XCTAssertEqual(track(.list).offset, 138)
+        drag.distance = 168
+        XCTAssertEqual(track(.reader).offset, -360 + 168)
+        XCTAssertEqual(track(.list).offset, 168)
         XCTAssertEqual(track(.list).side, 0.5)
         XCTAssertEqual(track(.reader).side, 0)
-        drag.distance = -138
+        drag.distance = -168
         XCTAssertEqual(track(.sidebar).side, 0.5)
-        XCTAssertEqual(track(.list).offset, -138)
+        XCTAssertEqual(track(.list).offset, -168)
+    }
+
+    func testDuoSidebarWidthPreservesRoomForBothPanes() {
+        for width: CGFloat in [760, 867, 951] {
+            let columns = ReaderColumns(size: CGSize(width: width, height: 669), edge: .trailing,
+                                        division: nil, preferred: 410)
+            XCTAssertEqual(columns.clampedSidebarWidth(210), 320)
+            XCTAssertEqual(columns.clampedSidebarWidth(393), 393)
+            let widest = columns.clampedSidebarWidth(900)
+            XCTAssertEqual(widest, width - 280)
+            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 1), 280)
+            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 0), columns.listWidth)
+        }
     }
 
     @MainActor

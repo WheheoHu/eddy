@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On an unfolded iPhone Duo in landscape, swipe right from a focused article to show the list. Swipe right again on the list to fill the screen with the sidebar and list. Swipe left to close one pane at a time.
 - Drag the iPhone Duo divider to preview a new list width with both panes blurred. Release to reflow the text, or drag past the minimum width and release for full-screen reading. Reopening the list restores its previous width.
 - On iPhone Duo, list controls move below the status icons when the sidebar and list fill the screen. On the cover display, the same controls switch between the list, sidebar and reader as you swipe.
+- On an unfolded iPhone Duo in landscape, the sidebar gives its bottom controls more room. Drag the divider between the sidebar and the list to resize them. Eddy remembers this width separately from the article list width.
 - On iOS, open web pages in Eddy with reader mode, Local translation and summaries, URL saving and a Safari shortcut. Clear website data or allow local capture to use a specific site's login.
 - Choose Local or Server separately for translations and summaries. Each Mac, iPhone and iPad keeps its provider settings. Live pages use Local.
 - Tap Translate to start, stop, continue or return to the original. Hold the button or right-click on Mac for bilingual or translation-only reading. Eddy remembers your choices per article version on this device.
@@ -142,6 +143,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Folding iPhone Duo with the sidebar and list open keeps the list on the cover display, even when an article is open behind it.
 - On iPhone Duo, switching between full-screen reading and the article list keeps your place in the text.
 - On iPhone Duo, holding the progress ring expands it into Mark as Read. In landscape, reader controls stay visible while scrolling, and the sidebar button stays with the list.
 - On iPhone Duo, original pages and article links open inside the reader. The side controls switch to web actions, and closing the page takes you back to the same reading position.
