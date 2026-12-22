@@ -141,10 +141,9 @@ impl Inner {
             .map_err(|e| EngineError::Network(e.to_string()))?;
         let (ingested, _) = self.ingest_page(
             item_id,
-            &page.html,
-            &page.final_url,
+            (&page).into(),
             ContentOrigin::Extracted,
-            true,
+            Some(&row.item.title),
         )?;
         self.switch_version(item_id, &ingested)?;
         self.after_ingest(item_id, &ingested);

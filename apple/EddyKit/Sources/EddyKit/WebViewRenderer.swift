@@ -24,9 +24,9 @@ public enum BrowserStorage {
         await data.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
-    static func captureStore(for url: URL) async -> WKWebsiteDataStore {
+    static func captureStore(for url: URL) async -> (WKWebsiteDataStore, Bool) {
         let isolated = WKWebsiteDataStore.nonPersistent()
-        guard allowed(url), let host = url.host?.lowercased() else { return isolated }
+        guard allowed(url), let host = url.host?.lowercased() else { return (isolated, false) }
         for cookie in await data.httpCookieStore.allCookies() {
             let domain = cookie.domain.lowercased()
             guard host == domain || domain.hasPrefix(".") &&
@@ -39,7 +39,7 @@ public enum BrowserStorage {
                 await isolated.httpCookieStore.setCookie(scoped)
             }
         }
-        return isolated
+        return (isolated, true)
     }
 }
 #endif
@@ -55,7 +55,7 @@ public final class WebViewRenderer: NSObject, WebPageRenderer, @unchecked Sendab
         self.settleDelay = settleDelay
     }
 
-    public func render(url: String) async -> String? {
+    public func render(url: String) async -> RenderedPage? {
         guard let target = URL(string: url) else { return nil }
         return await MainActor.run { RenderJob(timeout: timeout, settleDelay: settleDelay) }.run(target)
     }
@@ -66,7 +66,8 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
     private let timeout: TimeInterval
     private let settleDelay: TimeInterval
     private var webView: WKWebView?
-    private var continuation: CheckedContinuation<String?, Never>?
+    private var authenticated = false
+    private var continuation: CheckedContinuation<RenderedPage?, Never>?
     private var pollTask: Task<Void, Never>?
 
     init(timeout: TimeInterval, settleDelay: TimeInterval) {
@@ -74,11 +75,27 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
         self.settleDelay = settleDelay
     }
 
-    func run(_ url: URL) async -> String? {
+    #if os(macOS)
+    private func checkSession(_ data: WKWebsiteDataStore, url: URL?) async {
+        guard !authenticated, let host = url?.host?.lowercased() else { return }
+        let cookies = await data.httpCookieStore.allCookies()
+        if cookies.contains(where: { cookie in
+            let domain = cookie.domain.lowercased()
+            return host == domain || domain.hasPrefix(".") &&
+                (host == domain.dropFirst() || host.hasSuffix(domain))
+        }) {
+            authenticated = true
+        }
+    }
+    #endif
+
+    func run(_ url: URL) async -> RenderedPage? {
         #if os(iOS)
-        let data = await BrowserStorage.captureStore(for: url)
+        let (data, authorized) = await BrowserStorage.captureStore(for: url)
+        authenticated = authorized
         #else
         let data = WKWebsiteDataStore.default()
+        await checkSession(data, url: url)
         #endif
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -99,7 +116,7 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
         self.continuation = nil
         webView?.stopLoading()
         webView = nil
-        continuation.resume(returning: html)
+        continuation.resume(returning: html.map { RenderedPage(html: $0, authenticated: authenticated) })
     }
 
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -111,7 +128,7 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in
+        Task { @MainActor [self, webView] in
             pollTask?.cancel()
             pollTask = Task { @MainActor [weak self, weak webView] in
                 // Bot checks ("Checking your browser…") and guest/ad redirects
@@ -122,7 +139,13 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
                     try? await Task.sleep(for: .seconds(self.settleDelay))
                     guard !Task.isCancelled, self.continuation != nil else { return }
                     if webView.isLoading { continue }
-                    let html = try? await webView.evaluateJavaScript("'<!doctype html>\\n' + document.documentElement.outerHTML") as? String
+                    #if os(macOS)
+                    await self.checkSession(webView.configuration.websiteDataStore, url: webView.url)
+                    #endif
+                    guard !Task.isCancelled, self.continuation != nil else { return }
+                    let script = self.authenticated ? Self.visiblePage : "'<!doctype html>\\n' + document.documentElement.outerHTML"
+                    let html = try? await webView.evaluateJavaScript(script) as? String
+                    guard !Task.isCancelled, self.continuation != nil else { return }
                     if let html, !Self.looksLikeChallenge(html) {
                         self.finish(html)
                         return
@@ -132,6 +155,24 @@ private final class RenderJob: NSObject, WKNavigationDelegate {
             }
         }
     }
+
+    // Rust enforces the allowlist. Only the live DOM knows which elements
+    // are hidden by an external stylesheet. Never change the running page.
+    private static let visiblePage = """
+        (() => {
+            const root = document.documentElement;
+            const clone = root.cloneNode(true);
+            const source = root.querySelectorAll("*");
+            const copy = clone.querySelectorAll("*");
+            for (let i = source.length - 1; i >= 0; --i) {
+                if (!document.body.contains(source[i])) continue;
+                const style = getComputedStyle(source[i]);
+                if (style.display === "none" || style.visibility !== "visible" ||
+                    style.contentVisibility === "hidden" || style.opacity === "0") copy[i].remove();
+            }
+            return clone.outerHTML;
+        })()
+        """
 
     private static func looksLikeChallenge(_ html: String) -> Bool {
         [

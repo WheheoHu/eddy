@@ -76,12 +76,18 @@ pub trait PlatformServices: Send + Sync {
     fn log(&self, level: String, message: String);
 }
 
+#[derive(uniffi::Record)]
+pub struct RenderedPage {
+    pub html: String,
+    pub authenticated: bool,
+}
+
 /// Implemented by the host app: renders a page in a WebView (JavaScript,
 /// the user's own sessions) and returns its HTML, or `None` on failure.
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait WebPageRenderer: Send + Sync {
-    async fn render(&self, url: String) -> Option<String>;
+    async fn render(&self, url: String) -> Option<RenderedPage>;
 }
 
 struct RendererAdapter(Arc<dyn WebPageRenderer>);
@@ -89,7 +95,14 @@ struct RendererAdapter(Arc<dyn WebPageRenderer>);
 #[async_trait::async_trait]
 impl eddy_core::WebRenderer for RendererAdapter {
     async fn render(&self, url: &str) -> Option<String> {
-        self.0.render(url.to_string()).await
+        self.render_with_session(url).await.map(|p| p.0)
+    }
+
+    async fn render_with_session(&self, url: &str) -> Option<(String, bool)> {
+        self.0
+            .render(url.to_string())
+            .await
+            .map(|p| (p.html, p.authenticated))
     }
 }
 

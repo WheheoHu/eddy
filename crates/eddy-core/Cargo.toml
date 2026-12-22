@@ -23,6 +23,7 @@ eddy-store = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
+scraper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

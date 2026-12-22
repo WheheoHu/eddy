@@ -36,6 +36,8 @@ pub enum FetchError {
 pub struct Fetched {
     pub final_url: String,
     pub html: String,
+    /// Local only. A browser session may have contributed private page state.
+    pub authenticated: bool,
     /// Which strategy produced it.
     pub strategy: &'static str,
 }
@@ -45,6 +47,11 @@ pub struct Fetched {
 #[async_trait]
 pub trait WebRenderer: Send + Sync {
     async fn render(&self, url: &str) -> Option<String>;
+
+    /// A renderer that cannot guarantee isolation is treated as authenticated.
+    async fn render_with_session(&self, url: &str) -> Option<(String, bool)> {
+        self.render(url).await.map(|html| (html, true))
+    }
 }
 
 pub struct Fetcher {
@@ -242,6 +249,7 @@ impl Fetcher {
         Ok(Fetched {
             final_url,
             html: decode_html(&bytes, &mime),
+            authenticated: false,
             strategy,
         })
     }
@@ -281,14 +289,15 @@ impl Fetcher {
 
     async fn webview(&self, url: &Url) -> Result<Fetched, FetchError> {
         let renderer = self.webview.as_ref().ok_or(FetchError::Exhausted)?;
-        let html = renderer
-            .render(url.as_str())
+        let (html, authenticated) = renderer
+            .render_with_session(url.as_str())
             .await
             .ok_or(FetchError::Exhausted)?;
         Ok(Fetched {
             final_url: url.to_string(),
             html,
             strategy: "webview",
+            authenticated,
         })
     }
 }

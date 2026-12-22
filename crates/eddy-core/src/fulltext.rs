@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::OnceCell;
 
@@ -28,6 +30,92 @@ const RULES_KEY: &str = "full_text_rules";
 type FullTextRequest = OnceCell<std::result::Result<(), String>>;
 pub(crate) type FullTextRequests = parking_lot::Mutex<HashMap<String, Weak<FullTextRequest>>>;
 
+/// Local fetch context. Only the selected source is ever passed to the blob store.
+#[derive(Clone, Copy)]
+pub(crate) struct Page<'a> {
+    html: &'a str,
+    url: &'a str,
+    authenticated: bool,
+}
+
+impl<'a> From<&'a eddy_fetch::Fetched> for Page<'a> {
+    fn from(page: &'a eddy_fetch::Fetched) -> Self {
+        Self {
+            html: &page.html,
+            url: &page.final_url,
+            authenticated: page.authenticated,
+        }
+    }
+}
+
+impl<'a> Page<'a> {
+    fn extract(self, rule: Option<&eddy_fetch::SiteRule>) -> Result<eddy_extract::Extracted> {
+        if self.authenticated {
+            crate::content::authenticated_article(self.html, self.url, rule)
+        } else {
+            extract(self.html, self.url, rule).map_err(|e| EngineError::Invalid(e.to_string()))
+        }
+    }
+
+    fn prepare(
+        self,
+        extracted: eddy_extract::Extracted,
+        item_title: Option<&str>,
+    ) -> PreparedPage<'a> {
+        // Plain HTML versions are regenerated with the item's title.
+        let title = if self.authenticated {
+            item_title.or(extracted.title.as_deref()).or(Some(self.url))
+        } else {
+            extracted.title.as_deref()
+        };
+        let document = html_to_document(
+            &extracted.content_html,
+            &ConvertOptions {
+                base_url: Some(self.url),
+                title,
+            },
+        );
+        let (raw, mime) = if self.authenticated {
+            (Cow::Owned(extracted.content_html), "text/html")
+        } else {
+            (Cow::Borrowed(self.html), PAGE_MIME)
+        };
+        PreparedPage {
+            raw,
+            mime,
+            document,
+        }
+    }
+}
+
+// Resolution can consult a different page from the saved URL. Its original
+// media set stays local. Track whether the generated HTML also needs filtering.
+struct SavedMediaPages {
+    fetcher: Arc<eddy_fetch::Fetcher>,
+    authenticated: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl eddy_media::PageSource for SavedMediaPages {
+    async fn page(&self, url: &str) -> Option<String> {
+        let page = self
+            .fetcher
+            .fetch(url, |p| reject_wall(&p.html).is_ok())
+            .await
+            .ok()?;
+        if page.authenticated {
+            self.authenticated.store(true, Ordering::Relaxed);
+        }
+        Some(page.html)
+    }
+}
+
+struct PreparedPage<'a> {
+    raw: Cow<'a, str>,
+    mime: &'static str,
+    document: eddy_model::Document,
+}
+
 impl Inner {
     pub(crate) fn full_text_rules(&self) -> Result<Vec<FullTextRule>> {
         Ok(self
@@ -41,35 +129,32 @@ impl Inner {
     pub(crate) fn ingest_page(
         &self,
         item_id: &str,
-        page: &str,
-        url: &str,
+        page: Page<'_>,
         origin: ContentOrigin,
-        pin_raw: bool,
+        item_title: Option<&str>,
     ) -> Result<(Ingested, Option<String>)> {
-        let rule = self.fetcher.read().rule_for(url).cloned();
-        let extracted =
-            extract(page, url, rule.as_ref()).map_err(|e| EngineError::Invalid(e.to_string()))?;
-        let document = html_to_document(
-            &extracted.content_html,
-            &ConvertOptions {
-                base_url: Some(url),
-                title: extracted.title.as_deref(),
-            },
-        );
-        let ingested = self.store_page_document(item_id, page, url, document, origin, pin_raw)?;
-        Ok((ingested, extracted.title))
+        let rule = self.fetcher.read().rule_for(page.url).cloned();
+        let extracted = page.extract(rule.as_ref())?;
+        let title = extracted.title.clone();
+        let prepared = page.prepare(extracted, item_title);
+        let ingested = self.store_page_document(item_id, prepared, page.url, origin, true)?;
+        Ok((ingested, title))
     }
 
     fn store_page_document(
         &self,
         item_id: &str,
-        page: &str,
+        page: PreparedPage<'_>,
         url: &str,
-        document: eddy_model::Document,
         origin: ContentOrigin,
         pin_raw: bool,
     ) -> Result<Ingested> {
-        let raw_blob = self.store.put_blob(page.as_bytes(), PAGE_MIME, pin_raw)?;
+        let PreparedPage {
+            raw,
+            mime,
+            document,
+        } = page;
+        let raw_blob = self.store.put_blob(raw.as_bytes(), mime, pin_raw)?;
         let doc_blob =
             self.store
                 .put_blob(&serde_json::to_vec(&document)?, "application/json", false)?;
@@ -82,7 +167,7 @@ impl Inner {
             origin,
             source_url: Some(url.to_string()),
             raw_blob,
-            raw_mime: PAGE_MIME.into(),
+            raw_mime: mime.into(),
             doc_blob: Some(doc_blob),
             doc_schema: Some(SCHEMA_VERSION),
             text_len: document.text_len() as u32,
@@ -166,13 +251,15 @@ impl Inner {
         let threshold = feed_len.max(400);
         let page = fetcher
             .fetch(&url, |p| {
-                extract(&p.html, &p.final_url, rule.as_ref()).is_ok_and(|e| e.text_len >= threshold)
+                Page::from(p)
+                    .extract(rule.as_ref())
+                    .is_ok_and(|e| e.text_len >= threshold)
             })
             .await
             .map_err(|e| EngineError::Network(e.to_string()))?;
         reject_wall(&page.html)?;
-        let extracted = extract(&page.html, &page.final_url, rule.as_ref())
-            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let page = Page::from(&page);
+        let extracted = page.extract(rule.as_ref())?;
         let always = row
             .item
             .source_id
@@ -187,14 +274,8 @@ impl Inner {
                 "原网页没有比订阅更多的正文，已保留订阅内容。".into(),
             ));
         }
-        let document = html_to_document(
-            &extracted.content_html,
-            &ConvertOptions {
-                base_url: Some(&page.final_url),
-                title: extracted.title.as_deref(),
-            },
-        );
-        if document.blocks.is_empty() || document.text_len() < feed_len / 2 {
+        let prepared = page.prepare(extracted, Some(&row.item.title));
+        if prepared.document.blocks.is_empty() || prepared.document.text_len() < feed_len / 2 {
             return Err(EngineError::Invalid(
                 "抓到的正文比订阅里的还短，已保留订阅内容。".into(),
             ));
@@ -210,14 +291,8 @@ impl Inner {
             }
         }
         let pin = row.item.kind != ItemKind::Feed;
-        let ingested = self.store_page_document(
-            item_id,
-            &page.html,
-            &page.final_url,
-            document,
-            ContentOrigin::Extracted,
-            pin,
-        )?;
+        let ingested =
+            self.store_page_document(item_id, prepared, page.url, ContentOrigin::Extracted, pin)?;
         if let Some(source_id) = row.item.source_id.as_deref()
             && row.item.kind == ItemKind::Feed
             && feed_len > 0
@@ -357,8 +432,26 @@ impl Inner {
         origin: ContentOrigin,
         title_hint: Option<&str>,
     ) -> Result<ItemRow> {
+        self.create_saved_page(
+            Page {
+                html: page,
+                url,
+                authenticated: false,
+            },
+            origin,
+            title_hint,
+        )
+    }
+
+    fn create_saved_page(
+        &self,
+        page: Page<'_>,
+        origin: ContentOrigin,
+        title_hint: Option<&str>,
+    ) -> Result<ItemRow> {
         let item_id = ids::new_local_id();
-        let (ingested, title) = self.ingest_page(&item_id, page, url, origin, true)?;
+        let (ingested, title) = self.ingest_page(&item_id, page, origin, None)?;
+        let url = page.url;
         let title = title
             .or_else(|| title_hint.map(str::to_string))
             .filter(|t| !t.trim().is_empty())
@@ -371,28 +464,32 @@ impl Inner {
     /// which the reader shows and the media viewer plays.
     async fn save_media_url(&self, url: &str) -> Result<ItemRow> {
         let fetcher = self.fetcher.read().clone();
-        let set = self
-            .media
-            .resolve(url, None, &crate::media::Pages(fetcher.clone()))
-            .await;
+        let pages = SavedMediaPages {
+            fetcher: fetcher.clone(),
+            authenticated: AtomicBool::new(false),
+        };
+        let set = self.media.resolve(url, None, &pages).await;
         if set.status == eddy_media::MediaStatus::NoMedia {
             return Err(EngineError::Invalid(
                 "这个链接里没有找到图片或视频。".into(),
             ));
         }
         let page_title = match fetcher.fetch(url, |_| true).await {
-            Ok(p) if !eddy_fetch::is_bot_wall(&p.html) && !eddy_fetch::is_login_wall(&p.html) => {
-                eddy_extract::page_title_of(&p.html)
-            }
+            Ok(p) if p.authenticated => None,
+            Ok(p) if reject_wall(&p.html).is_ok() => eddy_extract::page_title_of(&p.html),
             _ => None,
         };
         let title = page_title
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| media_title(url));
         let item_id = ids::new_local_id();
+        let mut html = media_html(&title, &set);
+        if pages.authenticated.load(Ordering::Relaxed) {
+            html = crate::content::sanitized_article_markup(&html, url)?;
+        }
         let ingested = self.ingest_html(
             &item_id,
-            &media_html(&title, &set),
+            &html,
             ContentOrigin::Extracted,
             Some(url),
             Some(&title),
@@ -491,12 +588,14 @@ impl Inner {
         let rule = fetcher.rule_for(&url).cloned();
         let page = fetcher
             .fetch(&url, |p| {
-                extract(&p.html, &p.final_url, rule.as_ref()).is_ok_and(|e| e.text_len >= 200)
+                Page::from(p)
+                    .extract(rule.as_ref())
+                    .is_ok_and(|e| e.text_len >= 200)
             })
             .await
             .map_err(|e| EngineError::Network(e.to_string()))?;
         reject_wall(&page.html)?;
-        self.create_saved(&page.final_url, &page.html, ContentOrigin::Extracted, None)
+        self.create_saved_page(Page::from(&page), ContentOrigin::Extracted, None)
     }
 
     /// Fetches full text in the background for new items whose source needs
@@ -1002,5 +1101,148 @@ impl Engine {
         };
         self.inner.auto_ai(vec![row.item.id]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authenticated_tests {
+    use super::*;
+    use crate::{EngineOptions, MemoryPlatform, WebRenderer};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    struct Browser;
+
+    #[async_trait::async_trait]
+    impl WebRenderer for Browser {
+        async fn render(&self, _: &str) -> Option<String> {
+            Some(format!(
+                r#"<html><head><title>Reading</title>
+                <meta property="og:title" content="SENTINEL">
+                <script type="text/markdown">SENTINEL</script></head>
+                <body><article data-user="SENTINEL">
+                <h2>Chapter One</h2><p><strong>Readable</strong> {}</p>
+                <style>.private {{ color: SENTINEL }}</style><script>SENTINEL</script>
+                <input type="hidden" value="SENTINEL">
+                <form><p>SENTINEL</p></form><iframe>SENTINEL</iframe>
+                <p hidden>SENTINEL</p><div aria-hidden="true">SENTINEL</div>
+                <span style="display: none !important">SENTINEL</span>
+                <span style="visibility:hidden">SENTINEL</span>
+                <p onclick="SENTINEL" data-token="SENTINEL">
+                <a href="/story?session=SENTINEL#SENTINEL">story</a>
+                <a href="javascript:SENTINEL">invalid</a>
+                <a href="https://user:SENTINEL@example.org/">private</a>
+                <img src="/image.jpg?sig=SENTINEL" onerror="SENTINEL">
+                <img src="data:image/png,SENTINEL"></p>
+                <!-- SENTINEL --></article></body></html>"#,
+                "A clean paragraph in the article. ".repeat(40)
+            ))
+        }
+
+        async fn render_with_session(&self, url: &str) -> Option<(String, bool)> {
+            self.render(url).await.map(|html| (html, true))
+        }
+    }
+
+    #[test]
+    fn authenticated_media_keeps_signed_addresses_local() {
+        let set = eddy_media::MediaSet {
+            status: eddy_media::MediaStatus::Ready,
+            items: vec![eddy_media::MediaItem::image(
+                "https://images.example/pic?sig=SENTINEL",
+            )],
+            thumbnail: None,
+        };
+        let html = media_html("Photo", &set);
+        let raw = crate::content::sanitized_article_markup(&html, "https://example.org/").unwrap();
+        assert!(raw.contains("https://images.example/pic") && !raw.contains("SENTINEL"));
+        assert!(set.items[0].src.contains("SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_saves_and_refreshes_only_sync_the_clean_article() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            dir.path(),
+            Arc::new(MemoryPlatform::default()),
+            EngineOptions::default(),
+        )
+        .unwrap();
+        engine.set_web_renderer(Some(Arc::new(Browser))).unwrap();
+        let url = format!("{}/article", server.uri());
+        let row = engine.save_url(&url).await.unwrap();
+        let saved = engine
+            .inner
+            .current_document(&row.item.id)
+            .unwrap()
+            .unwrap();
+        let refreshed = engine.fetch_full_text(&row.item.id).await.unwrap();
+        assert!(!row.item.title.contains("SENTINEL"));
+        for loaded in [saved, refreshed] {
+            let mut version = loaded.version;
+            assert_eq!(version.raw_mime, "text/html");
+            let bytes = engine
+                .inner
+                .store
+                .get_blob(&version.raw_blob)
+                .unwrap()
+                .unwrap();
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            for blocked in [
+                "SENTINEL",
+                "data-",
+                "onclick",
+                "<script",
+                "<meta",
+                "<input",
+                "<form",
+                "<iframe",
+                "<style",
+                "javascript:",
+                "data:image",
+            ] {
+                assert!(!raw.contains(blocked));
+            }
+            assert!(raw.contains("Readable") && raw.contains("<p>") && raw.contains("Chapter One"));
+            assert!(raw.contains("/story") && raw.contains("/image.jpg"));
+            assert!(loaded.document.plain_text().contains("Readable"));
+            assert!(
+                !serde_json::to_string(&loaded.document)
+                    .unwrap()
+                    .contains("SENTINEL")
+            );
+            assert_eq!(version.raw_blob, ids::sha256_hex(&bytes));
+            assert_eq!(
+                version.hash,
+                ids::sha256_hex(
+                    format!(
+                        "{}\0{}\0{}",
+                        row.item.id,
+                        version.origin.as_str(),
+                        version.raw_blob
+                    )
+                    .as_bytes()
+                )
+            );
+            version.doc_schema = None;
+            let rebuilt = engine
+                .inner
+                .load_version(&version, Some(&row.item.title))
+                .unwrap()
+                .unwrap();
+            assert!(rebuilt == loaded.document);
+        }
+        let original = Browser.render(&url).await.unwrap();
+        assert!(
+            !engine
+                .inner
+                .store
+                .has_blob(&ids::sha256_hex(original.as_bytes()))
+                .unwrap()
+        );
     }
 }
