@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Read side by side on iPhone Duo, switch to a focused article, or browse a book's chapters alongside the text. Reader controls sit below the status icons in the same side bar, leaving the full reading width available.
-- On an unfolded iPhone Duo in landscape, swipe left from a focused article to show the list, then swipe left on the list to reveal the sidebar alongside it. Drag the divider to set the list width. Eddy remembers the width on this device.
+- On an unfolded iPhone Duo in landscape, swipe right from a focused article to show the list, then swipe right on the list to reveal the sidebar alongside it. Swipe left to close one pane at a time. Drag the divider to set the list width. Eddy remembers the width on this device.
 - On iOS, open web pages in Eddy with reader mode, Local translation and summaries, URL saving and a Safari shortcut. Clear website data or allow local capture to use a specific site's login.
 - Choose Local or Server separately for translations and summaries. Each Mac, iPhone and iPad keeps its provider settings. Live pages use Local.
 - Tap Translate to start, stop, continue or return to the original. Hold the button or right-click on Mac for bilingual or translation-only reading. Eddy remembers your choices per article version on this device.

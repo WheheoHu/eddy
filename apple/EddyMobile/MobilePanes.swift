@@ -285,7 +285,7 @@ struct MobilePanes: View {
     private func duoSwipe(_ track: PaneTrack, enabled: Bool = true) -> PaneSwipe {
         PaneSwipe(enabled: enabled) { distance in
             if markAllRequest != nil { cancelMarkAll() }
-            drag.distance = -distance
+            drag.distance = distance
         } finish: { distance, commit in
             let destination = commit ? track.duoDestination(for: distance) : track.place
             if destination != track.place { Haptics.light() }

@@ -245,6 +245,8 @@ struct InAppBrowser: View {
             BrowserCanvas(page: page)
                 .accessibilityIdentifier("Reader.web")
                 .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { drag in
+                    // In Duo focus, the same rightward swipe reveals the list.
+                    guard focus?.wrappedValue != true else { return }
                     if drag.startLocation.x < 30, drag.translation.width > 70,
                        drag.translation.width > abs(drag.translation.height) * 2 { back() }
                 })

@@ -780,15 +780,22 @@ extension MobileTests {
         func track(_ place: PaneTrack.Place, canRead: Bool = true) -> PaneTrack {
             PaneTrack(drag: drag, place: place, width: 360, sidebar: 276, canRead: canRead)
         }
-        XCTAssertEqual(track(.reader).duoDestination(for: -120), .list)
-        XCTAssertEqual(track(.list).duoDestination(for: -120), .sidebar)
-        XCTAssertEqual(track(.sidebar).duoDestination(for: 120), .list)
-        XCTAssertEqual(track(.list).duoDestination(for: 120), .reader)
-        XCTAssertEqual(track(.list, canRead: false).duoDestination(for: 120), .list)
+        XCTAssertEqual(track(.reader).duoDestination(for: 120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: 120), .sidebar)
+        XCTAssertEqual(track(.sidebar).duoDestination(for: -120), .list)
+        XCTAssertEqual(track(.list).duoDestination(for: -120), .reader)
+        XCTAssertEqual(track(.list, canRead: false).duoDestination(for: -120), .list)
+        XCTAssertEqual(track(.reader).duoDestination(for: -120), .reader)
+        XCTAssertEqual(track(.sidebar).duoDestination(for: 120), .sidebar)
+        XCTAssertEqual(track(.list).duoDestination(for: 0), .list)
         drag.distance = 138
+        XCTAssertEqual(track(.reader).offset, -360 + 138)
         XCTAssertEqual(track(.list).offset, 138)
         XCTAssertEqual(track(.list).side, 0.5)
         XCTAssertEqual(track(.reader).side, 0)
+        drag.distance = -138
+        XCTAssertEqual(track(.sidebar).side, 0.5)
+        XCTAssertEqual(track(.list).offset, -138)
     }
 
     @MainActor

@@ -91,7 +91,7 @@ private struct OpenReader: View {
     @Environment(\.readerFocus) private var focus
     @Environment(\.readerBarPinned) private var pinned
     @Environment(\.readerInlineBrowser) private var inlineBrowser
-    @State private var page: BrowserPage?
+    @State private var page: (browser: BrowserPage, articleSize: CGSize)?
     @State private var browserSheet: BrowserLink?
     @State private var session: ReadingSession
     @State private var arrived = false
@@ -201,7 +201,10 @@ private struct OpenReader: View {
         GeometryReader { geo in
             ZStack {
                 Color(uiColor: palette.page)
-                pages(size: geo.size)
+                // Changing panes while browsing should only reflow the web page.
+                // Restore the article at its final width when the browser closes.
+                pages(size: page?.articleSize ?? geo.size)
+                    .frame(width: geo.size.width, height: geo.size.height)
                 if input.visible && session.hasText && !session.showsPDF {
                     ReadingFeedback(session: session, reading: input.reading, previous: previous, next: next)
                         .opacity(turn == nil || arrived ? 1 : 0)
@@ -231,13 +234,22 @@ private struct OpenReader: View {
                         .accessibilityHidden(!input.visible)
                 }
             }
+            .onChange(of: session.browser?.id) {
+                guard let link = session.browser else { return }
+                session.browser = nil
+                completion = .idle
+                if inlineBrowser {
+                    session.flush()
+                    page = (BrowserPage(url: link.url, engine: session.engine), geo.size)
+                } else { browserSheet = link }
+            }
         }
         .allowsHitTesting(page == nil)
         .accessibilityHidden(page != nil)
         .preference(key: ReaderBarContent.self, value: barContent)
         .overlay {
             if let page {
-                InAppBrowser(page: page, visible: input.visible) { self.page = nil }
+                InAppBrowser(page: page.browser, visible: input.visible) { self.page = nil }
                     .background(Color(uiColor: palette.page))
             }
         }
@@ -302,15 +314,6 @@ private struct OpenReader: View {
         }
         .onChange(of: session.codeMenu) { _, id in
             if id != nil { sheet = .code }
-        }
-        .onChange(of: session.browser?.id) {
-            guard let link = session.browser else { return }
-            session.browser = nil
-            completion = .idle
-            if inlineBrowser {
-                session.flush()
-                page = BrowserPage(url: link.url, engine: session.engine)
-            } else { browserSheet = link }
         }
         .sheet(item: $browserSheet) { InAppBrowser(url: $0.url, engine: session.engine) }
         .environment(\.openURL, OpenURLAction { url in

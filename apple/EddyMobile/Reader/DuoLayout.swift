@@ -138,10 +138,11 @@ struct DuoLayer: ViewModifier {
 
 extension PaneTrack {
     func duoDestination(for distance: CGFloat) -> Place {
+        guard distance != 0 else { return place }
         switch place {
-        case .reader: return distance < 0 ? .list : .reader
-        case .list: return distance < 0 ? .sidebar : (canRead ? .reader : .list)
-        case .sidebar: return distance > 0 ? .list : .sidebar
+        case .reader: return distance > 0 ? .list : .reader
+        case .list: return distance > 0 ? .sidebar : (canRead ? .reader : .list)
+        case .sidebar: return distance < 0 ? .list : .sidebar
         }
     }
 }
