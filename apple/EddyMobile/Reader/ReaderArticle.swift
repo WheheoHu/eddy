@@ -7,6 +7,13 @@ struct MobileTextStyle: Equatable {
     let translationRevision: Int
     var palette: ReaderPalette = .standard
     var thread = ThreadViewOptions()
+    var appearance: UIUserInterfaceStyle = .unspecified
+
+    @MainActor
+    func formula(_ tex: String, size: CGFloat, color: UIColor, display: Bool) -> ReaderFormula {
+        let traits = UITraitCollection(userInterfaceStyle: appearance)
+        return ReaderFormula(tex, size: size, color: color.resolvedColor(with: traits), display: display)
+    }
 }
 
 /// Locations refer to the original block in UTF-16. Rendered list markers,
@@ -138,7 +145,7 @@ struct MobileArticleBuilder {
                 append("\n", mono, paragraph, palette.ink)
             case let .math(tex):
                 paragraph.alignment = .center
-                let formula = ReaderFormula(tex, size: size * 1.1, color: palette.ink, display: true)
+                let formula = style.formula(tex, size: size * 1.1, color: palette.ink, display: true)
                 output.append(NSAttributedString(attachment: formula, attributes: [.paragraphStyle: paragraph]))
                 range = NSRange(location: start, length: 1)
                 append("\n", bodyFont, paragraph, palette.ink)
@@ -247,7 +254,7 @@ struct MobileArticleBuilder {
         func render(_ parts: [RunView], color: UIColor) {
             for run in parts {
                 if run.math {
-                    let formula = ReaderFormula(run.text, size: font.pointSize, color: color, display: false)
+                    let formula = style.formula(run.text, size: font.pointSize, color: color, display: false)
                     output.append(NSAttributedString(attachment: formula, attributes: [.paragraphStyle: p]))
                 } else if let src = run.image {
                     picture(src, label: run.text, paragraph: p, inline: true)

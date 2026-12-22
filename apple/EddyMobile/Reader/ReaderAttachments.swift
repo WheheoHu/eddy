@@ -4,12 +4,62 @@ import UIKit
 
 /// Keep every formula, including an unparseable one, one UTF-16 unit wide.
 final class ReaderFormula: NSTextAttachment {
-    private let descent: CGFloat
+    private final class Rendered {
+        let image: UIImage
+        let bounds: CGRect
+
+        init(image: UIImage, descent: CGFloat) {
+            self.image = image
+            bounds = CGRect(origin: CGPoint(x: 0, y: -descent), size: image.size)
+        }
+    }
+
+    private static let cache: NSCache<NSArray, Rendered> = {
+        let cache = NSCache<NSArray, Rendered>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+    private let key: NSArray
+    private let render: @MainActor () -> Rendered
     let markdown: String
 
     @MainActor
     init(_ tex: String, size: CGFloat, color: UIColor, display: Bool) {
         markdown = display ? "$$\n\(tex)\n$$" : "$\(tex)$"
+        let ink = color.resolvedColor(with: .current)
+        key = [tex, display, size, ink]
+        render = { ReaderFormula.draw(tex, size: size, color: ink, display: display) }
+        super.init(data: nil, ofType: nil)
+        accessibilityLabel = tex
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    // Building an attributed string doesn't need bitmaps. Defer SwiftMath
+    // until layout asks, and let the cache alone retain the rendered pixels.
+    private var rendered: Rendered? {
+        if let hit = Self.cache.object(forKey: key) { return hit }
+        guard Thread.isMainThread else { return nil }
+        let result = MainActor.assumeIsolated { render() }
+        if let cg = result.image.cgImage {
+            Self.cache.setObject(result, forKey: key, cost: cg.bytesPerRow * cg.height)
+        }
+        return result
+    }
+
+    override var image: UIImage? {
+        get { rendered?.image }
+        set { super.image = newValue }
+    }
+
+    override var bounds: CGRect {
+        get { rendered?.bounds ?? .zero }
+        set { super.bounds = newValue }
+    }
+
+    @MainActor
+    private static func draw(_ tex: String, size: CGFloat, color: UIColor, display: Bool) -> Rendered {
         let label = MTMathUILabel()
         label.font = MathFont.latinModernFont.mtfont(size: size)
         label.labelMode = display ? .display : .text
@@ -27,34 +77,37 @@ final class ReaderFormula: NSTextAttachment {
             content = fallback
         }
         let fit = content.intrinsicContentSize
-        let canvas = CGSize(width: min(4096, max(1, ceil(fit.width))), height: min(1024, max(1, ceil(fit.height))))
-        content.frame = CGRect(origin: .zero, size: canvas)
+        let natural = CGSize(width: max(1, ceil(fit.width)), height: max(1, ceil(fit.height)))
+        let scale = min(1, 960 / natural.width, 384 / natural.height)
+        let canvas = CGSize(width: min(960, ceil(natural.width * scale)), height: min(384, ceil(natural.height * scale)))
+        content.frame = CGRect(origin: .zero, size: natural)
         content.backgroundColor = .clear
         content.setNeedsLayout()
         content.layoutIfNeeded()
-        descent = display ? 0 : label.displayList?.descent ?? 0
-        super.init(data: nil, ofType: nil)
-        image = UIGraphicsImageRenderer(size: canvas).image { renderer in
+        let descent = display ? 0 : (label.displayList?.descent ?? 0) * scale
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.preferredRange = .standard
+        let image = UIGraphicsImageRenderer(size: canvas, format: format).image { renderer in
             let context = renderer.cgContext
+            context.scaleBy(x: scale, y: scale)
             if let displayList = label.displayList, content === label {
                 // SwiftMath draws in Core Text coordinates, with a bottom-left origin.
-                context.translateBy(x: 0, y: canvas.height)
+                context.translateBy(x: 0, y: natural.height)
                 context.scaleBy(x: 1, y: -1)
                 displayList.draw(context)
             } else {
                 content.layer.render(in: context)
             }
         }
-        bounds = CGRect(x: 0, y: -descent, width: canvas.width, height: canvas.height)
-        accessibilityLabel = tex
+        return Rendered(image: image, descent: descent)
     }
-
-    required init?(coder: NSCoder) { nil }
 
     override func attachmentBounds(for attributes: [NSAttributedString.Key: Any], location: any NSTextLocation,
                                    textContainer: NSTextContainer?, proposedLineFragment line: CGRect, position: CGPoint) -> CGRect {
-        let scale = min(1, max(1, line.width) / bounds.width)
-        return CGRect(x: 0, y: -descent * scale, width: bounds.width * scale, height: bounds.height * scale)
+        let box = bounds
+        let scale = min(1, max(1, line.width) / max(1, box.width))
+        return box.applying(CGAffineTransform(scaleX: scale, y: scale))
     }
 }
 
@@ -95,7 +148,8 @@ final class ReaderTable: NSTextAttachment {
                 let title = NSMutableAttributedString()
                 for run in cell.runs {
                     if run.math {
-                        title.append(NSAttributedString(attachment: ReaderFormula(run.text, size: size, color: style.palette.ink, display: false)))
+                        let formula = style.formula(run.text, size: size, color: style.palette.ink, display: false)
+                        title.append(NSAttributedString(attachment: formula))
                     } else {
                         let font = style.typography.font(size: size, bold: cell.header || run.style & 1 != 0)
                         title.append(NSAttributedString(string: run.text, attributes: [.font: font, .foregroundColor: style.palette.ink]))

@@ -1410,6 +1410,21 @@ extension MobileTests {
     }
 
     @MainActor
+    func testFormulaCacheReusesOnlyMatchingStyleAndBoundsTheRaster() throws {
+        let tex = String(repeating: "x+", count: 120) + "1"
+        let first = ReaderFormula(tex, size: 20, color: .black, display: true)
+        let next = ReaderFormula(tex, size: 20, color: .black, display: true)
+        let image = try XCTUnwrap(first.image)
+        XCTAssertTrue(image === next.image)
+        XCTAssertEqual(first.bounds, next.bounds)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(image.cgImage).width, 1920)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(image.cgImage).height, 768)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 20, color: .white, display: true).image)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 21, color: .black, display: true).image)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 20, color: .black, display: false).image)
+    }
+
+    @MainActor
     func testFormulaOffsetsAndTranslatedTable() async throws {
         let engine = RotationEngine(noHandle: .init())
         let text = RunView(text: "🌊", style: 0, link: nil, math: false, image: nil)

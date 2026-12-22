@@ -370,7 +370,8 @@ private struct OpenReader: View {
             let edge = max(20, (width - 680) / 2)
             let clearance: CGFloat = next == nil && !trackpad ? 48 : 0
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
-                                        translationRevision: session.translationRevision, palette: palette, thread: session.thread)
+                                        translationRevision: session.translationRevision, palette: palette, thread: session.thread,
+                                        appearance: scheme == .dark ? .dark : .light)
             ArticleTextView(session: session, item: input.item, document: doc, style: style,
                             target: session.textTarget, findRequest: session.findRequest, visible: input.visible && page == nil,
                             trackpad: trackpad, width: width,
