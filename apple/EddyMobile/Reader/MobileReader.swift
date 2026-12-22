@@ -181,6 +181,9 @@ private struct OpenReader: View {
         return ZStack {
             canvas(width: size.width)
                 .frame(width: size.width, height: size.height)
+                // Slide the panes and clip the page as usual. TextKit needs
+                // the final width when it restores the first visible line.
+                .animation(nil, value: focus == nil ? nil : size.width)
                 .offset(y: waiting ? travel : 0)
                 .opacity(waiting && (reduceMotion || turn?.snapshot == nil) ? 0 : 1)
             if let snapshot = turn?.snapshot {

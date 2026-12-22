@@ -2,7 +2,6 @@ import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
-    #if compiler(>=6.4) && targetEnvironment(simulator)
     private func capture(_ name: String, fullScreen: Bool = false) {
         let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : XCUIApplication().screenshot())
         picture.name = name
@@ -10,6 +9,7 @@ final class MobileNavigationTests: XCTestCase {
         add(picture)
     }
 
+    #if compiler(>=6.4) && targetEnvironment(simulator)
     private func launchReader() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
@@ -62,17 +62,25 @@ final class MobileNavigationTests: XCTestCase {
         let divider = app.descendants(matching: .any)["Duo.divider"].firstMatch
         XCTAssertTrue(divider.waitForExistence(timeout: 5))
         let before = divider.frame.midX
-        let delta: CGFloat = before > app.frame.width * 0.42 ? -65 : 65
+        let delta: CGFloat = before > 360 ? -65 : 65
         let handle = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        handle.press(forDuration: 0.2, thenDragTo: handle.withOffset(CGVector(dx: delta, dy: 0)))
+        handle.press(forDuration: 0.2, thenDragTo: handle.withOffset(CGVector(dx: delta, dy: 0)),
+                     withVelocity: .slow, thenHoldForDuration: 2)
         capture("Resized")
         let resized = divider.frame.midX
         XCTAssertEqual(resized - before, delta, accuracy: 8)
+        let resizedProgress = progress.value as? String
+        XCTAssertNotEqual(resizedProgress, initialProgress)
         point(0.07).press(forDuration: 0.05, thenDragTo: point(0.28))
         let settingsButton = app.buttons["Settings"].firstMatch
         XCTAssertTrue(settingsButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
         capture("Sidebar")
-        XCTAssertEqual(divider.frame.midX, resized + 276, accuracy: 3)
+        XCTAssertFalse(divider.isHittable)
+        XCTAssertFalse(progress.isHittable)
+        XCTAssertEqual(app.buttons["Search"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        XCTAssertEqual(app.buttons["List.markAllRead"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        XCTAssertEqual(app.buttons["Add"].firstMatch.frame.midX, original.midX, accuracy: 3)
+        XCTAssertLessThan(settingsButton.frame.midX, 276)
         point(0.52).press(forDuration: 0.05, thenDragTo: point(0.32))
         XCTAssertFalse(settingsButton.isHittable)
         XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
@@ -81,7 +89,16 @@ final class MobileNavigationTests: XCTestCase {
         point(0.08).press(forDuration: 0.05, thenDragTo: point(0.42))
         XCTAssertTrue(focus.waitForExistence(timeout: 5))
         XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
+        let grip = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.15, thenDragTo: point(0.2))
+        XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
+        XCTAssertFalse(divider.isHittable)
+        app.buttons["Show list"].tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertEqual(divider.frame.midX, resized, accuracy: 3)
         let savedProgress = progress.value as? String
+        capture("Reopened")
+        XCTAssertEqual(savedProgress, resizedProgress)
         app.buttons["More actions"].firstMatch.tap()
         let open = app.buttons["Open in Eddy"].firstMatch
         XCTAssertTrue(open.waitForExistence(timeout: 5))
@@ -204,6 +221,13 @@ final class MobileNavigationTests: XCTestCase {
     }
     #endif
 
+    private var onDuo: Bool {
+        #if compiler(>=6.4) && targetEnvironment(simulator)
+        if #available(iOS 27.1, *) { return XCUIDevice.shared.hinge != nil }
+        #endif
+        return false
+    }
+
     // Regular phone tests start on the outer display. The same physical
     // orientation maps to a different interface orientation when unfolded.
     private func startOnPhoneDisplay() {
@@ -258,10 +282,30 @@ final class MobileNavigationTests: XCTestCase {
             XCTAssertTrue(unread.isSelected)
             XCTAssertTrue(unread.isHittable)
             XCTAssertTrue(app.buttons["Add"].isHittable)
+            if onDuo {
+                let all = app.segmentedControls.buttons["All"]
+                let star = app.segmentedControls.buttons["Starred"]
+                XCTAssertTrue(star.isHittable)
+                XCTAssertTrue(all.isHittable)
+                // UIKit reports segment frames along the original horizontal
+                // axis. Check the visible control and tap the actual end slots.
+                let picker = app.segmentedControls.firstMatch
+                XCTAssertGreaterThanOrEqual(picker.frame.height, 132)
+                XCTAssertLessThan(picker.frame.maxY, app.buttons["List.markAllRead"].frame.minY)
+                if orientation == .landscapeLeft {
+                    capture("ListLandscape", fullScreen: true)
+                    picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16)).tap()
+                    XCTAssertTrue(star.isSelected)
+                    picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.84)).tap()
+                    XCTAssertTrue(all.isSelected)
+                    unread.tap()
+                }
+            }
         }
     }
 
     func testModesAndAddMenu() {
+        startOnPhoneDisplay()
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
@@ -272,11 +316,25 @@ final class MobileNavigationTests: XCTestCase {
         let listAddFrame = app.buttons["Add"].frame
         let mark = app.buttons["List.markAllRead"]
         XCTAssertTrue(mark.isHittable)
-        XCTAssertEqual(mark.frame.midY, listAddFrame.midY, accuracy: 1)
+        let vertical = onDuo
+        if vertical {
+            XCTAssertEqual(mark.frame.midX, listAddFrame.midX, accuracy: 2)
+            XCTAssertGreaterThan(mark.frame.midX, app.frame.maxX - 64)
+        } else {
+            XCTAssertEqual(mark.frame.midY, listAddFrame.midY, accuracy: 1)
+        }
         if phone {
             let open = app.buttons["Sidebar"]
             XCTAssertTrue(open.isHittable)
-            XCTAssertLessThan(open.frame.midY, app.frame.height * 0.25)
+            if vertical {
+                let search = app.buttons["Search"].firstMatch
+                XCTAssertGreaterThan(open.frame.minY, 80)
+                XCTAssertLessThan(open.frame.maxY, search.frame.minY)
+                XCTAssertEqual(search.frame.midX, mark.frame.midX, accuracy: 2)
+                capture("FoldedList")
+            } else {
+                XCTAssertLessThan(open.frame.midY, app.frame.height * 0.25)
+            }
             XCTAssertEqual(open.frame.midX, mark.frame.midX, accuracy: 4)
         }
         app.buttons["Add"].tap()
@@ -295,6 +353,11 @@ final class MobileNavigationTests: XCTestCase {
         if phone {
             XCTAssertEqual(sidebarAdd.frame.midX, listAddFrame.midX, accuracy: 1)
             XCTAssertEqual(sidebarAdd.frame.midY, listAddFrame.midY, accuracy: 1)
+            if vertical {
+                XCTAssertEqual(app.buttons["Settings"].firstMatch.frame.midX, listAddFrame.midX, accuracy: 2)
+                XCTAssertEqual(segments["Library"].firstMatch.frame.midX, listAddFrame.midX, accuracy: 3)
+                capture("FoldedSidebar")
+            }
         } else if overlay {
             XCTAssertLessThan(sidebarAdd.frame.maxX, app.frame.midX)
         } else {
@@ -321,7 +384,11 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Thumbnail Size"].waitForExistence(timeout: 5))
         XCTAssertFalse(mark.exists)
         XCTAssertTrue(app.buttons["Add"].isHittable)
-        XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxX, app.buttons["Add"].frame.minX)
+        if vertical {
+            XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxY, app.buttons["Add"].frame.minY)
+        } else {
+            XCTAssertLessThan(app.buttons["Thumbnail Size"].frame.maxX, app.buttons["Add"].frame.minX)
+        }
         app.buttons["Thumbnail Size"].tap()
         XCTAssertTrue(app.buttons["Small"].waitForExistence(timeout: 5))
         app.buttons["Small"].tap()
@@ -350,8 +417,14 @@ final class MobileNavigationTests: XCTestCase {
         if app.frame.width < 700 { app.swipeRight() }
         else if !settings.exists { app.buttons["Sidebar"].firstMatch.tap() }
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
-        XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
-        XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
+        if onDuo {
+            XCTAssertGreaterThan(settings.frame.midX, app.frame.maxX - 64)
+            XCTAssertGreaterThan(settings.frame.minY, app.buttons["Show list"].firstMatch.frame.maxY)
+            XCTAssertEqual(settings.frame.midX, app.buttons["Add"].firstMatch.frame.midX, accuracy: 2)
+        } else {
+            XCTAssertLessThan(settings.frame.midX, app.frame.width * 0.2)
+            XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
+        }
         settings.tap()
         func open(_ name: String) {
             let entry = app.buttons[name].firstMatch

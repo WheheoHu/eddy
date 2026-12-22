@@ -1,9 +1,11 @@
+import CoreImage
 import SwiftUI
 import UIKit
 
 extension EnvironmentValues {
     @Entry var readerBar: ReaderBarRegion? = nil
     @Entry var readerFocus: Binding<Bool>? = nil
+    @Entry var paneControlsOnRail = false
     @Entry var readerBarPinned = false
     @Entry var readerInlineBrowser = false
 }
@@ -92,24 +94,34 @@ struct BarEdgeObserver: UIViewRepresentable {
 struct ReaderColumns {
     let duo: Bool
     let split: Bool
-    let baseWidth: CGFloat
+    let width: CGFloat
     let listWidth: CGFloat
     let gap: CGFloat
     let range: ClosedRange<CGFloat>
 
     init(size: CGSize, edge: Edge?, division: CGRect?, hasInactiveDivision: Bool = false,
-         preferred: CGFloat = 0, resizing: CGFloat = 0) {
+         preferred: CGFloat = 0) {
         let divider = division.flatMap { $0.height > $0.width ? $0 : nil }
         duo = edge != nil || division != nil || hasInactiveDivision
         split = (edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
         gap = max(1, divider?.width ?? 0)
         range = 280...max(280, size.width - gap - 380)
         let initial = preferred > 0 ? preferred : divider?.minX ?? size.width * 0.35
-        baseWidth = min(range.upperBound, max(range.lowerBound, initial))
-        listWidth = min(range.upperBound, max(range.lowerBound, baseWidth + resizing))
+        width = size.width
+        listWidth = min(range.upperBound, max(range.lowerBound, initial))
     }
 
-    init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat, resizing: CGFloat) {
+    // Only the preview can shrink below the normal minimum. Keep the last
+    // docked width when a drag is released in the full-screen region.
+    func previewWidth(translation: CGFloat, canRead: Bool) -> CGFloat {
+        min(range.upperBound, max(canRead ? 0 : range.lowerBound, listWidth + translation))
+    }
+
+    func expandedListWidth(sidebar: CGFloat, progress: CGFloat) -> CGFloat {
+        listWidth + (width - sidebar - listWidth) * progress
+    }
+
+    init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat) {
         var division: CGRect?
         var hasInactiveDivision = false
         #if compiler(>=6.4)
@@ -122,12 +134,22 @@ struct ReaderColumns {
         }
         #endif
         self.init(size: geo.size, edge: edge, division: division, hasInactiveDivision: hasInactiveDivision,
-                  preferred: preferred, resizing: resizing)
+                  preferred: preferred)
     }
 }
 
-/// The list and sidebar share a leading edge. Only the second reveal
-/// covers an already docked reader, whose text width stays unchanged.
+/// The sidebar pushes the list over. Only the list grows into the remaining space.
+struct DuoListSize: ViewModifier {
+    let columns: ReaderColumns
+    let track: PaneTrack
+    let gallery: Bool
+
+    func body(content: Content) -> some View {
+        let available = columns.width - track.sidebar * track.side
+        content.frame(width: gallery ? available : columns.expandedListWidth(sidebar: track.sidebar, progress: track.side))
+    }
+}
+
 struct DuoLayer: ViewModifier {
     let track: PaneTrack
 
@@ -159,27 +181,153 @@ struct DuoReaderDepth: ViewModifier {
     }
 }
 
+/// Capture just the content area once. The divider and system bar stay sharp.
+/// A window capture includes TextKit, PDFKit and WebKit surfaces.
+private struct DuoCapture: UIViewRepresentable {
+    final class Source {
+        weak var view: UIView?
+        private static let context = CIContext(options: [.cacheIntermediates: false])
+
+        func snapshot(columns: ReaderColumns) -> (UIImage, UIImage)? {
+            guard let view, let window = view.window, !view.bounds.isEmpty else { return nil }
+            let frame = view.convert(view.bounds, to: window)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
+                context.cgContext.translateBy(x: -frame.minX, y: -frame.minY)
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+            }
+            guard let original = image.cgImage else { return nil }
+            let source = CIImage(cgImage: original)
+            func blurred(from start: CGFloat, to end: CGFloat) -> UIImage? {
+                let rect = CGRect(x: start.rounded(), y: 0, width: end.rounded() - start.rounded(),
+                                  height: source.extent.height)
+                let filtered = source.cropped(to: rect).clampedToExtent()
+                    .applyingGaussianBlur(sigma: 6)
+                return Self.context.createCGImage(filtered, from: rect).map { UIImage(cgImage: $0) }
+            }
+            guard let list = blurred(from: 0, to: columns.listWidth),
+                  let reader = blurred(from: columns.listWidth + columns.gap, to: columns.width)
+            else { return nil }
+            return (list, reader)
+        }
+    }
+
+    let source: Source
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        source.view = view
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
 struct DuoDivider: View {
     let columns: ReaderColumns
-    let resize: GestureState<CGFloat>
-    let setWidth: (CGFloat) -> Void
+    let track: PaneTrack
+    let commit: (CGFloat) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct Preview {
+        let images: (UIImage, UIImage)?
+        var width: CGFloat
+    }
+    @State private var source = DuoCapture.Source()
+    @GestureState private var preview: Preview?
+
+    private func width(_ delta: CGFloat) -> CGFloat {
+        columns.previewWidth(translation: delta, canRead: track.canRead)
+    }
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(Theme.line).frame(width: columns.gap)
-            Capsule().fill(Theme.text3).frame(width: 4, height: 40)
+        let current = preview?.width ?? columns.listWidth
+        let fullScreen = current < columns.range.lowerBound
+        let active = track.place == .list
+        GeometryReader { geo in
+            if let preview {
+                HStack(spacing: columns.gap) {
+                    if let (list, reader) = preview.images {
+                        Image(uiImage: list).resizable().frame(width: current)
+                        Image(uiImage: reader).resizable()
+                    } else {
+                        Theme.list.frame(width: current)
+                        Theme.page
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .background(Theme.line)
+                .transition(.asymmetric(insertion: .identity,
+                    removal: .opacity.animation(reduceMotion ? nil : .easeOut(duration: 0.14))))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            ZStack {
+                Rectangle().fill(Theme.line).frame(width: columns.gap)
+                Capsule().fill(fullScreen ? Theme.accent : Theme.text3).frame(width: 4, height: 40)
+            }
+            .frame(width: 26, height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($preview) { value, state, _ in
+                    let next = width(value.translation.width)
+                    if state == nil {
+                        state = Preview(images: source.snapshot(columns: columns), width: next)
+                    } else { state?.width = next }
+                }
+                .onEnded { commit(width($0.translation.width)) })
+            .accessibilityElement()
+            .accessibilityLabel("Article list width")
+            .accessibilityIdentifier("Duo.divider")
+            .accessibilityValue("\(Int(current))")
+            .accessibilityAdjustableAction { direction in
+                commit(width(direction == .increment ? 24 : -24))
+            }
+            .position(x: current + columns.gap / 2, y: geo.size.height / 2)
         }
-        .frame(width: 26)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-            .updating(resize) { value, state, _ in state = value.translation.width }
-            .onEnded { value in setWidth(columns.baseWidth + value.translation.width) })
-        .accessibilityElement()
-        .accessibilityLabel("Article list width")
-        .accessibilityIdentifier("Duo.divider")
-        .accessibilityValue("\(Int(columns.listWidth))")
-        .accessibilityAdjustableAction { direction in
-            setWidth(columns.listWidth + (direction == .increment ? 24 : -24))
+        .background(DuoCapture(source: source).allowsHitTesting(false))
+        .opacity(max(0, 1 - abs(track.offset) / 32))
+        .allowsHitTesting(active)
+        .accessibilityHidden(!active)
+    }
+}
+
+/// Interpolate the same two phases as the phone dock. Keep the bar in
+/// window coordinates while the underlying panes slide past it.
+struct DuoRail<Actions: View, Add: View>: View {
+    let track: PaneTrack
+    let split: Bool
+    let gallery: Bool
+    let reader: AnyView?
+    @ViewBuilder let actions: (Bool) -> Actions
+    @ViewBuilder let add: () -> Add
+
+    var body: some View {
+        let cover = split ? (gallery ? 1 : track.side) : track.cover
+        ZStack {
+            if let reader {
+                reader.modifier(PaneControlTransition(cover: cover, surface: .reader, drawer: true))
+                    .transition(.opacity)
+            }
+            VStack(spacing: 6) {
+                ZStack {
+                    actions(false)
+                        .modifier(PaneControlTransition(cover: split ? 0 : track.side, surface: .reader, drawer: true))
+                    if !split {
+                        actions(true)
+                            .modifier(PaneControlTransition(cover: track.side, surface: .list, drawer: true))
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                // The add menu stays anchored throughout the list/sidebar handoff.
+                add()
+            }
+            .padding(.vertical, 4)
+            .labelStyle(.iconOnly)
+            .foregroundStyle(Theme.text1)
+            .environment(\.paneControlsOnRail, true)
+            .modifier(PaneControlTransition(cover: cover, surface: .list, drawer: true))
         }
     }
 }

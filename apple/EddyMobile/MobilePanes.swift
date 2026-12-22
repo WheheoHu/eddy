@@ -62,7 +62,6 @@ struct MobilePanes: View {
     @State private var focus = false
     @State private var sources = false
     @AppStorage("reader.duoListWidth") private var listWidth: Double = 0
-    @GestureState private var resize: CGFloat = 0
     @State private var chapters = false
     @State private var sidebarOpenWide: Bool = true
     @State private var drag = PaneDrag()
@@ -82,25 +81,16 @@ struct MobilePanes: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
-            let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth, resizing: resize)
+            let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth)
             let tier = columns.split ? WidthTier.medium : paneTier(for: width)
-            let gallerySidebar = sources && columns.split && surfaceMode == .gallery
             let readerOwnsStatusBar = columns.split
-                ? canRead && surfaceMode != .gallery
+                ? canRead && !sources && surfaceMode != .gallery
                 : place == .reader && canRead && (tier == .compact || (tier == .medium && surfaceMode == .feeds))
 
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
 
                 panes(tier: tier, columns: columns)
-                    .allowsHitTesting(!gallerySidebar)
-                if gallerySidebar {
-                    Color.black.opacity(0.18).onTapGesture { sources = false }
-                    sidebarColumn { sources = false }
-                        .overlay(alignment: .bottom) { sidebarDock }
-                        .frame(width: Self.sidebarWidth)
-                        .transition(.move(edge: .leading))
-                }
             }
             .frame(width: width)
             .environment(\.readerBar, readerBar)
@@ -132,8 +122,9 @@ struct MobilePanes: View {
         // paper behind the whole system edge, including the status icons.
         .backgroundPreferenceValue(ReaderBarContent.self) { controls in
             if controls != nil {
-                Color(uiColor: readerAppearance.palette.page)
-                    .environment(\.colorScheme, readerAppearance.scheme ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+                let reading = canRead && place == .reader && !sources && surfaceMode != .gallery
+                (reading ? Color(uiColor: readerAppearance.palette.page) : Theme.list)
+                    .environment(\.colorScheme, (reading ? readerAppearance.scheme : nil) ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
                     .ignoresSafeArea(.container)
             }
         }
@@ -235,7 +226,7 @@ struct MobilePanes: View {
     private func panes(tier: WidthTier, columns: ReaderColumns) -> some View {
         let dockSidebar = !columns.split && (tier == .wide || (tier == .medium && surfaceMode != .feeds))
         let dockList = tier == .wide && surfaceMode == .feeds
-        let duo = columns.split && surfaceMode != .gallery
+        let duo = columns.split
         let track = PaneTrack(drag: drag, place: sources ? .sidebar : (focus && canRead ? .reader : .list),
                               width: columns.listWidth + columns.gap, sidebar: Self.sidebarWidth, canRead: canRead)
         return HStack(spacing: 0) {
@@ -255,16 +246,29 @@ struct MobilePanes: View {
             }
             .modifier(DuoReaderDepth(track: duo ? track : nil))
             .accessibilityHidden(duo && sources)
-            .overlay {
-                if duo && sources {
-                    Color.clear.contentShape(Rectangle()).onTapGesture { setDuoPlace(.list) }
-                }
-            }
-            .gesture(duoSwipe(track, enabled: duo && track.place != .list))
+            .allowsHitTesting(!duo || !sources)
+            .gesture(duoSwipe(track, enabled: duo && track.place == .reader))
             .padding(.leading, duo && track.place != .reader ? track.width : 0)
         }
         .overlay(alignment: .leading) {
             if duo { duoColumns(columns, track: track) }
+        }
+        .overlay {
+            if duo && surfaceMode != .gallery {
+                DuoDivider(columns: columns, track: track) { width in
+                    if width < columns.range.lowerBound && canRead {
+                        Haptics.light()
+                        setDuoPlace(.reader, animated: false)
+                    } else {
+                        listWidth = max(columns.range.lowerBound, width)
+                    }
+                }
+            }
+        }
+        .transformPreference(ReaderBarContent.self) { controls in
+            if duo, let readerBar {
+                controls = navigationRail(readerBar, reader: controls, track: track, split: true)
+            }
         }
     }
 
@@ -272,9 +276,9 @@ struct MobilePanes: View {
         Binding(get: { focus }, set: { setDuoPlace($0 ? .reader : .list) })
     }
 
-    private func setDuoPlace(_ destination: PaneTrack.Place) {
+    private func setDuoPlace(_ destination: PaneTrack.Place, animated: Bool = true) {
         cancelMarkAll()
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.26)) {
+        withAnimation(reduceMotion || !animated ? nil : .snappy(duration: 0.26)) {
             drag.distance = 0
             focus = destination == .reader && canRead
             sources = destination == .sidebar
@@ -295,6 +299,8 @@ struct MobilePanes: View {
 
     private func duoColumns(_ columns: ReaderColumns, track: PaneTrack) -> some View {
         let hidden = track.place == .reader
+        let gallery = surfaceMode == .gallery
+        let onRail = readerBar != nil && (sources || gallery)
         return HStack(spacing: 0) {
             sidebarColumn(visible: sources) { setDuoPlace(.list) }
                 .overlay(alignment: .bottom) { sidebarDock }
@@ -317,25 +323,15 @@ struct MobilePanes: View {
                                 }
                             }
                         }.listStyle(.plain)
-                    } else { dockedCollection(duo: true, visible: !hidden) }
-                } else { dockedCollection(duo: true, visible: !hidden) }
+                    } else { dockedCollection(duo: true, visible: !hidden, onRail: onRail) }
+                } else { dockedCollection(duo: true, visible: !hidden, onRail: onRail) }
             }
-            .frame(width: columns.listWidth)
+            .modifier(DuoListSize(columns: columns, track: track, gallery: gallery))
             .accessibilityElement(children: .contain)
             .accessibilityHidden(hidden)
-            Color.clear.frame(width: columns.gap)
         }
-        .frame(width: track.sidebar + track.width)
         .background(Theme.list)
         .gesture(duoSwipe(track, enabled: !hidden))
-        .overlay(alignment: .trailing) {
-            DuoDivider(columns: columns, resize: $resize) { width in
-                listWidth = min(columns.range.upperBound, max(columns.range.lowerBound, width))
-            }
-            .offset(x: (26 - columns.gap) / 2)
-            .opacity(hidden ? 0 : 1)
-            .accessibilityHidden(hidden)
-        }
         .allowsHitTesting(!hidden)
         .modifier(DuoLayer(track: track))
     }
@@ -362,6 +358,7 @@ struct MobilePanes: View {
 
             if compact {
                 compactColumns(track: track)
+                    .environment(\.paneControlsOnRail, readerBar != nil)
             } else if drawer {
                 feedDrawer(track: track)
             } else if !dockList && !(duo && focus && surfaceMode != .gallery) {
@@ -377,22 +374,31 @@ struct MobilePanes: View {
         .gesture(paneSwipe(drawer: !compact, enabled: !dockList && !duo))
         .overlay(alignment: .bottom) {
             // Keep the dock outside the gesture and in screen coordinates.
-            if compact {
+            if compact && readerBar == nil {
                 SharedDock(track: track) { listDock(side: $0) }
                     .modifier(SlidingControls(track: track, surface: .list))
                     .allowsHitTesting(!visible)
                     .accessibilityHidden(visible)
             }
         }
+        .transformPreference(ReaderBarContent.self) { controls in
+            if compact, let readerBar {
+                controls = navigationRail(readerBar, reader: controls, track: track, split: false)
+            }
+        }
     }
 
-    private func dockedCollection(track: PaneTrack? = nil, duo: Bool = false, visible: Bool = true) -> some View {
+    private func dockedCollection(track: PaneTrack? = nil, duo: Bool = false, visible: Bool = true,
+                                  onRail: Bool = false) -> some View {
         collectionColumn(visible: visible) {
             if duo { setDuoPlace(sources ? .list : .sidebar) }
             else { withAnimation(.snappy(duration: 0.24)) { sidebarOpenWide.toggle() } }
         }
+        .environment(\.paneControlsOnRail, onRail)
         .overlay(alignment: .bottom) {
-            listDock().modifier(SlidingControls(track: track, surface: .list, drawer: true))
+            if !onRail {
+                listDock().modifier(SlidingControls(track: track, surface: .list, drawer: true))
+            }
         }
     }
 
@@ -744,15 +750,80 @@ struct MobilePanes: View {
             if phase == .interacting { cancelMarkAll() }
         }
         .modifier(PaneColumnBars(title: columnTitle, visible: visible, isList: true, onSidebar: onSidebar,
-                                 searching: searching, toggleSearch: surfaceMode == .gallery ? nil : {
-            cancelMarkAll()
-            opening?.cancel()
-            searching.toggle()
-        }))
+                                 searching: searching, toggleSearch: surfaceMode == .gallery ? nil : toggleSearch))
         .background(Theme.list)
     }
 
+    private func toggleSearch() {
+        cancelMarkAll()
+        opening?.cancel()
+        searching.toggle()
+    }
+
     // MARK: - Floating controls
+
+    private func navigationRail(_ bar: ReaderBarRegion, reader: AnyView?, track: PaneTrack, split: Bool) -> AnyView {
+        AnyView(DuoRail(track: track, split: split, gallery: surfaceMode == .gallery, reader: reader) { sidebar in
+            railButtons(bar, sidebar: sidebar, split: split)
+        } add: {
+            addMenu.paneButton()
+        }.environment(\.colorScheme, appAppearance.scheme ?? systemScheme ?? inheritedScheme))
+    }
+
+    private func railButtons(_ bar: ReaderBarRegion, sidebar: Bool, split: Bool) -> some View {
+        let size = Theme.paneControlSize
+        let showMark = !sidebar && markAllFilter != nil
+        let alignment: Alignment = bar.edge == .trailing ? .trailing : .leading
+        let remaining = max(0, bar.frame.height - 8 - (showMark ? 2 : 1) * (size + 6))
+        // When the cover display rotates, keep all three filter targets
+        // visible above the two fixed buttons. Retain 44 points per target.
+        let compact = remaining < 2 * size + 138 + 4 * 6
+        let scale: CGFloat = compact ? 44 / size : 1
+        let pickerLength: CGFloat = compact ? 132 : 138
+        return VStack(spacing: 6) {
+            ScrollView(.vertical) {
+                VStack(spacing: compact ? 4 : 6) {
+                    Button(sidebar ? "Show list" : "Sidebar", systemImage: "sidebar.left") {
+                        if split { setDuoPlace(sources ? .list : .sidebar) }
+                        else {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.26)) {
+                                place = sidebar ? .list : .sidebar
+                            }
+                        }
+                    }.paneButton(scale: scale)
+                    if sidebar {
+                        settingsButton.paneButton(scale: scale)
+                    } else if surfaceMode != .gallery {
+                        Button(searching ? "Close Search" : "Search",
+                               systemImage: searching ? "xmark" : "magnifyingglass", action: toggleSearch)
+                            .paneButton(scale: scale)
+                    }
+                    if !compact { Spacer(minLength: 0) }
+                    if sidebar || hasListPicker {
+                        Group {
+                            if sidebar { modePicker } else { listPicker }
+                        }
+                        .frame(width: pickerLength, height: size)
+                        .rotationEffect(.degrees(90))
+                        .frame(width: size, height: pickerLength)
+                        .paneGlass()
+                    }
+                    if !sidebar && surfaceMode == .gallery { thumbnailMenu.paneButton(scale: scale) }
+                    if !compact { Spacer(minLength: 0) }
+                }
+                .frame(maxWidth: .infinity, minHeight: remaining)
+            }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
+            if showMark {
+                markAllButton(expansion: markAllRequest == nil ? 0 : 1, alignment: alignment)
+                    .buttonStyle(DockIconButtonStyle())
+                    .paneGlass(interactive: true)
+                    .frame(width: size, height: size, alignment: alignment)
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: markAllRequest != nil)
+            }
+        }
+    }
 
     private var modePicker: some View {
         PanePicker(
@@ -855,12 +926,12 @@ struct MobilePanes: View {
         }
     }
 
-    @ViewBuilder private func markAllButton(expansion: CGFloat) -> some View {
+    @ViewBuilder private func markAllButton(expansion: CGFloat, alignment: Alignment = .leading) -> some View {
         if let filter = markAllFilter {
             let size = Theme.paneControlSize
             let width: CGFloat = 184
             let currentWidth = size + (width - size) * expansion
-            ZStack(alignment: .leading) {
+            ZStack(alignment: alignment) {
                 Button("Mark All Read", systemImage: "checkmark.circle") {
                     guard !markingAll, let request = store.prepareMarkAllRead(filter) else { return }
                     Haptics.light()
@@ -875,13 +946,13 @@ struct MobilePanes: View {
                     ReadConfirmation(title: "Mark All Read", count: request.count,
                                      confirm: { confirmMarkAll(request) }, cancel: cancelMarkAll)
                         .frame(width: width, height: size)
-                        .scaleEffect(currentWidth / width, anchor: .leading)
+                        .scaleEffect(currentWidth / width, anchor: alignment == .trailing ? .trailing : .leading)
                         .opacity(max(0, 2 * expansion - 1))
-                        .transition(.opacity.combined(with: .scale(scale: 0.65, anchor: .leading))
+                        .transition(.opacity.combined(with: .scale(scale: 0.65, anchor: alignment == .trailing ? .trailing : .leading))
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.08)))
                 }
             }
-            .frame(width: currentWidth, height: size, alignment: .leading)
+            .frame(width: currentWidth, height: size, alignment: alignment)
             .clipShape(Capsule())
         }
     }

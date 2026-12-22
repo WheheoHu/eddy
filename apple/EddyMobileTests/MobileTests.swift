@@ -769,12 +769,17 @@ extension MobileTests {
     func testDuoListWidthAndLayerTravel() {
         let size = CGSize(width: 951, height: 669)
         let division = CGRect(x: 470, y: 0, width: 11, height: 669)
-        func columns(_ width: CGFloat, _ resizing: CGFloat = 0) -> ReaderColumns {
-            ReaderColumns(size: size, edge: .trailing, division: division, preferred: width, resizing: resizing)
+        func columns(_ width: CGFloat) -> ReaderColumns {
+            ReaderColumns(size: size, edge: .trailing, division: division, preferred: width)
         }
-        XCTAssertEqual(columns(0, -60).listWidth, 410)
+        XCTAssertEqual(columns(0).previewWidth(translation: -60, canRead: true), 410)
         XCTAssertEqual(columns(410).listWidth, 410)
-        XCTAssertEqual(columns(410, -300).listWidth, 280)
+        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: false), 280)
+        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: true), 110)
+        XCTAssertEqual(columns(410).previewWidth(translation: -500, canRead: true), 0)
+        XCTAssertEqual(columns(410).previewWidth(translation: -130, canRead: true), 280)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 276, progress: 0), 410)
+        XCTAssertEqual(columns(410).expandedListWidth(sidebar: 276, progress: 1) + 276, size.width)
         XCTAssertEqual(columns(800).listWidth + columns(800).gap, size.width - 380)
         let drag = PaneDrag()
         func track(_ place: PaneTrack.Place, canRead: Bool = true) -> PaneTrack {
