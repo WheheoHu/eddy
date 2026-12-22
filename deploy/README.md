@@ -40,6 +40,33 @@ A signed-in browser is registered as a normal paired device in the server's devi
 - view synced AI summaries and translations produced by other devices;
 - revoke a browser session at any time from `/admin` or with `eddy-server remove-device <device ID>` (or by signing out in the web reader).
 
+### Images and feed icons on private networks
+
+By default the web reader's media proxy blocks loopback and private network
+addresses, including shared address space (CGNAT). It checks all resolved
+addresses at every redirect and connects directly, bypassing HTTP proxy
+environment variables. Transparent proxies using Fake-IP addresses in
+`198.18.0.0/15` remain supported.
+
+For a trusted LAN blog or image host, set the following in `.env` and run
+`docker compose up -d`.
+
+```dotenv
+EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=http://192.168.1.20:8080,https://blog.lan
+```
+
+Each comma-separated origin grants access to **all paths** on that exact
+scheme, host and effective port. List separate icon hosts and redirect
+destinations individually if they are private. Omit credentials, paths,
+queries, fragments and wildcards. Invalid entries prevent startup. Leave the
+setting empty to grant no exceptions. Link-local addresses and the cloud
+metadata addresses `169.254.169.254` and `fd00:ec2::254` stay blocked even for
+listed origins.
+
+This setting affects only image and feed icon requests made by the server,
+including the pages it reads to discover icons. FreshRSS and AI provider
+connections use their own settings and grant no media access.
+
 ## Admin page
 
 Set `EDDY_ADMIN_PASSWORD` in `.env` and restart (`docker compose up -d`) to turn on the admin page at <http://127.0.0.1:8787/admin>. Signed in with that password you can:

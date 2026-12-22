@@ -1197,6 +1197,7 @@ dependencies = [
  "futures",
  "parking_lot",
  "reqwest",
+ "roxmltree",
  "serde",
  "serde_json",
  "tempfile",

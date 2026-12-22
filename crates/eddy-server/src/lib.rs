@@ -70,6 +70,22 @@ pub struct AppState {
 
 impl AppState {
     pub fn open(cfg: &ServerConfig) -> Result<Arc<AppState>, String> {
+        let origins = match std::env::var("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS must be UTF-8".into());
+            }
+        };
+        Self::open_with_media_origins(cfg, &origins)
+    }
+
+    pub fn open_with_media_origins(
+        cfg: &ServerConfig,
+        origins: &str,
+    ) -> Result<Arc<AppState>, String> {
+        let media_egress_policy = eddy_core::MediaEgressPolicy::server_safe(origins)
+            .map_err(|e| format!("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS: {e}"))?;
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
         let secrets = Arc::new(
             secrets::EncryptedSecrets::open(cfg.data_dir.join("secrets.json"), &cfg.master_key)
@@ -82,6 +98,7 @@ impl AppState {
             EngineOptions {
                 default_cache_limit: u64::MAX,
                 server_role: true,
+                media_egress_policy,
             },
         )
         .map_err(|e| e.to_string())?;

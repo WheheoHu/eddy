@@ -660,7 +660,7 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .await;
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = TestServer::start(server_dir.path()).await;
+    let server = TestServer::start_with_media_origins(server_dir.path(), &site.uri()).await;
 
     // Pair native client Mac A with FreshRSS account handed over to server.
     let dir_a = tempfile::tempdir().unwrap();
