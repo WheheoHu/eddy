@@ -41,6 +41,45 @@ fn readability_extracts_article_and_keeps_math() {
 }
 
 #[test]
+fn readability_keeps_lazy_figures_with_extensionless_urls() {
+    let page = article_page().replace(
+        "</article>",
+        r#"<p>The integral is shown below.</p>
+        <div><figure><img class="lazy-load" alt="Integral"
+            data-delayed-url="https://cdn.example/image/42?w=744&amp;v=2"></figure></div>
+        <div><figure><img data-original="/render/5">
+            <figcaption>Converged result</figcaption></figure></div>
+        </article>"#,
+    );
+    let url = "https://blog.example/posts/pt";
+    let out = extract(&page, url, None).unwrap();
+    let doc = html_to_document(
+        &out.content_html,
+        &ConvertOptions {
+            base_url: Some(url),
+            title: out.title.as_deref(),
+        },
+    );
+    let images: Vec<_> = doc
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            eddy_model::BlockKind::Image { src, caption, .. } => {
+                Some((src.as_str(), eddy_model::runs_plain_text(caption)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        [
+            ("https://cdn.example/image/42?w=744&v=2", String::new()),
+            ("https://blog.example/render/5", "Converged result".into()),
+        ]
+    );
+}
+
+#[test]
 fn wikipedia_style_mathml_survives_readability() {
     let filler: String = (0..10).map(|i| format!("<p>Filler paragraph {i} with enough words to look like an article body for readability scoring.</p>")).collect();
     let page = format!(

@@ -106,7 +106,10 @@ pub fn extract(html: &str, url: &str, rule: Option<&SiteRule>) -> Result<Extract
         Url::parse(url).ok().map(|_| url),
         Some(cfg),
     );
-    match readability.and_then(|mut r| r.parse()) {
+    match readability.and_then(|mut r| {
+        preserve_lazy_images(&r);
+        r.parse()
+    }) {
         Ok(article) => {
             let content_html = article.content.to_string();
             let text_len = article
@@ -171,6 +174,25 @@ pub fn extract(html: &str, url: &str, rule: Option<&SiteRule>) -> Result<Extract
                 site_name: None,
                 next_page,
             })
+        }
+    }
+}
+
+/// Readability drops images without a recognized source attribute or an
+/// image file extension. Give extensionless CDN URLs a recognized attribute
+/// before that pass, leaving URL resolution to the document converter.
+fn preserve_lazy_images(reader: &dom_smoothie::Readability) {
+    for img in reader
+        .doc
+        .select("img:not([src]):not([data-src]):not([srcset]):not([data-srcset])")
+        .nodes()
+    {
+        if let Some(src) = eddy_doc::LAZY_IMAGE_ATTRS
+            .iter()
+            .filter_map(|name| img.attr(name))
+            .find(|url| !url.trim().is_empty())
+        {
+            img.set_attr("data-src", src.trim());
         }
     }
 }

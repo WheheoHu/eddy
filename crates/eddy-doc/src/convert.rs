@@ -910,6 +910,16 @@ fn first_descendant<'a>(el: ElementRef<'a>, name: &str) -> Option<ElementRef<'a>
         .find(|e| e.value().name() == name)
 }
 
+/// Lazy image URLs in order of preference, also used before Readability
+/// removes images it considers empty.
+pub const LAZY_IMAGE_ATTRS: &[&str] = &[
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "data-url",
+    "data-delayed-url",
+];
+
 fn image_source(el: ElementRef) -> Option<String> {
     let attr = |name: &str| {
         el.value()
@@ -922,7 +932,7 @@ fn image_source(el: ElementRef) -> Option<String> {
         s.starts_with("data:") || s.contains("placeholder") || s.contains("blank.gif")
     });
     if placeholder {
-        for name in ["data-src", "data-original", "data-lazy-src", "data-url"] {
+        for name in LAZY_IMAGE_ATTRS {
             if let Some(v) = attr(name) {
                 return Some(v.to_string());
             }

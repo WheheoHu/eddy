@@ -258,6 +258,32 @@ fn display_math_inside_text_splits_the_paragraph() {
 }
 
 #[test]
+fn delayed_images_replace_only_missing_or_placeholder_sources() {
+    let d = doc(r#"
+        <img data-delayed-url="/image/1">
+        <img src="data:image/gif;base64,R0" data-delayed-url="/image/2">
+        <img src="/image/3" data-delayed-url="/other">
+        <img data-delayed-url="javascript:alert(1)">
+    "#);
+    let sources: Vec<_> = d
+        .blocks
+        .iter()
+        .map(|block| match &block.kind {
+            BlockKind::Image { src, .. } => src.as_str(),
+            _ => panic!("expected image"),
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            "https://example.com/image/1",
+            "https://example.com/image/2",
+            "https://example.com/image/3",
+        ]
+    );
+}
+
+#[test]
 fn images_figures_tables_and_media() {
     let d = doc(r#"
         <figure><img data-src="/a.png" src="data:image/gif;base64,R0" alt="A" width="640"><figcaption>Caption <em>here</em></figcaption></figure>
