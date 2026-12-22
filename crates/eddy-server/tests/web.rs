@@ -1358,16 +1358,43 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         plan.key
     );
     let stream_path = format!("items/{saved_id}/translate");
+    for action in ["translate", "translate/cancel", "summarize"] {
+        let path = format!("items/{saved_id}/{action}");
+        assert_eq!(
+            web.post(&path, json!({"content_hash":"stale", "request_id":"test"}))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            web.post(
+                &path,
+                json!({"content_hash":plan.hash, "request_id":"test","content":"html"})
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            web.post(&path, json!({"content_hash":plan.hash}))
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     let (native, simultaneous) = tokio::join!(
         mac_a.translate(&saved_id, false, None),
-        web.post(&stream_path, json!({ "force": false }))
+        web.post(
+            &stream_path,
+            json!({ "force": false, "content_hash": plan.hash, "request_id": "first" })
+        )
     );
     assert!(native.unwrap().complete);
     assert!(simultaneous.text().await.unwrap().contains("done"));
     let tr_stream = web
         .post(
             &format!("items/{saved_id}/translate"),
-            json!({ "force": false, "focus_block_id": &target_block }),
+            json!({ "force": false, "focus_block_id": &target_block, "content_hash": plan.hash, "request_id": "second" }),
         )
         .await;
     assert_eq!(tr_stream.status(), StatusCode::OK);
@@ -1396,9 +1423,12 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert!(hidden["translation"].is_object());
     let summary_path = format!("items/{saved_id}/summarize");
     assert_ne!(
-        web.post(&summary_path, json!({"automatic":true}))
-            .await
-            .status(),
+        web.post(
+            &summary_path,
+            json!({"automatic":true, "content_hash": plan.hash, "request_id": "auto"})
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     config.sync_summaries = true;
@@ -1406,15 +1436,18 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     let hidden: Value = web.get(&reader).await.json().await.unwrap();
     assert!(hidden["summary"].is_null());
     assert_ne!(
-        web.post(&summary_path, json!({"automatic":true}))
-            .await
-            .status(),
+        web.post(
+            &summary_path,
+            json!({"automatic":true, "content_hash": plan.hash, "request_id": "auto"})
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     let sum_res: Value = web
         .post(
             &format!("items/{saved_id}/summarize"),
-            json!({ "force": false }),
+            json!({ "force": false, "content_hash": plan.hash, "request_id": "manual" }),
         )
         .await
         .json()
@@ -1460,6 +1493,124 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(cleared["has_summary_key"], false);
     assert_eq!(cleared["translation_configured"], false);
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_translation_stream_registers_before_headers_and_detaches_on_disconnect() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let hub = &server.state.engine;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Reader").await;
+    let model = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let content = payload["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("<<<") && line.ends_with(">>>"))
+                .map(|line| format!("{line}\n示例译文\n"))
+                .collect::<String>();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(json!({"choices":[{"message":{"content":content}}]}))
+        })
+        .mount(&model)
+        .await;
+    web.post_json("ai/settings",json!({
+        "translation_provider":{"protocol":"open_ai","base_url":model.uri(),"model":"translator","max_concurrency":1},
+        "translation_key":"test","target_language":"简体中文"
+    })).await;
+    let body = (0..64)
+        .map(|i| format!("I went walking by the river early in the morning, paragraph {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let id = hub
+        .save_text(None, &body, eddy_core::TextFormat::Markdown, None)
+        .await
+        .unwrap()
+        .item
+        .id;
+    let plan = hub.ai_plan(&id, false).unwrap();
+    let start = format!("items/{id}/translate");
+    let stop = format!("{start}/cancel");
+    let identity = |name: &str| json!({"content_hash":plan.hash,"request_id":name});
+    let mut changes = server.state.changes.subscribe();
+    let first = web.post(&start, identity("immediate")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    web.post_json(&stop, identity("immediate")).await;
+    tokio::time::timeout(Duration::from_secs(4), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(model.received_requests().await.unwrap().len() <= 1);
+    drop(first);
+
+    // Two tabs share a job. Dropping one response must detach its poller
+    // promptly, leaving the other tab able to stop the remaining work.
+    let one = web.post(&start, identity("tab-one")).await;
+    let two = web.post(&start, identity("tab-two")).await;
+    drop(one);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    web.post_json(&stop, identity("tab-two")).await;
+    tokio::time::timeout(Duration::from_secs(4), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!hub.ai_plan(&id, false).unwrap().cached);
+    drop(two);
+
+    server
+        .state
+        .store
+        .meta_set(&format!("{}.source", plan.key), "previous")
+        .unwrap();
+    let changed = web
+        .post(&start, identity("changed"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    let frame: Value = serde_json::from_str(&changed).unwrap();
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["provider_changed"], true);
+
+    let mut force = identity("fresh");
+    force["force"] = json!(true);
+    let full = web.post(&start, force).await;
+    web.post_json(&stop, identity("tab-two")).await;
+    let text = full.text().await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut batches = 0;
+    let mut done = false;
+    for line in text.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        match frame["type"].as_str().unwrap() {
+            "start" => {}
+            "batch" => {
+                batches += 1;
+                let segments = frame["segments"].as_object().unwrap();
+                assert!(!segments.is_empty());
+                for id in segments.keys() {
+                    assert!(
+                        seen.insert(id.clone()),
+                        "a delta repeated an earlier segment"
+                    );
+                }
+            }
+            "done" => {
+                assert_eq!(frame["complete"], true);
+                assert!(frame["segments"].as_object().unwrap().len() >= 64);
+                done = true;
+            }
+            _ => panic!("unexpected translation frame"),
+        }
+    }
+    assert!(batches >= 2 && done);
     server.stop().await;
 }
 

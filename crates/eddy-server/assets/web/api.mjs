@@ -161,22 +161,47 @@ export function testAiProvider(payload) {
   return request("POST", "ai/test", payload);
 }
 
-export function summarizeItem(id, force = false, automatic = false) {
+function aiRequest(contentHash) {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const request_id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return { content_hash: contentHash, request_id };
+}
+
+export function summarizeItem(id, contentHash, force = false, automatic = false) {
   return request("POST", "items/" + encodeURIComponent(id) + "/summarize", {
-    force: Boolean(force), automatic,
+    ...aiRequest(contentHash), force: Boolean(force), automatic,
   });
 }
 
-export function cancelItemTranslation(id) {
-  return request(
-    "POST",
-    "items/" + encodeURIComponent(id) + "/translate/cancel"
-  );
+// Stop may be clicked before response headers arrive. Wait until Start is
+// registered, then send Stop before dropping the participating stream.
+export function translationRun(id, contentHash) {
+  const identity = aiRequest(contentHash);
+  const controller = new AbortController();
+  let registered = false;
+  let stopping = false;
+  function cancel() {
+    request("POST", "items/" + encodeURIComponent(id) + "/translate/cancel", identity)
+      .catch(() => {}).finally(() => controller.abort());
+  }
+  return {
+    identity, signal: controller.signal,
+    onStarted() {
+      registered = true;
+      if (stopping) cancel();
+    },
+    stop() {
+      if (stopping) return;
+      stopping = true;
+      if (registered) cancel();
+    },
+    leave() { controller.abort(); },
+  };
 }
 
 export async function streamItemTranslation(
   id,
-  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, onBatch } = {}
+  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, identity, onStarted, onBatch } = {}
 ) {
   const res = await fetch(
     "/api/items/" + encodeURIComponent(id) + "/translate",
@@ -188,6 +213,7 @@ export async function streamItemTranslation(
         "content-type": "application/json",
       },
       body: JSON.stringify({
+        ...identity,
         force: Boolean(force),
         automatic,
         accept_change: acceptChange,
@@ -197,6 +223,7 @@ export async function streamItemTranslation(
     }
   );
   await checkHttp(res);
+  onStarted?.();
 
   let doneFrame = null;
   const handleLine = (line) => {
@@ -208,7 +235,7 @@ export async function streamItemTranslation(
     } else if (msg.type === "done") {
       doneFrame = msg;
     } else if (msg.type === "error") {
-      throw new Error(msg.error || "Translation failed.");
+      throw Object.assign(new Error(msg.error || "Translation failed."), { providerChanged: msg.provider_changed === true });
     }
   };
 

@@ -1205,6 +1205,31 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await assert.rejects(streamItemTranslation("a"), { message: "bad batch" });
   });
 
+  test("Web AI sends the displayed version and scopes even a pre-header stop to the same request", async t => {
+    const { translationRun, summarizeItem } = await import("../assets/web/api.mjs");
+    const response = deferred();
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      calls.push([url, JSON.parse(options.body)]);
+      if (url.endsWith("/translate")) return response.promise;
+      return Response.json({});
+    });
+    const run = translationRun("article", "edition");
+    const stream = streamItemTranslation("article", run);
+    run.stop();
+    assert.equal(calls.length, 1);
+    response.resolve(new Response('{"type":"error","provider_changed":true,"error":"new model"}\n'));
+    await assert.rejects(stream, { providerChanged: true });
+    assert.equal(calls[0][1].content_hash, "edition");
+    assert(calls[0][1].request_id);
+    assert.deepEqual(calls[1], ["/api/items/article/translate/cancel", {
+      content_hash: "edition", request_id: calls[0][1].request_id,
+    }]);
+    await summarizeItem("article", "edition");
+    assert.equal(calls[2][1].content_hash, "edition");
+    assert.notEqual(calls[0][1].request_id, calls[2][1].request_id);
+  });
+
   test("first websocket frame catches writes after the initial session cursor", () => {
     globalThis.location = { protocol: "https:", host: "example.org" };
     globalThis.WebSocket = class {

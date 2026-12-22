@@ -26,6 +26,7 @@ struct Job {
     cancelling: bool,
     run: TranslationRun,
     readers: HashSet<String>,
+    segment_order: Vec<String>,
     reservation: Option<tokio::sync::OwnedMutexGuard<()>>,
     remainder: bool,
     local: bool,
@@ -143,6 +144,17 @@ pub(crate) fn visible(s: &AppState, device: &str, id: &str, summary: bool) -> bo
 }
 
 fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, ApiError> {
+    handle_as(s, device, device, req)
+}
+
+// Sharing permissions belong to the paired device. Participation and stop
+// belong to an individual request (tabs can share a device cookie).
+fn handle_as(
+    s: &Arc<AppState>,
+    device: &str,
+    reader: &str,
+    req: &AiRequest,
+) -> Result<AiReply, ApiError> {
     let key = &req.key;
     if !req.completed.is_empty()
         && (req.action != AiAction::Start
@@ -177,7 +189,7 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
                 "The previous task is no longer available. Check the cached result before retrying.",
             ));
         };
-        if job.item != req.item_id || job.summary != req.summary || !job.readers.contains(device) {
+        if job.item != req.item_id || job.summary != req.summary || !job.readers.contains(reader) {
             return Ok(fail("Not a participant in this task."));
         }
         if job.local {
@@ -203,7 +215,7 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
             return Ok(fail("Invalid action for this task."));
         }
         if req.action == AiAction::Stop && !job.reply.finished {
-            job.stop(device);
+            job.stop(reader);
             let mut current = job.reply.clone();
             current.finished = true;
             return Ok(current);
@@ -244,7 +256,7 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
     }
     let private_job = active
         .as_ref()
-        .is_some_and(|j| !j.sync && !j.readers.contains(device));
+        .is_some_and(|j| !j.sync && !j.readers.contains(reader));
     if req.automatic && (private_job || (cached || p.partial) && !permitted(s, device, &p)) {
         status.error = Some("Automatic sharing is disabled for this result.".into());
         status.finished = true;
@@ -288,7 +300,7 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
             return Ok(fail("Already running on another device."));
         }
         allow(s, device, &p)?;
-        job.readers.insert(device.to_owned());
+        job.readers.insert(reader.to_owned());
         return Ok(job.reply.clone());
     }
     if req.automatic && jobs.get(key).is_some_and(|j| j.local && j.reply.finished) {
@@ -348,7 +360,8 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
             sync: p.sync,
             cancelling: false,
             run: token.clone(),
-            readers: HashSet::from([device.to_owned()]),
+            readers: HashSet::from([reader.to_owned()]),
+            segment_order: Vec::new(),
             local: req.action == AiAction::Claim,
             reply: status.clone(),
         },
@@ -400,7 +413,16 @@ async fn run(
             .get_mut(&key)
             .filter(|j| j.reply.job == run_id)
         {
-            job.reply.segments.extend(batch.clone());
+            for (id, text) in batch {
+                if job
+                    .reply
+                    .segments
+                    .insert(id.clone(), text.clone())
+                    .is_none()
+                {
+                    job.segment_order.push(id.clone());
+                }
+            }
             job.reply.revision += 1;
         }
     });
@@ -434,40 +456,88 @@ async fn run(
     s.announce();
 }
 
-pub(crate) fn stop_web(s: &AppState, id: &str, device: &str) {
-    if let Ok(p) = s.engine.ai_plan(id, false)
-        && let Some(j) = s.jobs.0.lock().get_mut(&p.key)
-    {
-        j.stop(device);
+pub(crate) fn stop_web(s: &AppState, plan: &AiPlan, device: &str, request_id: &str) {
+    if let Some(j) = s.jobs.0.lock().get_mut(&plan.key) {
+        j.stop(&format!("{device}:{request_id}"));
     }
 }
 
-pub(crate) async fn web(
+pub(crate) struct WebJob {
+    state: Arc<AppState>,
+    key: String,
+    generation: String,
+    reader: String,
+    first: Option<AiReply>,
+    offset: usize,
+}
+
+pub(crate) fn start_web(
     s: &Arc<AppState>,
     device: &str,
-    mut req: AiRequest,
-    cb: Option<BatchCallback>,
-) -> Result<AiReply, ApiError> {
-    loop {
-        let reply = handle(s, device, &req)?;
-        if let Some(e) = reply.error {
-            return Err(ApiError::bad(&e));
+    request_id: &str,
+    req: AiRequest,
+) -> Result<WebJob, ApiError> {
+    let reader = format!("{device}:{request_id}");
+    let first = handle_as(s, device, &reader, &req)?;
+    Ok(WebJob {
+        state: s.clone(),
+        key: req.key,
+        generation: first.job.clone(),
+        reader,
+        offset: first.segments.len(),
+        first: Some(first),
+    })
+}
+
+impl WebJob {
+    pub(crate) async fn next(&mut self) -> AiReply {
+        if let Some(first) = self.first.take() {
+            return first;
         }
-        if let Some(ref callback) = cb
-            && !reply.segments.is_empty()
+        loop {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let jobs = self.state.jobs.0.lock();
+            let Some(job) = jobs
+                .get(&self.key)
+                .filter(|j| j.reply.job == self.generation)
+            else {
+                return fail("The reader task is no longer available.");
+            };
+            if !job.readers.contains(&self.reader) {
+                return fail("Translation stopped.");
+            }
+            if job.reply.finished {
+                // One final snapshot includes prior cached work on resume.
+                return job.reply.clone();
+            }
+            if self.offset < job.segment_order.len() {
+                let segments = job.segment_order[self.offset..]
+                    .iter()
+                    .map(|id| (id.clone(), job.reply.segments[id].clone()))
+                    .collect();
+                self.offset = job.segment_order.len();
+                return AiReply {
+                    segments,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+}
+
+impl Drop for WebJob {
+    fn drop(&mut self) {
+        // Leaving detaches without cancelling the server's work.
+        if let Some(job) = self
+            .state
+            .jobs
+            .0
+            .lock()
+            .get_mut(&self.key)
+            .filter(|j| j.reply.job == self.generation)
         {
-            callback(&reply.segments)
+            job.readers.remove(&self.reader);
         }
-        if reply.finished {
-            return Ok(reply);
-        }
-        if reply.job.is_empty() {
-            return Err(ApiError::bad("Article or AI settings changed."));
-        }
-        req.job = reply.job;
-        req.revision = reply.revision;
-        req.action = AiAction::Poll;
-        tokio::time::sleep(Duration::from_millis(180)).await;
     }
 }
 

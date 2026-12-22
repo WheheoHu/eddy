@@ -24,8 +24,8 @@ use axum::{Json, Router};
 use eddy_control::dto::ItemDto;
 use eddy_control::{ControlError, Request as ControlRequest};
 use eddy_core::{
-    AiKeyAction, AiRole, AiSettings, BatchCallback, EngineError, ExportContentMode, ExportRequest,
-    ExportScope, ItemFilter, ItemQuery, MAX_CONCURRENCY, ProviderSettings, sanitize_filename,
+    AiKeyAction, AiRole, AiSettings, EngineError, ExportContentMode, ExportRequest, ExportScope,
+    ItemFilter, ItemQuery, MAX_CONCURRENCY, ProviderSettings, sanitize_filename,
 };
 use eddy_model::ids::{new_local_id, sha256_hex};
 use eddy_model::{
@@ -407,6 +407,7 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebPairRequest {
     code: String,
     #[serde(default)]
@@ -1093,8 +1094,36 @@ async fn test_ai(
     }))
 }
 
+fn web_ai_plan(
+    s: &AppState,
+    id: &str,
+    summary: bool,
+    content_hash: &str,
+    request_id: &str,
+) -> Result<eddy_core::AiPlan, ApiError> {
+    if request_id.is_empty()
+        || request_id.len() > 128
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ApiError::bad("Invalid AI request ID."));
+    }
+    let plan = s.engine.ai_plan(id, summary).map_err(map_engine_error)?;
+    if plan.hash != content_hash {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Article version changed. Reopen the article and try again.".into(),
+        ));
+    }
+    Ok(plan)
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TranslateItemRequest {
+    content_hash: String,
+    request_id: String,
     #[serde(default)]
     automatic: bool,
     #[serde(default)]
@@ -1106,10 +1135,11 @@ struct TranslateItemRequest {
 
 async fn translate_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
     Json(req): Json<TranslateItemRequest>,
 ) -> Result<Response, ApiError> {
+    let plan = web_ai_plan(&s, &id, false, &req.content_hash, &req.request_id)?;
     if let Some(bid) = req
         .focus_block_id
         .as_deref()
@@ -1117,53 +1147,34 @@ async fn translate_item(
     {
         s.engine.set_translation_focus(&id, bid);
     }
-    let target_lang = s
-        .engine
-        .ai_settings()
-        .map(|a| a.target_language)
-        .unwrap_or_else(|_| "English".into());
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-    let state = Arc::clone(&s);
-    let plan = s.engine.ai_plan(&id, false).map_err(map_engine_error)?;
     let mut task = crate::reader_ai::request(&plan, req.force, req.accept_change);
     task.automatic = req.automatic;
+    // Register before returning headers so a stop cannot overtake Start.
+    let mut job = crate::reader_ai::start_web(&s, &d.device_id, &req.request_id, task)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
-        let before = state.engine.server_cursor().unwrap_or(0);
-        let batch_tx = tx.clone();
-        let batch_lang = target_lang.clone();
-        let cb: BatchCallback = Arc::new(move |segments| {
-            let line = serde_json::json!({
-                "type": "batch",
-                "target_language": &batch_lang,
-                "segments": segments,
-            })
-            .to_string()
-                + "\n";
-            let _ = batch_tx.send(Ok(Bytes::from(line)));
-        });
-        match crate::reader_ai::web(&state, &_d.device_id, task, Some(cb)).await {
-            Ok(res) => {
-                if state.engine.server_cursor().unwrap_or(0) > before {
-                    state.announce();
-                }
-                let line = serde_json::json!({
-                    "type": "done",
-                    "target_language": target_lang,
-                    "complete": res.complete,
-                    "segments": res.segments,
+        loop {
+            let reply = tokio::select! {
+                _ = tx.closed() => break,
+                reply = job.next() => reply,
+            };
+            let frame = if let Some(error) = reply.error {
+                serde_json::json!({"type":"error", "error":error, "provider_changed":reply.provider_changed})
+            } else if reply.finished {
+                serde_json::json!({
+                    "type":"done", "target_language":plan.language,
+                    "complete":reply.complete, "segments":reply.segments,
                 })
-                .to_string()
-                    + "\n";
-                let _ = tx.send(Ok(Bytes::from(line)));
-            }
-            Err(e) => {
-                let line = serde_json::json!({
-                    "type": "error",
-                    "error": e.1,
+            } else if reply.segments.is_empty() {
+                serde_json::json!({"type":"start"})
+            } else {
+                serde_json::json!({
+                    "type":"batch", "target_language":plan.language, "segments":reply.segments,
                 })
-                .to_string()
-                    + "\n";
-                let _ = tx.send(Ok(Bytes::from(line)));
+            };
+            let line = Bytes::from(frame.to_string() + "\n");
+            if tx.send(Ok(line)).await.is_err() || reply.finished {
+                break;
             }
         }
     });
@@ -1177,6 +1188,11 @@ async fn translate_item(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
             ),
+            // Do not let middleware buffer the initial frame or small deltas.
+            (
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            ),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -1188,17 +1204,29 @@ async fn translate_item(
         .into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelTranslationRequest {
+    content_hash: String,
+    request_id: String,
+}
+
 async fn cancel_translate_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
+    Json(req): Json<CancelTranslationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::reader_ai::stop_web(&s, &id, &_d.device_id);
+    let plan = web_ai_plan(&s, &id, false, &req.content_hash, &req.request_id)?;
+    crate::reader_ai::stop_web(&s, &plan, &d.device_id, &req.request_id);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SummarizeItemRequest {
+    content_hash: String,
+    request_id: String,
     #[serde(default)]
     automatic: bool,
     #[serde(default)]
@@ -1207,18 +1235,23 @@ struct SummarizeItemRequest {
 
 async fn summarize_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
     Json(req): Json<SummarizeItemRequest>,
 ) -> Result<Json<SummaryView>, ApiError> {
-    let before = s.engine.server_cursor().unwrap_or(0);
-    let plan = s.engine.ai_plan(&id, true).map_err(map_engine_error)?;
+    let plan = web_ai_plan(&s, &id, true, &req.content_hash, &req.request_id)?;
     let mut task = crate::reader_ai::request(&plan, req.force, false);
     task.automatic = req.automatic;
-    let reply = crate::reader_ai::web(&s, &_d.device_id, task, None).await?;
-    if s.engine.server_cursor().unwrap_or(0) > before {
-        s.announce()
-    }
+    let mut job = crate::reader_ai::start_web(&s, &d.device_id, &req.request_id, task)?;
+    let reply = loop {
+        let reply = job.next().await;
+        if let Some(error) = reply.error {
+            return Err(ApiError::bad(error));
+        }
+        if reply.finished {
+            break reply;
+        }
+    };
     let result: eddy_core::Summary =
         serde_json::from_value(reply.summary.ok_or_else(not_found)?).map_err(ApiError::internal)?;
     Ok(Json(SummaryView {
@@ -1228,6 +1261,7 @@ async fn summarize_item(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FullTextRequest {
     on: bool,
 }
@@ -1256,6 +1290,7 @@ struct FeedFullTextView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetFeedFullTextRequest {
     mode: Option<String>,
 }
@@ -1319,6 +1354,7 @@ async fn set_feed_full_text(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CodeLanguageRequest {
     block_id: String,
     language: Option<String>,
@@ -1337,6 +1373,7 @@ async fn set_item_code_language(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConvertSeriesRequest {
     #[serde(default)]
     confirm: bool,

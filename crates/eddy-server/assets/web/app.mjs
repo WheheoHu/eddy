@@ -4,7 +4,7 @@ import {
   sessionSignal,
   UnauthorizedError,
   applyFullTextRule,
-  cancelItemTranslation,
+  translationRun,
   convertItemToSeries,
   exportEpub,
   getAiSettings,
@@ -208,7 +208,7 @@ const state = {
   aiTrRemoveKey: false,
   aiSumRemoveKey: false,
   translatingItemId: null,
-  translationAbort: null,
+  translationRun: null,
   translationStopped: false,
   translationFlushTimer: null,
   summarizingItemId: null,
@@ -2236,7 +2236,10 @@ async function openItem(id, opts = {}) {
   }
 
   if (prevId !== id) state.progressLocked = false;
-  if (!sameReaderVersion(state.reader, bundle)) state.thread = newThread();
+  if (!sameReaderVersion(state.reader, bundle)) {
+    if (state.translatingItemId) cancelActiveTranslation({ quiet: true, leave: true });
+    state.thread = newThread();
+  }
   state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
     ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
     : null;
@@ -2391,17 +2394,14 @@ function cancelActiveTranslation({ quiet = false, leave = false } = {}) {
   const id = state.translatingItemId;
   clearTimeout(state.translationFlushTimer);
   state.translationFlushTimer = null;
-  if (state.translationAbort) {
-    try {
-      state.translationAbort.abort();
-    } catch (_) {}
-    state.translationAbort = null;
-  }
+  const run = state.translationRun;
+  state.translationRun = null;
+  if (leave) run?.leave();
+  else run?.stop();
   state.translatingItemId = null;
   if (id) {
     if (!leave) {
       rememberTranslation(state.readingMode);
-      cancelItemTranslation(id).catch(() => {});
     }
     if (!quiet) {
       state.translationStopped = true;
@@ -2453,9 +2453,9 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
     renderReader({ preserveScroll: true });
   }
 
-  const abort = new AbortController();
+  const run = translationRun(itemId, b.content_hash);
   state.translatingItemId = itemId;
-  state.translationAbort = abort;
+  state.translationRun = run;
   state.translationStopped = false;
   updateTranslationBar();
   $("btn-translate").classList.add("on");
@@ -2484,9 +2484,9 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
     const done = await streamItemTranslation(itemId, {
       force, automatic, acceptChange,
       focusBlockId,
-      signal: abort.signal,
+      ...run,
       onBatch(msg) {
-        if (state.translationAbort !== abort || state.activeItemId !== itemId || !state.reader) return;
+        if (state.translationRun !== run || state.activeItemId !== itemId || !sameReaderVersion(b, state.reader)) return;
         const lang = msg.target_language || targetLang;
         if (
           !state.reader.translation ||
@@ -2505,12 +2505,12 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
         scheduleRender();
       },
     });
-    if (state.translationAbort !== abort) return;
+    if (state.translationRun !== run) return;
     clearTimeout(state.translationFlushTimer);
     state.translationFlushTimer = null;
     state.translatingItemId = null;
-    state.translationAbort = null;
-    if (done && state.activeItemId === itemId && state.reader) {
+    state.translationRun = null;
+    if (done && state.activeItemId === itemId && sameReaderVersion(b, state.reader)) {
       state.reader.translation = {
         target_language: done.target_language || targetLang,
         complete: Boolean(done.complete),
@@ -2523,18 +2523,18 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
       updateTranslationBar();
     }
   } catch (err) {
-    if (state.translationAbort !== abort) return;
+    if (state.translationRun !== run) return;
     clearTimeout(state.translationFlushTimer);
     state.translationFlushTimer = null;
     state.translatingItemId = null;
-    state.translationAbort = null;
+    state.translationRun = null;
     if (err?.name === "AbortError") {
       state.translationStopped = true;
       updateTranslationBar();
       return;
     }
     state.translationStopped = true;
-    if (/provider changed/i.test(err.message)) $("translation-bar-retry").textContent = "Continue with New Model";
+    if (err.providerChanged) $("translation-bar-retry").textContent = "Continue with New Model";
     updateTranslationBar();
     handleError(err);
   }
@@ -2637,7 +2637,7 @@ async function triggerSummarize(force = false, automatic = false) {
   state.showSummary = true;
   renderSummaryPanel(state.reader);
   try {
-    const summary = await summarizeItem(itemId, force, automatic);
+    const summary = await summarizeItem(itemId, b.content_hash, force, automatic);
     if (state.activeItemId === itemId && sameReaderVersion(b, state.reader)) {
       state.reader.summary = summary;
       saveReaderCache(itemId, state.reader, { field: "summary" }).catch(storageError);
