@@ -567,17 +567,146 @@ extension MobileTests {
         draft.language = "  "
         XCTAssertNotNil(draft.problem)
     }
+
+    private final class FailingKeychain: PlatformServices, @unchecked Sendable {
+        private var secrets: [String: String] = [:]
+        var refused = false
+        func secretsAvailable() -> Bool { true }
+        func secretGet(key: String) -> String? { secrets[key] }
+        func secretSet(key: String, value: String) -> Bool { secrets[key] = value; return true }
+        func secretDelete(key: String) -> Bool { refused = true; return false }
+        func secretClear() -> Bool { secrets.removeAll(); return true }
+        func secretUpdate(values: [String: String], removing: [String]) -> Bool {
+            guard removing.isEmpty else { refused = true; return false }
+            secrets.merge(values) { _, replacement in replacement }
+            return true
+        }
+        func log(level: String, message: String) {}
+    }
+
+    func testHostChangeAndRemovalAreOneTransaction() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let platform = FailingKeychain()
+        let engine = try EddyEngine(dataDir: dir.path, platform: platform, defaultCacheLimit: 64 * 1024 * 1024)
+        try engine.commitAiSettings(settings: aiDefaults, translation: .set(key: UUID().uuidString), summary: .keep)
+        let original = try engine.aiSettingsSnapshot()
+        XCTAssertTrue(original.hasTranslationKey)
+        platform.refused = false
+        var draft = MobileAIDraft(role: .translation, settings: original.settings)
+        draft.baseURL = "https://other.example.invalid"
+        XCTAssertThrowsError(try draft.commit(to: engine, removeKey: true, newKey: nil, reuseKey: false))
+        XCTAssertTrue(platform.refused)
+        XCTAssertEqual(try engine.aiSettingsSnapshot(), original)
+    }
+
+    func testProviderEditsDoNotRevertConcurrentSync() {
+        var local = MobileAIDraft(role: .translation, settings: aiDefaults)
+        local.concurrency = 4
+        local.model = "new"
+        let latest = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "French",
+                                    glossary: "old = ancien", syncTranslations: false, translationDailyLimit: 12,
+                                    summaryProvider: nil, summaryLanguage: "Italian", syncSummaries: true,
+                                    summaryDailyLimit: 20, rules: [])
+        let merged = local.merged(into: latest)
+        XCTAssertEqual(merged.translationProvider?.maxConcurrency, 4)
+        XCTAssertEqual(merged.translationProvider?.model, "new")
+        XCTAssertEqual(merged.targetLanguage, "French")
+        XCTAssertEqual(merged.glossary, latest.glossary)
+        XCTAssertFalse(merged.syncTranslations)
+        XCTAssertEqual(merged.rules, [])
+        var summary = MobileAIDraft(role: .summary, settings: aiDefaults)
+        summary.model = "model"
+        summary.baseURL = "https://summary.example.invalid"
+        XCTAssertEqual(summary.merged(into: latest).summaryLanguage, "Italian")
+        XCTAssertTrue(summary.merged(into: latest).syncSummaries)
+    }
+
+    private final class AccountEngine: EddyEngine, @unchecked Sendable {
+        var paired = true
+        var block: SyncBlock? = .revoked(message: "Removed")
+        override func setSyncListener(listener: SyncListener?) {}
+        override func status() throws -> StatusView {
+            StatusView(mode: paired ? .server : .unconfigured, account: nil, lastRefresh: nil, lastError: nil,
+                       serverOnline: paired, syncBlock: block, pendingUploads: 0, rejectedUploads: 0,
+                       offlineRefresh: false, sync: nil)
+        }
+        override func disconnectServer() async throws { paired = false; block = nil }
+        override func connectServer(url: String, pairingCode: String, deviceName: String) async throws -> ServerStatusView {
+            XCTAssertFalse(paired)
+            paired = true
+            return ServerStatusView(url: url, serverId: "new", account: nil, cursor: 0,
+                                    videoCapable: false, version: "test", docSchema: nil)
+        }
+        override func signOutAndErase(discardUnsent: Bool) async throws -> SignOutView {
+            SignOutView(erased: discardUnsent, unsent: discardUnsent ? 0 : 3)
+        }
+        override func overview() throws -> OverviewView { throw CancellationError() }
+    }
+
+    @MainActor
+    func testRevokedDeviceCanDisconnectAndPairThenConfirmUnsentErase() async throws {
+        let engine = AccountEngine(noHandle: .init())
+        let model = MobileModel(engine: engine)
+        model.refreshStatus()
+        XCTAssertEqual(model.status?.syncBlock, .revoked(message: "Removed"))
+        try await model.disconnect()
+        XCTAssertEqual(model.status?.mode, .unconfigured)
+        _ = try await model.pair(url: "https://example.invalid", code: "test", device: "Test")
+        XCTAssertEqual(model.status?.mode, .server)
+        XCTAssertNil(model.status?.syncBlock)
+        let warning = try await model.signOut(discardUnsent: false)
+        XCTAssertEqual(warning.unsent, 3)
+        XCTAssertFalse(model.erased)
+        _ = try await model.signOut(discardUnsent: true)
+        XCTAssertTrue(model.erased)
+        XCTAssertNil(model.engine)
+        XCTAssertTrue(model.retiredEngine === engine)
+    }
+
+    func testOnlineServerNeverMasksSyncBlock() throws {
+        let engine = AccountEngine(noHandle: .init())
+        let holds: [(SyncBlock, String)] = [
+            (.upgradePending(message: "Test"), "Sync Paused — Waiting for Other Devices to Upgrade"),
+            (.upgradeRequired(message: "Test"), "Update Required"),
+            (.revoked(message: "Test"), "Device Removed"),
+            (.offline(message: "Test"), "Offline")
+        ]
+        for (hold, title) in holds {
+            engine.block = hold
+            let state = MobileServerState(try engine.status())
+            XCTAssertFalse(state.connected)
+            XCTAssertEqual(state.title, title)
+            XCTAssertTrue(state.detail?.contains("Test") == true)
+        }
+        engine.block = nil
+        XCTAssertTrue(MobileServerState(try engine.status()).connected)
+        engine.paired = false
+        XCTAssertFalse(MobileServerState(try engine.status()).connected)
+    }
 }
 
 extension MobileTests {
     private class ReaderEngine: EddyEngine, @unchecked Sendable {
         var modes = [String: String]()
+        var leaves = [String]()
+        var translationError: EddyError?
+        var routes = [(server: Bool?, force: Bool, accepted: Bool)]()
+        var progressHash: String?
+        override func leaveTranslation(itemId: String) { leaves.append(itemId) }
+        override func recordProgressVersioned(itemId: String, expectedHash: String, blockId: String,
+                                              offset: UInt32, atEnd: Bool, force: Bool) throws -> Double? {
+            progressHash = expectedHash
+            return nil
+        }
         override func readingMode(itemId: String, hash: String) -> String? { modes[itemId + hash] }
         override func rememberMode(itemId: String, hash: String, mode: String) throws { modes[itemId + hash] = mode }
         override func status() throws -> StatusView { throw CancellationError() }
         override func translateRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?, acceptChange: Bool,
                                       listener: TranslationListener?) async throws -> TranslationView {
-            try await translate(itemId: itemId, force: force, listener: listener)
+            routes.append((server, force, acceptChange))
+            if let translationError { throw translationError }
+            return try await translate(itemId: itemId, force: force, listener: listener)
         }
         override func summarizeRouted(itemId: String, force: Bool, automatic: Bool, server: Bool?) async throws -> SummaryView {
             try await summarize(itemId: itemId, force: force)
@@ -672,9 +801,6 @@ extension MobileTests {
         override func translatedRuns(text: String) -> [RunView] {
             [RunView(text: text, style: 0, link: nil, math: false, image: nil)]
         }
-        override func recordProgress(itemId: String, blockId: String, offset: UInt32,
-                                     atEnd: Bool, force: Bool) throws -> Double? { nil }
-
         override func document(itemId: String) async throws -> DocumentView? {
             let blocks = (0..<60).map { i in
                 let run = RunView(text: "Paragraph \(i) " + String(repeating: "reading ", count: 15),
@@ -693,6 +819,66 @@ extension MobileTests {
             for await _ in translationGate.stream {}
             return try await super.translate(itemId: itemId, force: force, listener: listener)
         }
+    }
+
+    @MainActor
+    func testDuoFocusYieldsOnlyAtBrowserHistoryEdge() {
+        for x: CGFloat in [0, 15, 30] {
+            XCTAssertTrue(PaneSwipe.yieldsToBrowser(x: x, canGoBack: true))
+            XCTAssertFalse(PaneSwipe.yieldsToBrowser(x: x, canGoBack: false))
+        }
+        XCTAssertFalse(PaneSwipe.yieldsToBrowser(x: 31, canGoBack: true))
+    }
+
+    @MainActor
+    func testGallerySessionAndRailAcrossUnfold() {
+        let engine = ReaderEngine(noHandle: .init())
+        let browser = GalleryBrowser()
+        let compact = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        compact.listing.resize(width: 390, height: 154)
+        compact.position.anchor = "top"
+        browser.open("post", in: compact)
+        compact.position.pages["post"] = 3
+        let split = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        split.listing.resize(width: 951, height: 154)
+        XCTAssertTrue(compact.listing === split.listing)
+        XCTAssertEqual(browser.opened?.position.openedID, "post")
+        XCTAssertEqual(split.position.pages["post"], 3)
+        XCTAssertEqual(split.position.anchor, "top")
+        browser.opened = nil
+        XCTAssertEqual(compact.position.anchor, "post")
+        let unread = browser.session(engine: engine, scope: .all, unreadOnly: true, changed: {})
+        XCTAssertNil(unread.position.anchor)
+        XCTAssertNil(unread.position.pages["post"])
+        let restored = browser.session(engine: engine, scope: .all, unreadOnly: false, changed: {})
+        XCTAssertEqual(restored.position.anchor, "post")
+        XCTAssertEqual(restored.position.pages["post"], 3)
+        XCTAssertTrue(MobilePanes.readerVisible(split: true, docked: false, place: .list, sources: false, mode: .feeds))
+        XCTAssertFalse(MobilePanes.readerVisible(split: true, docked: true, place: .reader, sources: false, mode: .gallery))
+        XCTAssertFalse(MobilePanes.readerVisible(split: true, docked: true, place: .reader, sources: true, mode: .library))
+        XCTAssertFalse(MobilePanes.readerVisible(split: false, docked: false, place: .list, sources: false, mode: .feeds))
+    }
+
+    @MainActor
+    func testBrowserIgnoresCancelledAndSupersededNavigationErrors() throws {
+        let url = try XCTUnwrap(URL(string: "https://reader.example.test/"))
+        let page = BrowserPage(url: url, engine: ReaderEngine(noHandle: .init()))
+        let web = page.view
+        let first = try XCTUnwrap(web.loadHTMLString("first", baseURL: url))
+        let second = try XCTUnwrap(web.loadHTMLString("second", baseURL: url))
+        page.webView(web, didStartProvisionalNavigation: first)
+        page.webView(web, didStartProvisionalNavigation: second)
+        page.webView(web, didFail: first, withError: URLError(.timedOut))
+        page.webView(web, didFinish: first)
+        XCTAssertTrue(page.busy)
+        XCTAssertNil(page.message)
+        page.webView(web, didFailProvisionalNavigation: second, withError: URLError(.cancelled))
+        XCTAssertNil(page.message)
+        page.webView(web, didStartProvisionalNavigation: second)
+        page.message = "Previous error"
+        page.webView(web, didFinish: second)
+        XCTAssertNil(page.message)
+        XCTAssertNil(BrowserLink(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
     }
 
     @MainActor
@@ -718,7 +904,11 @@ extension MobileTests {
         XCTAssertEqual(page.language,.original)
         XCTAssertEqual(page.needsSetup?.id,.translation)
         page.summary = SummaryView(tldr: "Old", points: [], cached: false)
-        page.resetPage()
+        _ = try await page.view.evaluateJavaScript("history.pushState({}, '', '/next')")
+        for _ in 0..<100 where page.reader { try await Task.sleep(for: .milliseconds(10)) }
+        let removed = try await page.view.evaluateJavaScript("!document.getElementById('eddy-reader-style')")
+        XCTAssertEqual(removed as? Bool, true)
+        XCTAssertEqual(page.url.path, "/next")
         XCTAssertFalse(page.reader)
         XCTAssertNil(page.summary)
         XCTAssertNil(page.needsSetup)
@@ -893,6 +1083,174 @@ extension MobileTests {
     }
 
     @MainActor
+    func testCompactOcclusionKeepsLiveTranslationAndItemSwitchLeaves() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.keyed = true
+        defer { engine.translationGate.continuation.finish() }
+        let reader = makeReader(engine)
+        await reader.open()
+        reader.choose(.bilingual)
+        for _ in 0..<100 where engine.requests == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        reader.atTextEnd = true
+        reader.report(block: "first", offset: 4)
+        engine.backgroundFinished = true
+        reader.setVisible(false)
+        XCTAssertEqual(engine.progressHash, "v1")
+        for _ in 0..<100 where reader.translation == nil { try await Task.sleep(for: .milliseconds(10)) }
+        reader.setVisible(true)
+        XCTAssertTrue(reader.translating)
+        XCTAssertEqual(reader.translation?.segments["first"], "Partial")
+        XCTAssertEqual(engine.requests, 1)
+        XCTAssertEqual(engine.leaves, [])
+        XCTAssertEqual(engine.cancellations, 0)
+        reader.close()
+        XCTAssertEqual(engine.leaves, [readerItem.id])
+        XCTAssertEqual(engine.cancellations, 0)
+        let next = makeReader(engine, linkOnly: true)
+        await next.open()
+        next.choose(.bilingual)
+        for _ in 0..<100 where engine.requests == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        next.pauseTranslation()
+        XCTAssertEqual(engine.cancellations, 1)
+        next.close()
+    }
+
+    @MainActor
+    func testMountedReaderOnlyLeavesWhenItemIdentityChanges() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        engine.settings = aiDefaults
+        engine.keyed = true
+        engine.autoTranslate = true
+        defer { engine.translationGate.continuation.finish() }
+        let store = MobileModel(engine: engine)
+        let next = ItemView(id: "second", kind: .feed, format: .article, title: "Next", url: nil,
+                            author: nil, sourceId: nil, sourceTitle: nil, publishedAt: 0, read: true,
+                            starred: false, progress: 0, finished: false, excerpt: nil, lang: nil,
+                            textLen: 1000, seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+        func surface(_ item: ItemView, visible: Bool) -> some View {
+            MobileReader(engine: engine, reading: MobileReading(item: item, contents: [readerItem, next]),
+                         visible: visible, track: nil, back: nil, navigate: { _ in }, changed: {})
+                .environment(store)
+                .frame(width: 390, height: 660)
+        }
+        let host = UIHostingController(rootView: surface(readerItem, visible: true))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        for _ in 0..<100 where engine.requests == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(engine.requests, 1)
+        for visible in [false, true] {
+            host.rootView = surface(readerItem, visible: visible)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(engine.leaves, [])
+            XCTAssertEqual(engine.requests, 1)
+        }
+        engine.autoTranslate = false
+        host.rootView = surface(next, visible: true)
+        for _ in 0..<100 where engine.leaves.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(engine.leaves, [readerItem.id])
+        XCTAssertEqual(engine.cancellations, 0)
+    }
+
+    @MainActor
+    func testProviderConfirmationRoutesBothChoicesToTypedTarget() async throws {
+        for target in [true, false] {
+            for restart in [true, false] {
+                let engine = ReaderEngine(noHandle: .init())
+                engine.keyed = true
+                let reader = makeReader(engine)
+                await reader.open()
+                engine.translationError = .ProviderChanged(targetServer: target, message: "Different executor")
+                reader.choose(.bilingual, server: !target)
+                for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(reader.pendingTargetServer, target)
+                engine.translationError = nil
+                if restart { reader.translateAgain() } else { reader.confirmContinuation() }
+                for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(engine.routes.count, 2)
+                XCTAssertEqual(engine.routes.last?.server, target)
+                XCTAssertEqual(engine.routes.last?.force, restart)
+                XCTAssertEqual(engine.routes.last?.accepted, !restart)
+                XCTAssertNil(reader.pendingTargetServer)
+                reader.close()
+            }
+        }
+    }
+
+    @MainActor
+    func testPendingProviderChangeIsDiscardedWhenCancelledOrSwitchingVersion() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.keyed = true
+        engine.translationError = .ProviderChanged(targetServer: false, message: "Change")
+        let reader = makeReader(engine)
+        await reader.open()
+        defer { reader.close() }
+        for attempt in 0...1 {
+            reader.choose(.bilingual)
+            for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(reader.pendingTargetServer)
+            if attempt == 0 {
+                reader.cancelProviderChange()
+            } else {
+                await reader.switchVersion()
+                XCTAssertEqual(reader.document?.contentHash, "v2")
+            }
+            XCTAssertNil(reader.pendingTargetServer)
+            XCTAssertNil(reader.message)
+        }
+    }
+
+    @MainActor
+    func testFailedForceDoesNotBlockRetryAndAutomaticFailuresStaySilent() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        engine.keyed = true
+        engine.cached = true
+        let reader = makeReader(engine)
+        await reader.open()
+        XCTAssertTrue(reader.translation?.complete == true)
+        engine.translationError = .Failed(message: "Unavailable")
+        reader.translateAgain()
+        for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotEqual(reader.translation?.complete, true)
+        reader.message = nil
+        reader.choose(.bilingual, automatic: true)
+        for _ in 0..<100 where reader.translating { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(engine.routes.count, 2)
+        XCTAssertNil(reader.message)
+        reader.close()
+    }
+
+    @MainActor
+    func testCacheSignaturesInvalidateRolesIndependentlyWithoutRunningRules() async throws {
+        let engine = ReaderEngine(noHandle: .init())
+        let reader = makeReader(engine)
+        engine.cached = true
+        let settings = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "English",
+                                      glossary: "", syncTranslations: false, translationDailyLimit: 1,
+                                      summaryProvider: nil, summaryLanguage: "English", syncSummaries: false,
+                                      summaryDailyLimit: 1, rules: [])
+        engine.settings = settings
+        await reader.open()
+        XCTAssertNotNil(reader.translation)
+        XCTAssertNotNil(reader.summary)
+        engine.cached = false
+        var draft = MobileAIDraft(role: .translation, settings: settings)
+        draft.glossary = "changed"
+        engine.settings = draft.merged(into: settings)
+        reader.refreshTranslationCache(.init(language: "English", glossary: "changed", paired: false))
+        XCTAssertNil(reader.translation)
+        XCTAssertNotNil(reader.summary)
+        reader.refreshSummaryCache(.init(language: "English", paired: true))
+        XCTAssertNil(reader.summary)
+        XCTAssertEqual(engine.ruleRuns, 1)
+        XCTAssertTrue(engine.routes.isEmpty)
+        reader.close()
+    }
+
+    @MainActor
     func testReaderRotationKeepsTranslationAndPosition() async throws {
         let prior = UserDefaults.standard.string(forKey: "reader.translationMode")
         defer { UserDefaults.standard.set(prior, forKey: "reader.translationMode") }
@@ -1049,6 +1407,21 @@ extension MobileTests {
         XCTAssertEqual(article.anchor(at: h)?.block, "h2")
         XCTAssertEqual(article.text.attribute(.readerLevel, at: h, effectiveRange: nil) as? Int, 1)
         XCTAssertEqual(article.text.attribute(.readerQuote, at: p, effectiveRange: nil) as? Int, 1)
+    }
+
+    @MainActor
+    func testFormulaCacheReusesOnlyMatchingStyleAndBoundsTheRaster() throws {
+        let tex = String(repeating: "x+", count: 120) + "1"
+        let first = ReaderFormula(tex, size: 20, color: .black, display: true)
+        let next = ReaderFormula(tex, size: 20, color: .black, display: true)
+        let image = try XCTUnwrap(first.image)
+        XCTAssertTrue(image === next.image)
+        XCTAssertEqual(first.bounds, next.bounds)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(image.cgImage).width, 1920)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(image.cgImage).height, 768)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 20, color: .white, display: true).image)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 21, color: .black, display: true).image)
+        XCTAssertFalse(image === ReaderFormula(tex, size: 20, color: .black, display: false).image)
     }
 
     @MainActor

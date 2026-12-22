@@ -42,6 +42,7 @@ struct MobilePanes: View {
     @AppStorage("threePane.collapsedFolders") private var folderFolds = MobileFolderFolds()
 
     @State private var browsing = PaneBrowsing()
+    @State private var galleryBrowser = GalleryBrowser()
     @State private var galleryHeight: CGFloat = 154
     private var surfaceMode: PaneMode { browsing.mode }
     private var scope: PaneScope { browsing.scope }
@@ -81,19 +82,27 @@ struct MobilePanes: View {
     }
 
     @State private var browser: BrowserLink?
+
+    static func readerVisible(split: Bool, docked: Bool, place: PaneTrack.Place, sources: Bool, mode: PaneMode) -> Bool {
+        if split { return !sources && mode != .gallery }
+        return docked || place == .reader
+    }
+
     var body: some View {
+        @Bindable var galleryBrowser = galleryBrowser
         GeometryReader { geo in
             let width = max(1, geo.size.width)
             let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth, knownDuo: knownDuo)
             let tier = columns.split ? WidthTier.duo : paneTier(for: width)
-            let readerOwnsStatusBar = columns.split
-                ? canRead && !sources && surfaceMode != .gallery
-                : place == .reader && canRead && (tier == .compact || (tier == .medium && surfaceMode == .feeds))
+            let visible = Self.readerVisible(split: columns.split, docked: tier == .wide && surfaceMode == .feeds,
+                                             place: place, sources: sources, mode: surfaceMode)
+            let readerOwnsStatusBar = canRead && visible
+                && (columns.split || tier == .compact || (tier == .medium && surfaceMode == .feeds))
 
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
 
-                panes(tier: tier, columns: columns)
+                panes(tier: tier, columns: columns, visible: visible)
             }
             .frame(width: width)
             .environment(\.readerBar, readerBar)
@@ -114,6 +123,14 @@ struct MobilePanes: View {
             .environment(\.colorScheme, appAppearance.scheme ?? systemScheme ?? inheritedScheme)
             .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
             .preferredColorScheme(readerOwnsStatusBar ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
+            // The rail and content must agree even when unfolding from the outer list.
+            .backgroundPreferenceValue(ReaderBarContent.self) { controls in
+                if controls != nil {
+                    (readerOwnsStatusBar ? Color(uiColor: readerAppearance.palette.page) : Theme.list)
+                        .environment(\.colorScheme, (readerOwnsStatusBar ? readerAppearance.scheme : nil) ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+                        .ignoresSafeArea(.container)
+                }
+            }
             .onChange(of: tier, initial: true) { _, tier in
                 drag.distance = 0
                 if tier == .duo {
@@ -129,16 +146,6 @@ struct MobilePanes: View {
         }
         .background {
             BarEdgeObserver(region: $readerBar).ignoresSafeArea(.container)
-        }
-        // The panes clip at the horizontal safe area. Extend the reader's
-        // paper behind the whole system edge, including the status icons.
-        .backgroundPreferenceValue(ReaderBarContent.self) { controls in
-            if controls != nil {
-                let reading = canRead && place == .reader && !sources && surfaceMode != .gallery
-                (reading ? Color(uiColor: readerAppearance.palette.page) : Theme.list)
-                    .environment(\.colorScheme, (reading ? readerAppearance.scheme : nil) ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
-                    .ignoresSafeArea(.container)
-            }
         }
         .overlayPreferenceValue(ReaderBarContent.self) { controls in
             if let controls, let readerBar {
@@ -158,44 +165,54 @@ struct MobilePanes: View {
         .onChange(of: phase) { cancelMarkAll() }
         .onChange(of: action) { cancelMarkAll() }
         .onChange(of: browsing.feeds) { readHere.removeAll() }
+        .onDisappear {
+            if store.erased { galleryBrowser.releaseLibrary() }
+        }
         .onChange(of: store.revision) {
             browsing.validateGallery(feeds: store.feeds, folders: store.galleryFolders)
         }
         .task(id: store.revision) {
             guard let id = selectedItemID else { return }
             let current = await Task.detached(priority: .userInitiated) { [engine = store.engine] in
-                try? engine.item(id: id)
+                try? engine?.item(id: id)
             }.value
             if !Task.isCancelled, let current, id == selectedItemID, current != reading?.item {
                 reading?.item = current
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            guard let link = BrowserLink(url) else { return .systemAction }
+            guard let link = BrowserLink(url) else { return .discarded }
             browser = link
             return .handled
         })
-        .sheet(item: $browser) { InAppBrowser(url: $0.url, engine: store.engine) }
+        .sheet(item: $browser) { link in
+            if let engine = store.engine { InAppBrowser(url: link.url, engine: engine) }
+        }
+        .fullScreenCover(item: $galleryBrowser.opened) { session in
+            GalleryViewer(listing: session.listing, position: session.position)
+        }
         .sheet(item: $action) { selected in
-            MobileActionSheet(action: selected, engine: store.engine, status: store.status,
-                              changed: store.changed, saved: openSaved, subscribed: { id in
-                Task {
-                    await store.reload()
-                    if surfaceMode == .gallery && !store.feeds.contains(where: { $0.id == id && store.included($0) }) {
-                        store.message = "Subscribed. Use Manage Sources in the sidebar to show this feed in Gallery."
-                        return
-                    } else if surfaceMode == .library {
-                        let folder = store.feeds.first { $0.id == id }?.category
-                        choose(folder.map(PaneScope.folder) ?? .subscriptions)
-                    } else {
-                        choose(.feed(id))
+            if let engine = store.engine {
+                MobileActionSheet(action: selected, engine: engine, status: store.status,
+                                  changed: store.changed, saved: openSaved, subscribed: { id in
+                    Task {
+                        await store.reload()
+                        if surfaceMode == .gallery && !store.feeds.contains(where: { $0.id == id && store.included($0) }) {
+                            store.message = "Subscribed. Use Manage Sources in the sidebar to show this feed in Gallery."
+                            return
+                        } else if surfaceMode == .library {
+                            let folder = store.feeds.first { $0.id == id }?.category
+                            choose(folder.map(PaneScope.folder) ?? .subscriptions)
+                        } else {
+                            choose(.feed(id))
+                        }
+                        place = .list
                     }
-                    place = .list
-                }
-            })
-            .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
-            .presentationDragIndicator(.visible)
-            .preferredColorScheme(appAppearance.scheme ?? systemScheme)
+                })
+                .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(appAppearance.scheme ?? systemScheme)
+            }
         }
         .sheet(item: $translationRules) { target in
             NavigationStack {
@@ -235,7 +252,7 @@ struct MobilePanes: View {
 
     // The reader must occupy the same structural slot at every width. Moving it
     // between layout branches closes the session and cancels live translation.
-    private func panes(tier: WidthTier, columns: ReaderColumns) -> some View {
+    private func panes(tier: WidthTier, columns: ReaderColumns, visible: Bool) -> some View {
         let dockSidebar = !columns.split && (tier == .wide || (tier == .medium && surfaceMode != .feeds))
         let dockList = tier == .wide && surfaceMode == .feeds
         let duo = columns.split
@@ -258,7 +275,8 @@ struct MobilePanes: View {
             GeometryReader { column in
                 let pad = DuoPadLayout(fold: canRead && place == .reader ? columns.horizontalFold : nil,
                                        size: column.size, fraction: padFraction)
-                layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList || duo, duo: duo, pad: pad)
+                layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList || duo,
+                             duo: duo, pad: pad, visible: visible)
                     .environment(\.readerTrackpad, pad != nil)
             }
             .modifier(DuoReaderDepth(track: duo ? track : nil))
@@ -370,10 +388,10 @@ struct MobilePanes: View {
         }
     }
 
-    private func layeredPanes(width: CGFloat, tier: WidthTier, dockList: Bool, duo: Bool, pad: DuoPadLayout?) -> some View {
+    private func layeredPanes(width: CGFloat, tier: WidthTier, dockList: Bool, duo: Bool,
+                              pad: DuoPadLayout?, visible: Bool) -> some View {
         let compact = tier == .compact
         let drawer = !duo && tier == .medium && surfaceMode == .feeds
-        let visible = dockList || place == .reader && !(duo && surfaceMode == .gallery)
         let track = PaneTrack(drag: drag, place: place,
                               width: drawer ? min(width - 96, Self.sidebarWidth + 336) : width,
                               sidebar: compact ? min(width * 0.82, 300) : 0, canRead: canRead)
@@ -546,8 +564,8 @@ struct MobilePanes: View {
     // would mark an article read before the user ever selected it.
     @ViewBuilder
     private func readerPane(visible: Bool = true, track: PaneTrack? = nil, onBack: (() -> Void)? = nil) -> some View {
-        if canRead, let reading {
-            MobileReader(engine: store.engine, reading: reading,
+        if canRead, let reading, let engine = store.engine {
+            MobileReader(engine: engine, reading: reading,
                          visible: visible, track: track, back: onBack, navigate: navigate, changed: store.changed)
         } else {
             Theme.page.overlay {
@@ -719,7 +737,9 @@ struct MobilePanes: View {
         switch status.mode {
         case .unconfigured: return "Connect an Account"
         case .standalone: return "FreshRSS"
-        case .server: return status.serverOnline ? "Eddy Server" : "Server Offline"
+        case .server:
+            let state = MobileServerState(status)
+            return state.connected ? "Eddy Server" : state.title
         }
     }
 
@@ -793,11 +813,13 @@ struct MobilePanes: View {
         Group {
             if searching {
                 MobileSearch(selectedID: selectedItemID, open: read, state: searchState)
-            } else if surfaceMode == .gallery {
-                MobileGallery(engine: store.engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
-                              rowHeight: galleryHeight, revision: store.revision, changed: store.changed)
-            } else if surfaceMode == .library || scope.isCollection || scope == .reading {
-                MobileShelf(engine: store.engine, volumes: store.shelf(browsing),
+            } else if surfaceMode == .gallery, let engine = store.engine {
+                let session = galleryBrowser.session(engine: engine, scope: scope.galleryScope,
+                                                     unreadOnly: browsing.galleryUnread, changed: store.changed)
+                MobileGallery(browser: galleryBrowser, session: session, rowHeight: galleryHeight, revision: store.revision)
+                    .id(session.id)
+            } else if surfaceMode == .library || scope.isCollection || scope == .reading, let engine = store.engine {
+                MobileShelf(engine: engine, volumes: store.shelf(browsing),
                             covers: surfaceMode == .library && browsing.layout == .covers,
                             selectedID: reading?.volumeID ?? reading?.item.sourceId, open: openVolume,
                             translationRules: showTranslationRules)
@@ -1138,7 +1160,8 @@ struct MobilePanes: View {
         opening?.cancel()
         opening = Task {
             do {
-                let result = try await Task.detached(priority: .userInitiated) { [engine = store.engine, lastItemID] in
+                guard let engine = store.engine else { return }
+                let result = try await Task.detached(priority: .userInitiated) { [lastItemID] in
                     try MobileReading.open(volume, current: lastItemID, engine: engine)
                 }.value
                 guard !Task.isCancelled else { return }
@@ -1159,7 +1182,7 @@ struct MobilePanes: View {
     private func navigate(_ id: String) {
         guard var next = reading, let item = next.contents.first(where: { $0.id == id }) else { return }
         // The directory is a snapshot. A previous visit may have changed this item.
-        next.item = (try? store.engine.item(id: id)) ?? item
+        next.item = (try? store.engine?.item(id: id)) ?? item
         read(next)
     }
 
@@ -1182,7 +1205,8 @@ struct MobilePanes: View {
                 importing = false
             }
             do {
-                let result = try await store.engine.importFile(path: url.path)
+                guard let engine = store.engine else { return }
+                let result = try await engine.importFile(path: url.path)
                 openSaved(result.itemId)
             } catch { store.message = "Couldn’t import this file. Check that it is a readable EPUB or PDF." }
         }
@@ -1191,12 +1215,14 @@ struct MobilePanes: View {
     private func openSaved(_ id: String) {
         Task {
             await store.reload()
-            guard let item = try? store.engine.item(id: id) else {
+            guard let item = try? store.engine?.item(id: id) else {
                 store.message = "This item is not available yet. Refresh your library and try again."
                 return
             }
             let volume = store.volumes.first { $0.id == (item.seriesId ?? item.id) }
-            // An imported title can open over Gallery without replacing its media scope.
+            // Gallery fills both halves when unfolded. Keep its scope, but put
+            // the new document beside its shelf before mounting the reader.
+            if surfaceMode == .gallery && knownDuo { browsing.switchMode(.library) }
             if surfaceMode != .gallery { choose(volume?.entry?.kind.scope ?? .saved) }
             place = .list
             if let volume {

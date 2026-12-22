@@ -47,10 +47,10 @@ struct MobileArticles: View {
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button(item.starred ? "Remove Star" : "Star", systemImage: item.starred ? "star.slash" : "star") {
-                            edit { try await model.engine.setStarred(itemId: item.id, starred: !item.starred) }
+                            edit { try await model.engine?.setStarred(itemId: item.id, starred: !item.starred) }
                         }
                         Button(item.read ? "Mark Unread" : "Mark Read", systemImage: "circle.inset.filled") {
-                            edit { try await model.engine.setRead(itemId: item.id, read: !item.read) }
+                            edit { try await model.engine?.setRead(itemId: item.id, read: !item.read) }
                         }
                         if item.kind == .feed, let sourceID = item.sourceId, let feed = model.sourcesByID[sourceID] {
                             Divider()
@@ -94,9 +94,10 @@ struct MobileArticles: View {
             }
         }
         .task(id: request) {
+            guard let engine = model.engine else { return }
             let query = request.query
             do {
-                let values = try await Task.detached(priority: .userInitiated) { [engine = model.engine] in
+                let values = try await Task.detached(priority: .userInitiated) {
                     try MobilePerformance.measure("Fetch articles") { try engine.items(query: query) }
                 }.value
                 guard !Task.isCancelled else { return }

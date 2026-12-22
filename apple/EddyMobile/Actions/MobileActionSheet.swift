@@ -85,13 +85,13 @@ final class MobileSheetRequest {
             defer { working = nil }
             do {
                 try await perform()
-            } catch EddyError.Offline {
+            } catch EddyError.Offline(message: _) {
                 notice = "The sync server is offline. You can keep reading on this device."
-            } catch EddyError.Unauthorized {
+            } catch EddyError.Unauthorized(message: _) {
                 problem = "The server declined this request. Check your pairing in Settings."
-            } catch EddyError.UpgradeRequired {
+            } catch EddyError.UpgradeRequired(message: _) {
                 problem = "This device and server need compatible versions of Eddy."
-            } catch EddyError.NotConfigured {
+            } catch EddyError.NotConfigured(message: _) {
                 problem = "Check the account connection in Settings."
             } catch {
                 problem = failure

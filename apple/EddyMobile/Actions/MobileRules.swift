@@ -226,16 +226,18 @@ struct MobileRulesPage: View {
     }
 
     private func load() {
+        guard let engine = store.engine else { return }
         do {
             switch kind {
             case .fullText:
-                rules = try store.engine.fullTextRules().map(MobileRule.init)
+                rules = try engine.fullTextRules().map(MobileRule.init)
             case .translation:
-                let settings = try store.engine.aiSettings()
+                let snapshot = try engine.aiSettingsSnapshot()
+                let settings = snapshot.settings
                 let current = MobileTranslationRules(settings: settings, sourceID: source?.id)
                 rules = current.rules.map(MobileRule.init)
                 dailyLimit = current.dailyLimit
-                providerReady = settings.translationProvider != nil && store.engine.hasAiRoleKey(role: .translation)
+                providerReady = settings.translationProvider != nil && snapshot.hasTranslationKey
                 if let source {
                     let folder = (store.sourcesByID[source.id] ?? source).category
                     inherited = settings.rules.filter { rule in
@@ -265,16 +267,17 @@ struct MobileRulesPage: View {
     }
 
     private func save(_ updated: [MobileRule], newLimit: UInt32? = nil) -> String? {
+        guard let engine = store.engine else { return nil }
         let changed = "Rules changed on another device. Reopen the rule and try again."
         do {
             switch kind {
             case .fullText:
-                let original = try store.engine.fullTextRules()
+                let original = try engine.fullTextRules()
                 guard original == rules.map(\.fullText) else { return changed }
                 let replacement = updated.map(\.fullText)
-                if replacement != original { try store.engine.setFullTextRules(rules: replacement) }
+                if replacement != original { try engine.setFullTextRules(rules: replacement) }
             case .translation:
-                let current = try store.engine.aiSettings()
+                let current = try engine.aiSettingsSnapshot().settings
                 var replacement = MobileTranslationRules(settings: current, sourceID: source?.id)
                 if let newLimit {
                     guard replacement.dailyLimit == dailyLimit else { return changed }
@@ -284,7 +287,9 @@ struct MobileRulesPage: View {
                     replacement.rules = updated.map(\.translation)
                 }
                 let settings = replacement.merged(into: current)
-                if settings != current { try store.engine.setAiSettings(settings: settings) }
+                if settings != current {
+                    try engine.commitAiSettings(settings: settings, translation: .keep, summary: .keep)
+                }
             }
             rules = updated
             if let newLimit { dailyLimit = newLimit }
