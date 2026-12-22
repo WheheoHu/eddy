@@ -2,6 +2,11 @@
 
 Eddy 是本地优先的个人阅读器：Rust 内核（`crates/`）通过 UniFFI 给原生界面（`apple/`，以后 `android/`）提供全部业务逻辑；`eddy-server` 是可选的同步中枢。架构决定和理由在 `docs/adr/`，改动边界、数据模型或同步协议前先读对应的 ADR。
 
+## 跨客户端检查
+
+- 收到非内核（core）的新功能或缺陷修复需求时，即使用户只提到一个端，也先检查所有现有客户端（目前为 macOS、iOS／iPadOS、Web／PWA，后续新增客户端也纳入）。按同一用户场景核对各端入口、行为和实现，确认哪些端已有对应功能、缺少功能、存在同类问题或不适用。
+- 开工时简要说明各端差异，提示哪些端建议同步实现或修复。用户已明确范围时按该范围执行；其他端有待决策的改动单独列出，不擅自扩大范围，也不阻塞已明确的工作。交付时按端说明改动、验证结果及尚未对齐的部分。
+
 ## 构建与验证
 
 - Rust：`cargo test --workspace`、`cargo clippy --workspace --all-targets`。首次构建前先跑 `scripts/fetch-pdfium.sh`：Apple 平台上 `eddy-pdf` 静态链接 pdfium，库文件下到 `build/pdfium/`，`.cargo/config.toml` 里的 `PDFIUM_STATIC_LIB_PATH_*` 指向它。
