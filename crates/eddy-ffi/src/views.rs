@@ -40,6 +40,25 @@ pub struct OverviewView {
     pub continue_reading: u32,
 }
 
+#[derive(uniffi::Enum, Clone, Debug)]
+pub enum SyncBlock {
+    UpgradePending { message: String },
+    UpgradeRequired { message: String },
+    Revoked { message: String },
+    Offline { message: String },
+}
+
+impl From<eddy_core::SyncBlock> for SyncBlock {
+    fn from(block: eddy_core::SyncBlock) -> Self {
+        match block {
+            eddy_core::SyncBlock::UpgradePending { message } => Self::UpgradePending { message },
+            eddy_core::SyncBlock::UpgradeRequired { message } => Self::UpgradeRequired { message },
+            eddy_core::SyncBlock::Revoked { message } => Self::Revoked { message },
+            eddy_core::SyncBlock::Offline { message } => Self::Offline { message },
+        }
+    }
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct StatusView {
     pub mode: EngineMode,
@@ -48,6 +67,8 @@ pub struct StatusView {
     pub last_error: Option<String>,
     /// Server mode: whether the last request reached the server.
     pub server_online: bool,
+    #[uniffi(default = None)]
+    pub sync_block: Option<SyncBlock>,
     /// Local changes waiting to be uploaded to the server.
     pub pending_uploads: u32,
     /// Changes the server refused for good.
@@ -93,6 +114,7 @@ impl From<EngineStatus> for StatusView {
             last_refresh: s.last_refresh,
             last_error: s.last_error,
             server_online: s.server_online,
+            sync_block: s.sync_block.map(Into::into),
             pending_uploads: s.pending_uploads,
             rejected_uploads: s.rejected_uploads,
             offline_refresh: s.offline_refresh,

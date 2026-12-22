@@ -2197,6 +2197,18 @@ async fn resume_point_follows_the_switch_to_full_text() {
         .unwrap();
 
     let full = engine.fetch_full_text(&item.item.id).await.unwrap();
+    // The shared paragraph was the last one in the teaser, so the
+    // original callback already finished it. Reopen the full article.
+    engine.set_finished(&item.item.id, false).unwrap();
+    let old = item.item.current_version.as_deref().unwrap();
+    assert_ne!(old, full.version.hash);
+    assert!(
+        engine
+            .record_progress_for_version(&item.item.id, Some(old), &shared_id, 0, true, true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!engine.item(&item.item.id).unwrap().unwrap().item.finished);
     let resume = engine.resume_point(&item.item.id).unwrap().unwrap();
     assert_eq!(resume.locator.content_hash, full.version.hash);
     assert_eq!(
@@ -4254,4 +4266,68 @@ async fn force_translate_clears_cached_batches_and_retranslates() {
     assert!(!retried.cached);
     assert!(retried.complete);
     assert!(llm.received_requests().await.unwrap().len() > calls_after_first);
+}
+
+fn attach_mock_hub(engine: &Engine, server: &MockServer) {
+    engine
+        .inner
+        .store
+        .meta_set("server_url", &server.uri())
+        .unwrap();
+    assert!(engine.inner.platform.secret_set("server:token", "test"));
+    assert!(engine.inner.restore_hub().unwrap());
+}
+
+#[tokio::test]
+async fn sync_blocks_are_distinct_from_reachability_and_clear_after_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let hub = MockServer::start().await;
+    attach_mock_hub(&engine, &hub);
+    for (status, error) in [
+        (
+            426,
+            "Waiting for all paired devices to upgrade. Check Devices in the server admin page. Local changes are kept.",
+        ),
+        (426, "Update the client."),
+        (401, "Unauthorized"),
+        (503, "Server offline"),
+    ] {
+        hub.reset().await;
+        Mock::given(path("/v1/info"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"error":error})))
+            .mount(&hub)
+            .await;
+        assert!(engine.refresh().await.is_err());
+        let state = engine.status().unwrap();
+        assert_eq!(state.server_online, status != 503);
+        match state.sync_block.unwrap() {
+            SyncBlock::UpgradePending { message } => {
+                assert!(message.starts_with("Waiting") && message == error)
+            }
+            SyncBlock::UpgradeRequired { message } => {
+                assert!(message.starts_with("Update") && message == error)
+            }
+            SyncBlock::Revoked { .. } => assert_eq!(status, 401),
+            SyncBlock::Offline { .. } => assert_eq!(status, 503),
+        }
+    }
+    hub.reset().await;
+    for (route, body) in [
+        (
+            "info",
+            json!({"protocol":eddy_sync::PROTOCOL_VERSION,"server_id":"hub","cursor":0}),
+        ),
+        ("ops", json!({"ops":[],"cursor":0,"more":false,"applied":0})),
+        ("refresh", json!({})),
+        ("config", json!([])),
+    ] {
+        Mock::given(path(format!("/v1/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&hub)
+            .await;
+    }
+    engine.refresh().await.unwrap();
+    let status = engine.status().unwrap();
+    assert!(status.server_online && status.sync_block.is_none());
 }

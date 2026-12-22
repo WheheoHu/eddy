@@ -89,6 +89,31 @@ impl Store {
         })
     }
 
+    /// Check the version under the same write lock as both operations. A
+    /// version switch must never slip between saving a locator and finishing.
+    pub fn record_local_progress(
+        &self,
+        hash: &str,
+        progress: &Op,
+        finish: Option<&Op>,
+    ) -> Result<bool> {
+        self.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id = &progress.entity_id;
+            if !tx.prepare("SELECT 1 FROM items WHERE id=? AND current_version=?")?.exists(params![id,hash])? {
+                return Ok(false);
+            }
+            apply(&tx, progress, OpOrigin::Local, false, None)?;
+            tx.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("local_progress:{id}"), serde_json::to_string(&progress.value)?])?;
+            if let Some(op) = finish {
+                apply(&tx, op, OpOrigin::Local, false, None)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     /// Applies an op received from another device. Returns whether it won the
     /// last-writer-wins comparison for its field.
     pub fn apply_remote(&self, op: &Op) -> Result<bool> {

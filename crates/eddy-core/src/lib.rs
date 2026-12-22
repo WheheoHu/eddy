@@ -59,8 +59,8 @@ pub use eddy_video::{
     VideoStageRole, is_video_file_path, is_video_url,
 };
 pub use engine::{
-    Engine, EngineOptions, EngineStatus, Mode, RefreshSummary, SourceInfo, SourceStats, SyncPhase,
-    SyncProgress,
+    Engine, EngineOptions, EngineStatus, Mode, RefreshSummary, SourceInfo, SourceStats, SyncBlock,
+    SyncPhase, SyncProgress,
 };
 pub use erase::SignOut;
 pub use export::{
