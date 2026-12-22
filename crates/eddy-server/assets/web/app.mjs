@@ -4,12 +4,12 @@ import {
   sessionSignal,
   UnauthorizedError,
   applyFullTextRule,
-  cancelItemTranslation,
+  translationRun,
   convertItemToSeries,
-  epubExportUrl,
+  exportEpub,
   getAiSettings,
   getFeedsFullText,
-  getReader,
+  getPreparedReader,
   getSession,
   logoutDevice,
   pairDevice,
@@ -208,7 +208,7 @@ const state = {
   aiTrRemoveKey: false,
   aiSumRemoveKey: false,
   translatingItemId: null,
-  translationAbort: null,
+  translationRun: null,
   translationStopped: false,
   translationFlushTimer: null,
   summarizingItemId: null,
@@ -712,8 +712,8 @@ async function prefetchSingleItem(id, { pinned = false, includePdf = false, sign
   const existing = await loadReaderCache(id);
   if (signal.aborted || !sessionCurrent(generation)) return null;
   let bundle = existing?.bundle || null;
-  if (!bundle || pinned) {
-    bundle = await getReader(id, { signal });
+  if (!bundle || bundle.needs_prepare || pinned) {
+    bundle = await getPreparedReader(id, { signal });
     if (signal?.aborted) return null;
     if (!sessionCurrent(generation)) return null;
     const opts = { expectedRevision: existing?.revision ?? null };
@@ -800,8 +800,7 @@ async function runAutoPrefetch({ manual = false } = {}) {
     for (const id of candidates.slice(0, limit)) {
       if (ac.signal.aborted || state.isOffline) break;
       try {
-        await prefetchSingleItem(id, { pinned: false, includePdf: false, signal: ac.signal });
-        fetchedCount++;
+        if (await prefetchSingleItem(id, { pinned: false, includePdf: false, signal: ac.signal })) fetchedCount++;
       } catch (err) {
         if (manual && !isNetworkError(err)) throw err;
         if (err instanceof UnauthorizedError || isNetworkError(err)) break;
@@ -905,6 +904,7 @@ async function queueChange(op) {
     notifyQueueChange();
   } catch (err) {
     storageError(err);
+    return false;
   }
 }
 
@@ -2179,7 +2179,7 @@ async function openItem(id, opts = {}) {
     if (state.isOffline) {
       throw Object.assign(new Error("Offline"), { isNetworkError: true });
     }
-    bundle = await getReader(id);
+    bundle = await getPreparedReader(id);
     if (state.readerRequest !== request) return;
     const saved = await saveReaderCache(id, bundle, {
       expectedRevision: cachedRow?.revision ?? null,
@@ -2237,7 +2237,10 @@ async function openItem(id, opts = {}) {
   }
 
   if (prevId !== id) state.progressLocked = false;
-  if (!sameReaderVersion(state.reader, bundle)) state.thread = newThread();
+  if (!sameReaderVersion(state.reader, bundle)) {
+    if (state.translatingItemId) cancelActiveTranslation({ quiet: true, leave: true });
+    state.thread = newThread();
+  }
   state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
     ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
     : null;
@@ -2280,7 +2283,7 @@ async function markOpenedFeed() {
   const id = b.item.id;
   const existingRow = state.items.find((i) => i.id === id);
   if (existingRow) state.readHere.set(id, { ...existingRow, read: true });
-  await markItemState(id, "read", { silent: true });
+  await markItemState(id, "opened", { silent: true });
 }
 
 function renderActiveSelection() {
@@ -2392,17 +2395,14 @@ function cancelActiveTranslation({ quiet = false, leave = false } = {}) {
   const id = state.translatingItemId;
   clearTimeout(state.translationFlushTimer);
   state.translationFlushTimer = null;
-  if (state.translationAbort) {
-    try {
-      state.translationAbort.abort();
-    } catch (_) {}
-    state.translationAbort = null;
-  }
+  const run = state.translationRun;
+  state.translationRun = null;
+  if (leave) run?.leave();
+  else run?.stop();
   state.translatingItemId = null;
   if (id) {
     if (!leave) {
       rememberTranslation(state.readingMode);
-      cancelItemTranslation(id).catch(() => {});
     }
     if (!quiet) {
       state.translationStopped = true;
@@ -2454,9 +2454,9 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
     renderReader({ preserveScroll: true });
   }
 
-  const abort = new AbortController();
+  const run = translationRun(itemId, b.content_hash);
   state.translatingItemId = itemId;
-  state.translationAbort = abort;
+  state.translationRun = run;
   state.translationStopped = false;
   updateTranslationBar();
   $("btn-translate").classList.add("on");
@@ -2485,9 +2485,9 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
     const done = await streamItemTranslation(itemId, {
       force, automatic, acceptChange,
       focusBlockId,
-      signal: abort.signal,
+      ...run,
       onBatch(msg) {
-        if (state.translationAbort !== abort || state.activeItemId !== itemId || !state.reader) return;
+        if (state.translationRun !== run || state.activeItemId !== itemId || !sameReaderVersion(b, state.reader)) return;
         const lang = msg.target_language || targetLang;
         if (
           !state.reader.translation ||
@@ -2506,12 +2506,12 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
         scheduleRender();
       },
     });
-    if (state.translationAbort !== abort) return;
+    if (state.translationRun !== run) return;
     clearTimeout(state.translationFlushTimer);
     state.translationFlushTimer = null;
     state.translatingItemId = null;
-    state.translationAbort = null;
-    if (done && state.activeItemId === itemId && state.reader) {
+    state.translationRun = null;
+    if (done && state.activeItemId === itemId && sameReaderVersion(b, state.reader)) {
       state.reader.translation = {
         target_language: done.target_language || targetLang,
         complete: Boolean(done.complete),
@@ -2524,18 +2524,18 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
       updateTranslationBar();
     }
   } catch (err) {
-    if (state.translationAbort !== abort) return;
+    if (state.translationRun !== run) return;
     clearTimeout(state.translationFlushTimer);
     state.translationFlushTimer = null;
     state.translatingItemId = null;
-    state.translationAbort = null;
+    state.translationRun = null;
     if (err?.name === "AbortError") {
       state.translationStopped = true;
       updateTranslationBar();
       return;
     }
     state.translationStopped = true;
-    if (/provider changed/i.test(err.message)) $("translation-bar-retry").textContent = "Continue with New Model";
+    if (err.providerChanged) $("translation-bar-retry").textContent = "Continue with New Model";
     updateTranslationBar();
     handleError(err);
   }
@@ -2638,7 +2638,7 @@ async function triggerSummarize(force = false, automatic = false) {
   state.showSummary = true;
   renderSummaryPanel(state.reader);
   try {
-    const summary = await summarizeItem(itemId, force, automatic);
+    const summary = await summarizeItem(itemId, b.content_hash, force, automatic);
     if (state.activeItemId === itemId && sameReaderVersion(b, state.reader)) {
       state.reader.summary = summary;
       saveReaderCache(itemId, state.reader, { field: "summary" }).catch(storageError);
@@ -3110,7 +3110,7 @@ async function flushProgress(force = false, keepalive = false) {
     if (state.reader.resume) state.reader.resume.progression = updated.progress;
   } catch (err) {
     if (!current()) return;
-    if (isNetworkError(err)) await queueChange(op);
+    if (isNetworkError(err)) return await queueChange(op);
     else handleError(err);
   } finally {
     if (current()) state.progressWrites.delete(id);
@@ -3135,8 +3135,9 @@ function applyLocalMark(id, mark, opts = {}) {
   const apply = (item) => {
     if (!item || item.id !== id) return;
     const wasRead = Boolean(item.read);
-    if (mark === "read") {
+    if (mark === "opened" || mark === "read") {
       item.read = true;
+      if (mark === "read") item.finished = true;
       if (!wasRead && item.kind === "feed") {
         feedDelta = -1;
         feedId = item.feed_id;
@@ -3172,7 +3173,7 @@ function applyLocalMark(id, mark, opts = {}) {
       renderSidebar();
     }
   }
-  if (opts.silent && mark === "read") {
+  if (opts.silent && mark === "opened") {
     $("item-list").querySelector(`[data-item-id="${CSS.escape(id)}"]`)?.classList.add("read");
   } else if (state.searchQuery || !isCollectionSelection()) {
     renderItemList();
@@ -4062,15 +4063,7 @@ function populateAiForm(ai) {
   $("ai-sum-lang").value = s.summary_language || s.target_language || "\u7B80\u4F53\u4E2D\u6587";
   $("ai-sum-sync").checked = s.sync_summaries !== false;
 
-  const sameProvider =
-    !sum ||
-    Boolean(
-      tr &&
-        sum.protocol === tr.protocol &&
-        sum.base_url === tr.base_url &&
-        sum.model === tr.model
-    );
-  $("ai-share-provider").checked = sameProvider;
+  $("ai-share-provider").checked = ai?.share_translation_key === true;
   syncAiShareState();
 
   $("ai-tr-test-note").textContent = "";
@@ -4348,10 +4341,24 @@ async function copyText(text, successMsg = "Copied.") {
   }
 }
 
-function triggerDownload(url) {
+async function downloadEpub(id, fromReader) {
+  try {
+    const { blob, filename } = await exportEpub(id, fromReader);
+    const url = URL.createObjectURL(blob);
+    try {
+      triggerDownload(url, filename);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    }
+  } catch (err) {
+    handleError(err);
+  }
+}
+
+function triggerDownload(url, filename = "") {
   const a = document.createElement("a");
   a.href = url;
-  a.setAttribute("download", "");
+  a.setAttribute("download", filename);
   a.rel = "noopener noreferrer";
   document.body.appendChild(a);
   a.click();
@@ -5267,7 +5274,7 @@ function resolveContextMenu(target) {
       } else {
         items.push({
           label: "Export as EPUB",
-          action: () => triggerDownload(epubExportUrl(item.id, false)),
+          action: () => downloadEpub(item.id, false),
         });
       }
       if (externalUrl(item.url)) {
@@ -5332,7 +5339,7 @@ function resolveContextMenu(target) {
       } else if (entry.kind !== "media") {
         items.push({
           label: "Export as EPUB",
-          action: () => triggerDownload(epubExportUrl(entry.id, false)),
+          action: () => downloadEpub(entry.id, false),
         });
       }
       if (externalUrl(entry.url)) {
@@ -5383,7 +5390,7 @@ function resolveContextMenu(target) {
         },
         {
           label: "Export Chapter as EPUB",
-          action: () => triggerDownload(epubExportUrl(ch.id, true)),
+          action: () => downloadEpub(ch.id, true),
         },
       ],
     };
@@ -6873,6 +6880,21 @@ function wireEvents() {
 
 /* ---------- Boot ---------- */
 
+async function refreshUpdatedApp() {
+  try {
+    if (state.session) {
+      persistReadingState();
+      if (await flushProgress(true) === false) return;
+      // Wait for earlier IndexedDB writes to commit. The next shell will
+      // drain this same queue even when the server is on upgrade hold.
+      await loadOfflineQueue();
+    }
+    location.reload();
+  } catch (err) {
+    storageError(err);
+  }
+}
+
 async function boot() {
   applyPrefs();
   wireEvents();
@@ -6889,13 +6911,12 @@ async function boot() {
     onInstalled() {
       toast("Eddy installed.");
     },
+    onUpdate() {
+      $("update-banner").hidden = false;
+    },
   });
+  $("update-banner").addEventListener("click", refreshUpdatedApp);
   state.pwa.init();
-  if (navigator.serviceWorker?.controller) {
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      toast("Eddy was updated. Refresh this page to continue syncing. Offline changes are kept.", 10000);
-    });
-  }
 
   await restoreSession();
 }

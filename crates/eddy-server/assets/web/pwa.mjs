@@ -11,7 +11,7 @@ export function isStandalonePwa() {
   );
 }
 
-export function createPwaController({ onStateChange, onInstalled } = {}) {
+export function createPwaController({ onStateChange, onInstalled, onUpdate } = {}) {
   let deferredPrompt = null;
   let installed = isStandalonePwa();
   let dismissed = false;
@@ -35,6 +35,11 @@ export function createPwaController({ onStateChange, onInstalled } = {}) {
     if (typeof window === "undefined") return;
 
     if ("serviceWorker" in navigator) {
+      let controlled = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (controlled && navigator.serviceWorker.controller) onUpdate?.();
+        controlled = Boolean(navigator.serviceWorker.controller);
+      });
       navigator.serviceWorker
         .register("/sw.js", { scope: "/" })
         .then((reg) => {

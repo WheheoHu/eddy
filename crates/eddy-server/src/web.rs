@@ -24,8 +24,8 @@ use axum::{Json, Router};
 use eddy_control::dto::ItemDto;
 use eddy_control::{ControlError, Request as ControlRequest};
 use eddy_core::{
-    AiRole, AiSettings, BatchCallback, EngineError, ExportContentMode, ExportRequest, ExportScope,
-    ItemFilter, ItemQuery, MAX_CONCURRENCY, Platform, ProviderSettings, sanitize_filename,
+    AiKeyAction, AiRole, AiSettings, EngineError, ExportContentMode, ExportRequest, ExportScope,
+    ItemFilter, ItemQuery, MAX_CONCURRENCY, ProviderSettings, sanitize_filename,
 };
 use eddy_model::ids::{new_local_id, sha256_hex};
 use eddy_model::{
@@ -68,9 +68,9 @@ const MAX_LOCKOUT: Duration = Duration::from_secs(300);
 const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' https:; frame-src 'self'; object-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const MEDIA_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
-fn service_worker_script() -> &'static str {
-    static SCRIPT: OnceLock<String> = OnceLock::new();
-    SCRIPT.get_or_init(|| {
+fn shell_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
         let mut combined = Vec::new();
         for part in [
             PAGE.as_bytes(),
@@ -86,20 +86,30 @@ fn service_worker_script() -> &'static str {
             ASSET_OFFLINE.as_bytes(),
             ASSET_PWA.as_bytes(),
             ASSET_APP.as_bytes(),
+            ASSET_ICON_32,
+            ASSET_ICON_128,
+            ASSET_ICON_180,
+            ASSET_ICON_192,
+            ASSET_ICON_512,
+            ASSET_ICON_MASKABLE_512,
         ] {
             combined.extend_from_slice(part);
             combined.push(0);
         }
-        let digest = sha256_hex(&combined);
-        let version = &digest[..12];
-        SERVICE_WORKER_TEMPLATE.replace("__EDDY_SW_VERSION__", version)
+        sha256_hex(&combined)[..16].to_owned()
     })
+}
+
+fn service_worker_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| SERVICE_WORKER_TEMPLATE.replace("__EDDY_SW_VERSION__", shell_version()))
 }
 
 /// Tracks consecutive failed web pairing attempts to slow brute-force tries.
 #[derive(Default)]
 pub struct WebAuth {
     failures: Mutex<(u32, Option<Instant>)>,
+    ai_settings: Mutex<()>,
 }
 
 impl WebAuth {
@@ -254,13 +264,16 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/favicon.ico", get(favicon))
-        .route("/assets/{file}", get(asset))
+        .route("/assets/{file}", get(public_asset))
+        .route("/assets/{version}/{file}", get(shell_asset))
         .route("/api/pair", post(pair))
         .route("/api/logout", post(logout))
         .route("/api/session", get(session))
         .route("/api/refresh", post(refresh))
         .route("/api/rpc", post(rpc))
         .route("/api/reader/{id}", get(reader).post(open_reader))
+        .route("/api/reader/{id}/open", post(open_reader))
+        .route("/api/reader/{id}/prepare", post(prepare_reader))
         .route(
             "/api/ai/settings",
             get(get_ai_settings).post(save_ai_settings),
@@ -283,7 +296,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/items/{id}/progress", post(record_progress))
         .route("/api/items/{id}/file", get(item_file))
-        .route("/api/export/{id}/epub", get(export_epub))
+        .route("/api/export/{id}/epub", post(export_epub))
         .route("/api/feeds/full-text", get(feeds_full_text))
         .route("/api/feeds/{id}/full-text", post(set_feed_full_text))
         .route("/api/image", get(image))
@@ -293,6 +306,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 async fn page() -> Response {
+    static HTML: OnceLock<String> = OnceLock::new();
+    let page = HTML.get_or_init(|| PAGE.replace("__EDDY_SW_VERSION__", shell_version()));
     (
         [
             (header::CACHE_CONTROL, "no-cache"),
@@ -300,8 +315,12 @@ async fn page() -> Response {
             (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+            (
+                header::HeaderName::from_static("x-eddy-shell"),
+                shell_version(),
+            ),
         ],
-        Html(PAGE),
+        Html(page.as_str()),
     )
         .into_response()
 }
@@ -351,7 +370,22 @@ async fn favicon() -> Response {
         .into_response()
 }
 
-async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
+async fn public_asset(Path(file): Path<String>) -> Result<Response, ApiError> {
+    // Legacy unversioned imports must never receive a newer module.
+    if file.ends_with(".mjs") || file.ends_with(".css") {
+        return Err(not_found());
+    }
+    asset(file, false)
+}
+
+async fn shell_asset(Path((version, file)): Path<(String, String)>) -> Result<Response, ApiError> {
+    if version != shell_version() {
+        return Err(not_found());
+    }
+    asset(file, true)
+}
+
+fn asset(file: String, versioned: bool) -> Result<Response, ApiError> {
     let (content_type, body): (&str, &'static [u8]) = match file.as_str() {
         "web.css" => ("text/css; charset=utf-8", ASSET_CSS.as_bytes()),
         "format.mjs" => ("text/javascript; charset=utf-8", ASSET_FORMAT.as_bytes()),
@@ -386,7 +420,7 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
         "icon-maskable-512.png" => ("image/png", ASSET_ICON_MASKABLE_512),
         _ => return Err(not_found()),
     };
-    let cache = if content_type == "font/woff2" {
+    let cache = if versioned || content_type == "font/woff2" {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -404,6 +438,7 @@ async fn asset(Path(file): Path<String>) -> Result<Response, ApiError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebPairRequest {
     code: String,
     #[serde(default)]
@@ -461,6 +496,12 @@ async fn pair(
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "This request has to come from the Eddy web app.".into(),
+        ));
+    }
+    if headers.get(WEB_HEADER).is_none_or(|h| h != "4") {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Upgrade pending. Refresh Eddy before pairing this browser.".into(),
         ));
     }
     if let Err(wait) = s.web_auth.check_lockout() {
@@ -544,21 +585,34 @@ async fn rpc(
     _d: WebDevice,
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use ControlRequest::*;
     let req = match req {
-        ControlRequest::Translation { .. } | ControlRequest::Summary { .. } => {
-            return Err(ApiError::bad("Use the reader AI endpoint."));
-        }
-        ControlRequest::AddFile { .. } | ControlRequest::ExportEpub { .. } => {
-            return Err(ApiError::bad(
-                "Server file paths cannot be accessed from the web client.",
-            ));
-        }
-        ControlRequest::Search { query, limit, .. } => ControlRequest::Search {
+        Search { query, limit, .. } => Search {
             query,
             limit: limit.min(200),
             local: true,
         },
-        other => other,
+        ItemsList { .. }
+        | ItemsGet { .. }
+        | ItemsMark { .. }
+        | ItemsReadAll { .. }
+        | ItemsDelete { .. }
+        | ItemsTag { .. }
+        | AddUrl { .. }
+        | AddText { .. }
+        | FeedsList
+        | FeedsAdd { .. }
+        | FeedsRemove { .. }
+        | Folders
+        | TagsList
+        | TagsRename { .. }
+        | TagsRemove { .. }
+        | SeriesGet { .. }
+        | SeriesDetect { .. }
+        | SeriesCreate { .. }
+        | SeriesRename { .. }
+        | Collection { .. } => req,
+        _ => return Err(ApiError::bad("Command unavailable in the web reader.")),
     };
     let before = s.engine.server_cursor().unwrap_or(0);
     let value = eddy_control::execute(&s.engine, req, Arc::new(|_| {}))
@@ -572,6 +626,7 @@ async fn rpc(
 
 #[derive(Serialize)]
 struct ReaderBundle {
+    needs_prepare: bool,
     item: ItemDto,
     document: Option<Document>,
     origin: Option<String>,
@@ -632,22 +687,22 @@ struct ReaderChapterView {
     progress: f64,
 }
 
+fn needs_prepare(item: &eddy_model::Item) -> bool {
+    item.kind == eddy_model::ItemKind::Chapter
+        && item.url.is_some()
+        && item.current_version.is_none()
+}
+
 async fn load_reader_bundle(
     s: &Arc<AppState>,
     id: &str,
     device: &str,
 ) -> Result<ReaderBundle, ApiError> {
-    let before = s.engine.server_cursor().unwrap_or(0);
     let row = s
         .engine
         .item(id)
         .map_err(map_engine_error)?
         .ok_or_else(not_found)?;
-    let loaded = s.engine.document(id).await.map_err(map_engine_error)?;
-    if s.engine.server_cursor().unwrap_or(0) > before {
-        s.announce();
-    }
-    let row = s.engine.item(id).map_err(map_engine_error)?.unwrap_or(row);
     let tags = s
         .engine
         .item_tags(id)
@@ -660,17 +715,6 @@ async fn load_reader_bundle(
         tags: Some(tags),
         ..ItemDto::from(&row)
     };
-    let versions = s.store.content_versions(id).map_err(ApiError::internal)?;
-    let has_feed_version = versions.iter().any(|v| v.origin == ContentOrigin::Feed);
-    let has_extracted_version = versions
-        .iter()
-        .any(|v| v.origin == ContentOrigin::Extracted);
-    let origin = loaded
-        .as_ref()
-        .map(|l| l.version.origin.as_str().to_string());
-    let has_raw_file = loaded.as_ref().is_some_and(|l| {
-        l.version.raw_mime == PDF_MIME && s.store.has_blob(&l.version.raw_blob).unwrap_or(false)
-    });
     let resume = s
         .engine
         .resume_point(id)
@@ -702,6 +746,43 @@ async fn load_reader_bundle(
             complete: tr.complete,
             segments: tr.segments.into_iter().collect(),
         });
+    // The local cache lookups above can regenerate stale document schemas
+    // from stored raw bytes. Never ask the engine to recover missing content
+    // here: that can contact the upstream or fetch an unopened chapter.
+    let versions = s.store.content_versions(id).map_err(ApiError::internal)?;
+    let has_feed_version = versions.iter().any(|v| v.origin == ContentOrigin::Feed);
+    let has_extracted_version = versions
+        .iter()
+        .any(|v| v.origin == ContentOrigin::Extracted);
+    let current = versions
+        .iter()
+        .find(|v| Some(&v.hash) == row.item.current_version.as_ref());
+    let origin = current.map(|v| v.origin.as_str().to_owned());
+    let has_raw_file = current
+        .is_some_and(|v| v.raw_mime == PDF_MIME && s.store.has_blob(&v.raw_blob).unwrap_or(false));
+    let mut document: Option<Document> = current
+        .and_then(|v| v.doc_blob.as_deref())
+        .map(|key| s.store.get_blob(key))
+        .transpose()
+        .map_err(ApiError::internal)?
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    // Re-highlighting is local to the engine. Only use its fast path for a
+    // confirmed, decodable current-schema document with code blocks.
+    if current.is_some_and(|v| v.doc_schema == Some(eddy_core::DOC_SCHEMA_VERSION))
+        && document.as_ref().is_some_and(|d| {
+            d.blocks
+                .iter()
+                .any(|b| matches!(b.kind, eddy_model::BlockKind::Code { .. }))
+        })
+    {
+        document = s
+            .engine
+            .document(id)
+            .await
+            .map_err(map_engine_error)?
+            .map(|l| l.document);
+    }
     let series = if let Some(sid) = row.item.series_id.as_deref() {
         if let Some(info) = s.engine.series_info(sid).map_err(map_engine_error)? {
             let chapters = s
@@ -752,13 +833,14 @@ async fn load_reader_bundle(
         auto_translate,
         auto_summarize,
         item,
-        content_hash: loaded.as_ref().map(|doc| doc.version.hash.clone()),
+        needs_prepare: needs_prepare(&row.item),
+        content_hash: row.item.current_version.clone(),
         full_text_on_open: s
             .engine
             .web_full_text_on_open(id)
             .map_err(map_engine_error)?,
         full_text_failed: false,
-        document: loaded.map(|l| l.document),
+        document,
         origin,
         has_feed_version,
         has_extracted_version,
@@ -776,6 +858,40 @@ async fn reader(
     Path(id): Path<String>,
 ) -> Result<Json<ReaderBundle>, ApiError> {
     Ok(Json(load_reader_bundle(&s, &id, &_d.device_id).await?))
+}
+
+// Also announce on partial failure or if the request future is dropped.
+struct AnnounceChanges<'a>(&'a AppState, i64);
+
+impl<'a> AnnounceChanges<'a> {
+    fn new(s: &'a AppState) -> Self {
+        Self(s, s.engine.server_cursor().unwrap_or(0))
+    }
+}
+
+impl Drop for AnnounceChanges<'_> {
+    fn drop(&mut self) {
+        if self.0.engine.server_cursor().unwrap_or(0) > self.1 {
+            self.0.announce();
+        }
+    }
+}
+
+async fn prepare_reader(
+    State(s): State<Arc<AppState>>,
+    d: WebDevice,
+    Path(id): Path<String>,
+) -> Result<Json<ReaderBundle>, ApiError> {
+    let row = s
+        .engine
+        .item(&id)
+        .map_err(map_engine_error)?
+        .ok_or_else(not_found)?;
+    if needs_prepare(&row.item) {
+        let _notify = AnnounceChanges::new(&s);
+        s.engine.document(&id).await.map_err(map_engine_error)?;
+    }
+    Ok(Json(load_reader_bundle(&s, &id, &d.device_id).await?))
 }
 
 /// Only an authenticated reader visit may switch versions. Background
@@ -803,6 +919,7 @@ fn default_true() -> bool {
 
 #[derive(Serialize)]
 struct AiSettingsViewDto {
+    share_translation_key: bool,
     settings: AiSettings,
     has_translation_key: bool,
     has_summary_key: bool,
@@ -812,9 +929,17 @@ struct AiSettingsViewDto {
 }
 
 fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
-    let settings = s.engine.ai_settings().map_err(map_engine_error)?;
-    let has_translation_key = s.engine.has_ai_role_key(AiRole::Translation);
-    let has_summary_key = s.engine.has_ai_role_key(AiRole::Summary);
+    let eddy_core::AiSettingsSnapshot {
+        settings,
+        has_translation_key,
+        has_summary_key,
+    } = s.engine.ai_settings_snapshot().map_err(map_engine_error)?;
+    let share_translation_key = s
+        .store
+        .meta_get(SHARE_PREFERENCE)
+        .map_err(ApiError::internal)?
+        .as_deref()
+        == Some("true");
     let translation_configured = has_translation_key
         && settings
             .translation_provider
@@ -826,6 +951,7 @@ fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
             .as_ref()
             .is_some_and(|p| !p.base_url.trim().is_empty() && !p.model.trim().is_empty());
     Ok(AiSettingsViewDto {
+        share_translation_key,
         settings,
         has_translation_key,
         has_summary_key,
@@ -839,18 +965,44 @@ async fn get_ai_settings(
     State(s): State<Arc<AppState>>,
     _d: WebDevice,
 ) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    let _guard = s.web_auth.ai_settings.lock();
     Ok(Json(build_ai_settings_view(&s)?))
 }
 
+const SHARE_PREFERENCE: &str = "web.ai.share_translation_provider";
+
+// Keep the web boundary strict even when the shared settings model changes.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebProvider {
+    #[serde(default)]
+    protocol: eddy_core::AiProtocol,
+    base_url: String,
+    model: String,
+    max_concurrency: Option<u32>,
+}
+
+impl From<WebProvider> for ProviderSettings {
+    fn from(p: WebProvider) -> Self {
+        Self {
+            protocol: p.protocol,
+            base_url: p.base_url.trim().to_owned(),
+            model: p.model.trim().to_owned(),
+            max_concurrency: p.max_concurrency.unwrap_or(1).clamp(1, MAX_CONCURRENCY),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateAiSettingsRequest {
-    translation_provider: Option<ProviderSettings>,
+    translation_provider: Option<WebProvider>,
     target_language: String,
     #[serde(default)]
     glossary: String,
     #[serde(default = "default_true")]
     sync_translations: bool,
-    summary_provider: Option<ProviderSettings>,
+    summary_provider: Option<WebProvider>,
     #[serde(default)]
     summary_language: String,
     #[serde(default = "default_true")]
@@ -859,19 +1011,20 @@ struct UpdateAiSettingsRequest {
     summary_key: Option<String>,
     #[serde(default)]
     share_translation_key: bool,
+    #[serde(default)]
+    reuse_translation_key: bool,
+    #[serde(default)]
+    reuse_summary_key: bool,
 }
 
-fn clean_provider(p: Option<ProviderSettings>) -> Option<ProviderSettings> {
-    p.and_then(|mut cfg| {
-        cfg.base_url = cfg.base_url.trim().to_string();
-        cfg.model = cfg.model.trim().to_string();
-        if cfg.base_url.is_empty() || cfg.model.is_empty() {
-            None
-        } else {
-            cfg.max_concurrency = cfg.max_concurrency.clamp(1, MAX_CONCURRENCY);
-            Some(cfg)
-        }
-    })
+fn key_action(key: Option<String>, reuse: bool) -> Result<AiKeyAction, ApiError> {
+    match (key, reuse) {
+        (Some(_), true) => Err(ApiError::bad("Choose only one key action.")),
+        (None, true) => Ok(AiKeyAction::ReuseForNewOrigin),
+        (None, false) => Ok(AiKeyAction::Keep),
+        (Some(k), false) if k.trim().is_empty() => Ok(AiKeyAction::Clear),
+        (Some(k), false) => Ok(AiKeyAction::Set(k)),
+    }
 }
 
 async fn save_ai_settings(
@@ -879,57 +1032,55 @@ async fn save_ai_settings(
     _d: WebDevice,
     Json(req): Json<UpdateAiSettingsRequest>,
 ) -> Result<Json<AiSettingsViewDto>, ApiError> {
+    let _guard = s.web_auth.ai_settings.lock();
     let before = s.engine.server_cursor().unwrap_or(0);
     let current = s.engine.ai_settings().map_err(map_engine_error)?;
-
-    if let Some(raw_key) = req.translation_key.as_deref() {
-        let trimmed = raw_key.trim();
-        s.engine
-            .set_ai_role_key(
-                AiRole::Translation,
-                (!trimmed.is_empty()).then_some(trimmed),
-            )
-            .map_err(map_engine_error)?;
-    }
-
-    if let Some(raw_key) = req.summary_key.as_deref() {
-        let trimmed = raw_key.trim();
-        s.engine
-            .set_ai_role_key(AiRole::Summary, (!trimmed.is_empty()).then_some(trimmed))
-            .map_err(map_engine_error)?;
-    } else if req.share_translation_key {
-        let copied = s.secrets.secret_get(AiRole::Translation.secret_key());
-        s.engine
-            .set_ai_role_key(AiRole::Summary, copied.as_deref())
-            .map_err(map_engine_error)?;
-    }
-
+    let translation = key_action(req.translation_key, req.reuse_translation_key)?;
+    let summary = if req.share_translation_key {
+        if req.summary_key.is_some() || req.reuse_summary_key {
+            return Err(ApiError::bad("Choose only one summary key action."));
+        }
+        AiKeyAction::ShareTranslation
+    } else {
+        key_action(req.summary_key, req.reuse_summary_key)?
+    };
     let updated = AiSettings {
-        translation_provider: clean_provider(req.translation_provider),
+        translation_provider: req.translation_provider.map(Into::into),
         target_language: req.target_language,
         glossary: req.glossary,
         sync_translations: req.sync_translations,
         translation_daily_limit: current.translation_daily_limit,
-        summary_provider: clean_provider(req.summary_provider),
+        summary_provider: req.summary_provider.map(Into::into),
         summary_language: req.summary_language,
         sync_summaries: req.sync_summaries,
         summary_daily_limit: current.summary_daily_limit,
         rules: current.rules,
     };
     s.engine
-        .set_ai_settings(updated)
+        .commit_ai_settings(updated, translation, summary)
         .map_err(map_engine_error)?;
 
     if s.engine.server_cursor().unwrap_or(0) > before {
         s.announce();
     }
+    s.store
+        .meta_set(
+            SHARE_PREFERENCE,
+            if req.share_translation_key {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .map_err(ApiError::internal)?;
     Ok(Json(build_ai_settings_view(&s)?))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TestAiRequest {
     role: String,
-    provider: ProviderSettings,
+    provider: WebProvider,
     key: Option<String>,
     language: String,
     #[serde(default)]
@@ -949,37 +1100,29 @@ async fn test_ai(
     _d: WebDevice,
     Json(req): Json<TestAiRequest>,
 ) -> Result<Json<TestAiResponse>, ApiError> {
-    let mut provider = req.provider;
-    provider.base_url = provider.base_url.trim().to_string();
-    provider.model = provider.model.trim().to_string();
-    provider.max_concurrency = provider.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    let provider = ProviderSettings::from(req.provider);
     if provider.base_url.is_empty() || provider.model.is_empty() {
         return Err(ApiError::bad(
             "Enter both API URL and model before testing.",
         ));
     }
-    let key = req
-        .key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            (req.role == "summary" && req.share_translation_key)
-                .then(|| s.secrets.secret_get(AiRole::Translation.secret_key()))
-                .flatten()
-        });
-    let res = if req.role == "summary" {
-        s.engine
-            .test_summary_provider(provider, key.as_deref(), &req.language)
-            .await
-            .map_err(map_engine_error)?
-    } else {
-        s.engine
-            .test_translation_provider(provider, key.as_deref(), &req.language)
-            .await
-            .map_err(map_engine_error)?
+    let role = match req.role.as_str() {
+        "summary" => AiRole::Summary,
+        "translation" => AiRole::Translation,
+        _ => return Err(ApiError::bad("Unknown AI role.")),
     };
+    let key = req.key.filter(|k| !k.trim().is_empty());
+    let res = s
+        .engine
+        .test_provider_connection(
+            role,
+            provider,
+            key.as_deref(),
+            &req.language,
+            req.share_translation_key,
+        )
+        .await
+        .map_err(map_engine_error)?;
     Ok(Json(TestAiResponse {
         total: res.total,
         passed: res.passed,
@@ -988,8 +1131,36 @@ async fn test_ai(
     }))
 }
 
+fn web_ai_plan(
+    s: &AppState,
+    id: &str,
+    summary: bool,
+    content_hash: &str,
+    request_id: &str,
+) -> Result<eddy_core::AiPlan, ApiError> {
+    if request_id.is_empty()
+        || request_id.len() > 128
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ApiError::bad("Invalid AI request ID."));
+    }
+    let plan = s.engine.ai_plan(id, summary).map_err(map_engine_error)?;
+    if plan.hash != content_hash {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Article version changed. Reopen the article and try again.".into(),
+        ));
+    }
+    Ok(plan)
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TranslateItemRequest {
+    content_hash: String,
+    request_id: String,
     #[serde(default)]
     automatic: bool,
     #[serde(default)]
@@ -1001,10 +1172,11 @@ struct TranslateItemRequest {
 
 async fn translate_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
     Json(req): Json<TranslateItemRequest>,
 ) -> Result<Response, ApiError> {
+    let plan = web_ai_plan(&s, &id, false, &req.content_hash, &req.request_id)?;
     if let Some(bid) = req
         .focus_block_id
         .as_deref()
@@ -1012,53 +1184,34 @@ async fn translate_item(
     {
         s.engine.set_translation_focus(&id, bid);
     }
-    let target_lang = s
-        .engine
-        .ai_settings()
-        .map(|a| a.target_language)
-        .unwrap_or_else(|_| "English".into());
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-    let state = Arc::clone(&s);
-    let plan = s.engine.ai_plan(&id, false).map_err(map_engine_error)?;
     let mut task = crate::reader_ai::request(&plan, req.force, req.accept_change);
     task.automatic = req.automatic;
+    // Register before returning headers so a stop cannot overtake Start.
+    let mut job = crate::reader_ai::start_web(&s, &d.device_id, &req.request_id, task)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
-        let before = state.engine.server_cursor().unwrap_or(0);
-        let batch_tx = tx.clone();
-        let batch_lang = target_lang.clone();
-        let cb: BatchCallback = Arc::new(move |segments| {
-            let line = serde_json::json!({
-                "type": "batch",
-                "target_language": &batch_lang,
-                "segments": segments,
-            })
-            .to_string()
-                + "\n";
-            let _ = batch_tx.send(Ok(Bytes::from(line)));
-        });
-        match crate::reader_ai::web(&state, &_d.device_id, task, Some(cb)).await {
-            Ok(res) => {
-                if state.engine.server_cursor().unwrap_or(0) > before {
-                    state.announce();
-                }
-                let line = serde_json::json!({
-                    "type": "done",
-                    "target_language": target_lang,
-                    "complete": res.complete,
-                    "segments": res.segments,
+        loop {
+            let reply = tokio::select! {
+                _ = tx.closed() => break,
+                reply = job.next() => reply,
+            };
+            let frame = if let Some(error) = reply.error {
+                serde_json::json!({"type":"error", "error":error, "provider_changed":reply.provider_changed})
+            } else if reply.finished {
+                serde_json::json!({
+                    "type":"done", "target_language":plan.language,
+                    "complete":reply.complete, "segments":reply.segments,
                 })
-                .to_string()
-                    + "\n";
-                let _ = tx.send(Ok(Bytes::from(line)));
-            }
-            Err(e) => {
-                let line = serde_json::json!({
-                    "type": "error",
-                    "error": e.1,
+            } else if reply.segments.is_empty() {
+                serde_json::json!({"type":"start"})
+            } else {
+                serde_json::json!({
+                    "type":"batch", "target_language":plan.language, "segments":reply.segments,
                 })
-                .to_string()
-                    + "\n";
-                let _ = tx.send(Ok(Bytes::from(line)));
+            };
+            let line = Bytes::from(frame.to_string() + "\n");
+            if tx.send(Ok(line)).await.is_err() || reply.finished {
+                break;
             }
         }
     });
@@ -1072,6 +1225,11 @@ async fn translate_item(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
             ),
+            // Do not let middleware buffer the initial frame or small deltas.
+            (
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            ),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -1083,17 +1241,29 @@ async fn translate_item(
         .into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelTranslationRequest {
+    content_hash: String,
+    request_id: String,
+}
+
 async fn cancel_translate_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
+    Json(req): Json<CancelTranslationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::reader_ai::stop_web(&s, &id, &_d.device_id);
+    let plan = web_ai_plan(&s, &id, false, &req.content_hash, &req.request_id)?;
+    crate::reader_ai::stop_web(&s, &plan, &d.device_id, &req.request_id);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SummarizeItemRequest {
+    content_hash: String,
+    request_id: String,
     #[serde(default)]
     automatic: bool,
     #[serde(default)]
@@ -1102,18 +1272,23 @@ struct SummarizeItemRequest {
 
 async fn summarize_item(
     State(s): State<Arc<AppState>>,
-    _d: WebDevice,
+    d: WebDevice,
     Path(id): Path<String>,
     Json(req): Json<SummarizeItemRequest>,
 ) -> Result<Json<SummaryView>, ApiError> {
-    let before = s.engine.server_cursor().unwrap_or(0);
-    let plan = s.engine.ai_plan(&id, true).map_err(map_engine_error)?;
+    let plan = web_ai_plan(&s, &id, true, &req.content_hash, &req.request_id)?;
     let mut task = crate::reader_ai::request(&plan, req.force, false);
     task.automatic = req.automatic;
-    let reply = crate::reader_ai::web(&s, &_d.device_id, task, None).await?;
-    if s.engine.server_cursor().unwrap_or(0) > before {
-        s.announce()
-    }
+    let mut job = crate::reader_ai::start_web(&s, &d.device_id, &req.request_id, task)?;
+    let reply = loop {
+        let reply = job.next().await;
+        if let Some(error) = reply.error {
+            return Err(ApiError::bad(error));
+        }
+        if reply.finished {
+            break reply;
+        }
+    };
     let result: eddy_core::Summary =
         serde_json::from_value(reply.summary.ok_or_else(not_found)?).map_err(ApiError::internal)?;
     Ok(Json(SummaryView {
@@ -1123,6 +1298,7 @@ async fn summarize_item(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FullTextRequest {
     on: bool,
 }
@@ -1151,6 +1327,7 @@ struct FeedFullTextView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetFeedFullTextRequest {
     mode: Option<String>,
 }
@@ -1214,6 +1391,7 @@ async fn set_feed_full_text(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CodeLanguageRequest {
     block_id: String,
     language: Option<String>,
@@ -1232,6 +1410,7 @@ async fn set_item_code_language(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConvertSeriesRequest {
     #[serde(default)]
     confirm: bool,
@@ -1314,9 +1493,12 @@ async fn convert_item_to_series(
 }
 
 #[derive(Deserialize)]
-struct ExportQuery {
+#[serde(deny_unknown_fields)]
+struct WebExportRequest {
     #[serde(default)]
     from_reader: bool,
+    mode: Option<String>,
+    include_summary: Option<bool>,
 }
 
 fn rfc5987_encode(s: &str) -> String {
@@ -1331,12 +1513,35 @@ fn rfc5987_encode(s: &str) -> String {
     out
 }
 
+// Core writes through its own temporary file and atomically replaces this
+// reserved destination. Guard the path, not the original file descriptor.
+struct WebExportFile(std::path::PathBuf);
+
+impl WebExportFile {
+    fn new() -> Result<Self, ApiError> {
+        let path = std::env::temp_dir().join(format!("eddy-web-export-{}.epub", new_local_id()));
+        std::fs::File::create_new(&path).map_err(ApiError::internal)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WebExportFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn export_epub(
     State(s): State<Arc<AppState>>,
     _d: WebDevice,
     Path(id): Path<String>,
-    Query(q): Query<ExportQuery>,
+    Json(q): Json<WebExportRequest>,
 ) -> Result<Response, ApiError> {
+    if q.mode.as_deref().is_some_and(|m| m != "original") || q.include_summary.unwrap_or(false) {
+        return Err(ApiError::bad(
+            "Only original text without summaries can be exported.",
+        ));
+    }
     let opts = s
         .engine
         .export_options(&id, q.from_reader)
@@ -1352,32 +1557,27 @@ async fn export_epub(
     } else {
         (ExportScope::Whole, opts.whole_filename)
     };
-    let tmp_path = std::env::temp_dir().join(format!("eddy-web-export-{}.epub", new_local_id()));
-    let export_res = s
-        .engine
+    let _notify = AnnounceChanges::new(&s);
+    let tmp = WebExportFile::new()?;
+    s.engine
         .export_epub(
             ExportRequest {
                 job_id: new_local_id(),
                 target_id: id,
-                destination_path: tmp_path.to_string_lossy().into_owned(),
+                destination_path: tmp
+                    .0
+                    .to_str()
+                    .ok_or_else(|| ApiError::bad("Invalid temporary path."))?
+                    .to_owned(),
                 scope,
                 mode: ExportContentMode::Original,
                 include_summary: false,
             },
             None,
         )
-        .await;
-    let bytes = match export_res {
-        Ok(()) => {
-            let read_res = std::fs::read(&tmp_path).map_err(ApiError::internal);
-            let _ = std::fs::remove_file(&tmp_path);
-            read_res?
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(map_engine_error(e));
-        }
-    };
+        .await
+        .map_err(map_engine_error)?;
+    let bytes = std::fs::read(&tmp.0).map_err(ApiError::internal)?;
     let mut filename = sanitize_filename(&stem);
     if !filename.to_lowercase().ends_with(".epub") {
         filename.push_str(".epub");
@@ -1413,7 +1613,15 @@ async fn export_epub(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProgressRequest {
+    content_hash: Option<String>,
+    // Client-side resume hints travel with queued operations. The engine
+    // derives the authoritative position and clock from its own document.
+    #[serde(rename = "client_timestamp")]
+    _client_timestamp: Option<i64>,
+    #[serde(rename = "progression")]
+    _progression: Option<f64>,
     block_id: Option<String>,
     #[serde(default)]
     offset: u32,
@@ -1440,12 +1648,26 @@ async fn record_progress(
 ) -> Result<Json<ProgressResponse>, ApiError> {
     let before = s.engine.server_cursor().unwrap_or(0);
     if let (Some(page), Some(page_count)) = (req.page, req.page_count) {
-        s.engine
-            .record_page_progress(&id, page, page_count, req.force)
-            .map_err(map_engine_error)?;
+        let row = s
+            .engine
+            .item(&id)
+            .map_err(map_engine_error)?
+            .ok_or_else(not_found)?;
+        if req.content_hash.is_none() || req.content_hash == row.item.current_version {
+            s.engine
+                .record_page_progress(&id, page, page_count, req.force)
+                .map_err(map_engine_error)?;
+        }
     } else if let Some(block_id) = req.block_id.as_deref() {
         s.engine
-            .record_progress(&id, block_id, req.offset, req.at_end, req.force)
+            .record_progress_for_version(
+                &id,
+                req.content_hash.as_deref(),
+                block_id,
+                req.offset,
+                req.at_end,
+                req.force,
+            )
             .map_err(map_engine_error)?;
     } else {
         return Err(ApiError::bad("Provide block_id or page/page_count."));

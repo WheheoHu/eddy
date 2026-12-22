@@ -87,9 +87,18 @@ export function getReader(id, options = {}) {
   return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
-// Only an explicit visit may apply a rule. Offline cache fills use getReader.
+// Cache only the prepared document. An upgrade hold must propagate to the
+// caller instead of saving or counting the URL placeholder.
+export async function getPreparedReader(id, options = {}) {
+  const snapshot = await getReader(id, options);
+  if (!snapshot.needs_prepare) return snapshot;
+  const bundle = await request("POST", "reader/" + encodeURIComponent(id) + "/prepare", undefined, options);
+  if (bundle.needs_prepare || !bundle.document) throw new Error("Chapter is not available yet.");
+  return bundle;
+}
+
 export function applyFullTextRule(id) {
-  return request("POST", "reader/" + encodeURIComponent(id));
+  return request("POST", "reader/" + encodeURIComponent(id) + "/open");
 }
 
 export function setFullText(id, on) {
@@ -122,13 +131,22 @@ export function convertItemToSeries(id, { confirm = false, title = null } = {}) 
   );
 }
 
-export function epubExportUrl(id, fromReader = false) {
-  return (
-    "/api/export/" +
-    encodeURIComponent(id) +
-    "/epub" +
-    (fromReader ? "?from_reader=true" : "")
-  );
+export async function exportEpub(id, fromReader = false) {
+  const signal = sessionSignal();
+  const response = await fetch("/api/export/" + encodeURIComponent(id) + "/epub", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "x-eddy-web": "4", "content-type": "application/json" },
+    body: JSON.stringify({ from_reader: fromReader, mode: "original", include_summary: false }),
+    signal,
+  });
+  await checkHttp(response);
+  const disposition = response.headers.get("content-disposition") || "";
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const filename = encoded ? decodeURIComponent(encoded) : "export.epub";
+  const blob = await response.blob();
+  signal.throwIfAborted();
+  return { blob, filename };
 }
 
 export function getAiSettings() {
@@ -143,22 +161,47 @@ export function testAiProvider(payload) {
   return request("POST", "ai/test", payload);
 }
 
-export function summarizeItem(id, force = false, automatic = false) {
+function aiRequest(contentHash) {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const request_id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return { content_hash: contentHash, request_id };
+}
+
+export function summarizeItem(id, contentHash, force = false, automatic = false) {
   return request("POST", "items/" + encodeURIComponent(id) + "/summarize", {
-    force: Boolean(force), automatic,
+    ...aiRequest(contentHash), force: Boolean(force), automatic,
   });
 }
 
-export function cancelItemTranslation(id) {
-  return request(
-    "POST",
-    "items/" + encodeURIComponent(id) + "/translate/cancel"
-  );
+// Stop may be clicked before response headers arrive. Wait until Start is
+// registered, then send Stop before dropping the participating stream.
+export function translationRun(id, contentHash) {
+  const identity = aiRequest(contentHash);
+  const controller = new AbortController();
+  let registered = false;
+  let stopping = false;
+  function cancel() {
+    request("POST", "items/" + encodeURIComponent(id) + "/translate/cancel", identity)
+      .catch(() => {}).finally(() => controller.abort());
+  }
+  return {
+    identity, signal: controller.signal,
+    onStarted() {
+      registered = true;
+      if (stopping) cancel();
+    },
+    stop() {
+      if (stopping) return;
+      stopping = true;
+      if (registered) cancel();
+    },
+    leave() { controller.abort(); },
+  };
 }
 
 export async function streamItemTranslation(
   id,
-  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, onBatch } = {}
+  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, identity, onStarted, onBatch } = {}
 ) {
   const res = await fetch(
     "/api/items/" + encodeURIComponent(id) + "/translate",
@@ -170,6 +213,7 @@ export async function streamItemTranslation(
         "content-type": "application/json",
       },
       body: JSON.stringify({
+        ...identity,
         force: Boolean(force),
         automatic,
         accept_change: acceptChange,
@@ -179,6 +223,7 @@ export async function streamItemTranslation(
     }
   );
   await checkHttp(res);
+  onStarted?.();
 
   let doneFrame = null;
   const handleLine = (line) => {
@@ -190,7 +235,7 @@ export async function streamItemTranslation(
     } else if (msg.type === "done") {
       doneFrame = msg;
     } else if (msg.type === "error") {
-      throw new Error(msg.error || "Translation failed.");
+      throw Object.assign(new Error(msg.error || "Translation failed."), { providerChanged: msg.provider_changed === true });
     }
   };
 

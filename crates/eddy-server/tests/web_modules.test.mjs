@@ -1205,6 +1205,31 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await assert.rejects(streamItemTranslation("a"), { message: "bad batch" });
   });
 
+  test("Web AI sends the displayed version and scopes even a pre-header stop to the same request", async t => {
+    const { translationRun, summarizeItem } = await import("../assets/web/api.mjs");
+    const response = deferred();
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      calls.push([url, JSON.parse(options.body)]);
+      if (url.endsWith("/translate")) return response.promise;
+      return Response.json({});
+    });
+    const run = translationRun("article", "edition");
+    const stream = streamItemTranslation("article", run);
+    run.stop();
+    assert.equal(calls.length, 1);
+    response.resolve(new Response('{"type":"error","provider_changed":true,"error":"new model"}\n'));
+    await assert.rejects(stream, { providerChanged: true });
+    assert.equal(calls[0][1].content_hash, "edition");
+    assert(calls[0][1].request_id);
+    assert.deepEqual(calls[1], ["/api/items/article/translate/cancel", {
+      content_hash: "edition", request_id: calls[0][1].request_id,
+    }]);
+    await summarizeItem("article", "edition");
+    assert.equal(calls[2][1].content_hash, "edition");
+    assert.notEqual(calls[0][1].request_id, calls[2][1].request_id);
+  });
+
   test("first websocket frame catches writes after the initial session cursor", () => {
     globalThis.location = { protocol: "https:", host: "example.org" };
     globalThis.WebSocket = class {
@@ -1242,7 +1267,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed, refreshUpdatedApp };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1265,6 +1290,19 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const session = { device_id: "browser", server_id: "server" };
   const { state } = app;
 
+  test("matching AI endpoints never imply sharing keys or concurrency", () => {
+    const provider = { protocol: "open_ai", base_url: "https://example.org", model: "model" };
+    const settings = {
+      translation_provider: { ...provider, max_concurrency: 2 },
+      summary_provider: { ...provider, max_concurrency: 5 },
+    };
+    for (const share of [undefined, true, false]) {
+      app.populateAiForm({ settings, share_translation_key: share });
+      assert.equal(element("ai-share-provider").checked, share === true);
+      assert.equal(element("ai-sum-conc").value, "5");
+    }
+  });
+
   async function mediaFixture(t) {
     const previous = globalThis.location;
     const saved = new Set();
@@ -1281,6 +1319,96 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await offline.saveSessionCache(session);
     return { saved, cache };
   }
+
+  test("a controlled tab offers refresh and preserves queued work through reload", async t => {
+    const { createPwaController } = await import("../assets/web/pwa.mjs");
+    let changed;
+    let updates = 0;
+    let reloads = 0;
+    const previous = globalThis.location;
+    globalThis.window = { addEventListener() {} };
+    globalThis.location = { reload() { reloads++; } };
+    nav.serviceWorker = {
+      controller: null, register: async () => ({ update: async () => {} }),
+      addEventListener(type, callback) { if (type === "controllerchange") changed = callback; },
+    };
+    t.after(() => {
+      delete nav.serviceWorker;
+      delete globalThis.window;
+      globalThis.location = previous;
+      state.session = null;
+    });
+    createPwaController({ onUpdate: () => updates++ }).init();
+    nav.serviceWorker.controller = {};
+    changed();
+    assert.equal(updates, 0);
+    state.session = session;
+    await offline.enqueueOfflineOp(mark("pending"));
+    changed();
+    assert.equal(updates, 1);
+    assert.equal(reloads, 0);
+    await app.refreshUpdatedApp();
+    assert.equal(reloads, 1);
+    assert.equal((await offline.loadOfflineQueue())[0].itemId, "pending");
+    await offline.flushOfflineQueue(() => {});
+  });
+
+  test("opening a subscription offline preserves progress and replays opened", async t => {
+    const previous = globalThis.CSS;
+    globalThis.CSS = { escape: id => id };
+    t.after(() => { globalThis.CSS = previous; state.isOffline = false; state.pendingOpsCount = 0; });
+    state.reader = bundle("feed");
+    state.reader.document.blocks = [{}];
+    Object.assign(state.reader.item, { kind: "feed", read: false, finished: false });
+    state.isOffline = true;
+    await app.markOpenedFeed();
+    const [op] = await offline.loadOfflineQueue();
+    assert.equal(op.mark, "opened");
+    const opened = applyOpToBundle(bundle("feed"), op);
+    assert.equal(opened.item.read, true);
+    assert.equal(opened.item.progress, 0.5);
+    assert.equal(state.reader.item.finished, false);
+    assert.equal(applyOpToItem(opened.item, mark("feed", "read")).finished, true);
+    assert.deepEqual(coalesceQueueOp([mark("feed", "unread")], op).map(m => m.mark), ["unread", "opened"]);
+    const replay = [];
+    await offline.flushOfflineQueue(change => replay.push(change.mark));
+    assert.deepEqual(replay, ["opened"]);
+  });
+
+  test("prefetch prepares only missing chapters and never pins an upgrade placeholder", async t => {
+    const calls = [];
+    let blocked = true;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      calls.push([url, options.method]);
+      if (url.endsWith("/prepare")) {
+        assert.equal(options.headers["x-eddy-web"], "4");
+        if (blocked) return Response.json({}, { status: 503 });
+        return Response.json(bundle("chapter"));
+      }
+      return Response.json({ needs_prepare: true, document: null });
+    });
+    await assert.rejects(app.prefetchSingleItem("chapter", { pinned: true }), { httpStatus: 503 });
+    assert(!state.cachedReaderIds.has("chapter"));
+    assert(!(await offline.loadReaderCache("chapter")));
+    blocked = false;
+    await app.prefetchSingleItem("chapter", { pinned: true });
+    assert(state.pinnedReaderIds.has("chapter"));
+    assert.deepEqual(calls.slice(2), [["/api/reader/chapter", "GET"], ["/api/reader/chapter/prepare", "POST"]]);
+  });
+
+  test("EPUB export posts original mode and returns the named Blob", async t => {
+    const { exportEpub } = await import("../assets/web/api.mjs");
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      assert.equal(url, "/api/export/chapter/epub");
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["x-eddy-web"], "4");
+      assert.deepEqual(JSON.parse(options.body), { from_reader: true, mode: "original", include_summary: false });
+      return new Response("PK", { headers: { "content-disposition": "attachment; filename*=UTF-8''book%201.epub" } });
+    });
+    const { blob, filename } = await exportEpub("chapter", true);
+    assert.equal(filename, "book 1.epub");
+    assert.equal(await blob.text(), "PK");
+  });
 
   test("pinning repeated images saves one copy and still reports missing images", async t => {
     const { saved } = await mediaFixture(t);
@@ -1480,6 +1608,34 @@ if (typeof process !== "undefined" && process.versions?.node) {
     events.message({ data: { type: "CLEAR_PRIVATE_CACHE" }, waitUntil(p) { cleared = p; } });
     await cleared;
     assert.deepEqual([...names], ["eddy-shell-test", "other"]);
+  });
+
+  test("an SW takeover cannot substitute the wrong shell or mix modules", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const events = {};
+    let skipped = false, installed, assets;
+    const sw = {
+      self: {
+        location: { origin: "https://example.org" },
+        addEventListener: (key, fn) => { events[key] = fn; },
+        skipWaiting: () => { skipped = true; },
+      },
+      caches: { open: async () => ({
+        addAll: async requests => { assets = requests.map(r => r.url); },
+        match: async () => new Response("old", { headers: { "x-eddy-shell": "v3" } }),
+      }) },
+      Request: class { constructor(url) { this.url = url; } }, URL,
+    };
+    const script = (await readFile(new URL("sw.js", web), "utf8")).replaceAll("__EDDY_SW_VERSION__", "v4");
+    runInNewContext(script, sw);
+    events.install({ waitUntil(p) { installed = p; } });
+    await assert.rejects(installed, /updated during installation/);
+    assert(!skipped);
+    assert(assets.includes("/assets/v4/app.mjs"));
+    for (const path of assets.filter(path => path.endsWith(".mjs"))) assert(path.startsWith("/assets/v4/"));
+    for (const path of ["/assets/v3/app.mjs", "/assets/app.mjs"]) {
+      events.fetch({ request: new Request("https://example.org" + path), respondWith() { assert.fail("wrong shell"); } });
+    }
   });
 
   test("failed shell install cannot skip waiting, and trimming skips pinned PDF and images", async () => {

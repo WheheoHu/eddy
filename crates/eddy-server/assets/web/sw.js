@@ -13,22 +13,22 @@ const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/favicon.ico",
-  "/assets/web.css",
-  "/assets/format.mjs",
-  "/assets/math.mjs",
-  "/assets/doc-render.mjs",
-  "/assets/layout.mjs",
-  "/assets/reading.mjs",
-  "/assets/api.mjs",
-  "/assets/offline.mjs",
-  "/assets/pwa.mjs",
-  "/assets/app.mjs",
-  "/assets/icon-32.png",
-  "/assets/icon-128.png",
-  "/assets/icon-180.png",
-  "/assets/icon-192.png",
-  "/assets/icon-512.png",
-  "/assets/icon-maskable-512.png",
+  "/assets/__EDDY_SW_VERSION__/web.css",
+  "/assets/__EDDY_SW_VERSION__/format.mjs",
+  "/assets/__EDDY_SW_VERSION__/math.mjs",
+  "/assets/__EDDY_SW_VERSION__/doc-render.mjs",
+  "/assets/__EDDY_SW_VERSION__/layout.mjs",
+  "/assets/__EDDY_SW_VERSION__/reading.mjs",
+  "/assets/__EDDY_SW_VERSION__/api.mjs",
+  "/assets/__EDDY_SW_VERSION__/offline.mjs",
+  "/assets/__EDDY_SW_VERSION__/pwa.mjs",
+  "/assets/__EDDY_SW_VERSION__/app.mjs",
+  "/assets/__EDDY_SW_VERSION__/icon-32.png",
+  "/assets/__EDDY_SW_VERSION__/icon-128.png",
+  "/assets/__EDDY_SW_VERSION__/icon-180.png",
+  "/assets/__EDDY_SW_VERSION__/icon-192.png",
+  "/assets/__EDDY_SW_VERSION__/icon-512.png",
+  "/assets/__EDDY_SW_VERSION__/icon-maskable-512.png",
 ];
 
 function isMediaPath(pathname) {
@@ -98,6 +98,10 @@ self.addEventListener("install", (event) => {
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
       await cache.addAll(SHELL_URLS.map(url => new Request(url, { cache: "reload" })));
+      const page = await cache.match("/");
+      if (page?.headers.get("x-eddy-shell") !== SW_VERSION) {
+        throw new Error("Eddy was updated during installation. Retry the update.");
+      }
       await self.skipWaiting();
     })()
   );
@@ -159,13 +163,10 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         const cache = await caches.open(SHELL_CACHE);
         try {
-          const fresh = await fetch(request);
-          if (fresh && fresh.ok) {
-            cache.put("/", fresh.clone()).catch(() => {});
-          }
-          return fresh;
+          // Never replace this shell's offline HTML with a different build.
+          return await fetch(request);
         } catch (_) {
-          const cached = (await cache.match("/")) || (await caches.match("/"));
+          const cached = await cache.match("/");
           if (cached) return cached;
           return new Response("Eddy is offline and the app shell is not cached yet.", {
             status: 503,
@@ -179,14 +180,17 @@ self.addEventListener("fetch", (event) => {
 
   // Static app shell assets: cache-first (invalidated by SW_VERSION).
   if (isShellAssetPath(pathname)) {
+    // A still-controlling previous worker must pass new paths through.
+    if (pathname.startsWith("/assets/") && !SHELL_URLS.includes(pathname) &&
+        !pathname.endsWith(".woff2")) return;
     event.respondWith(
       (async () => {
         const cache = await caches.open(SHELL_CACHE);
-        const cached = await cache.match(url.pathname);
+        const cached = await cache.match(request);
         if (cached) return cached;
         const fresh = await fetch(request);
         if (fresh && fresh.ok) {
-          cache.put(url.pathname, fresh.clone()).catch(() => {});
+          cache.put(request, fresh.clone()).catch(() => {});
         }
         return fresh;
       })()
