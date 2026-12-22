@@ -208,6 +208,20 @@ impl Store {
         })
     }
 
+    /// One SQLite statement arbitrates the final unit even across connections.
+    pub fn reserve_ai_usage(&self, day: &str, limit: u32) -> Result<bool> {
+        if limit == 0 {
+            return Ok(false);
+        }
+        self.with(|c| {
+            Ok(c.execute(
+                "INSERT INTO ai_usage(day,count) VALUES(?,1)
+                 ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count < ?",
+                params![day, limit],
+            )? == 1)
+        })
+    }
+
     pub fn add_ai_usage(&self, day: &str, n: u32) -> Result<()> {
         self.with(|c| {
             c.execute(

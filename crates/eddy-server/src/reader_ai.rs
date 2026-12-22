@@ -2,7 +2,7 @@
 //! read only by participating devices. Completed artifacts live in the store.
 use super::{ApiError, AppState, Device};
 use axum::{Json, extract::State};
-use eddy_core::{AiPlan, BatchCallback, RunOptions};
+use eddy_core::{AiPlan, BatchCallback, RunOptions, TranslationRun};
 use eddy_sync::{AiAction, AiReply, AiRequest};
 use parking_lot::Mutex;
 use std::{
@@ -14,14 +14,72 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Jobs(Mutex<HashMap<String, Job>>);
 
+const CLAIM_TTL: Duration = Duration::from_secs(90);
+const FINISHED_TTL: Duration = Duration::from_secs(120);
+
 struct Job {
     item: String,
-    started: Instant,
+    last_heartbeat: Instant,
+    finished: Option<Instant>,
+    summary: bool,
+    sync: bool,
+    cancelling: bool,
+    run: TranslationRun,
     readers: HashSet<String>,
     reservation: Option<tokio::sync::OwnedMutexGuard<()>>,
     remainder: bool,
     local: bool,
     reply: AiReply,
+}
+
+impl Job {
+    fn expired(&self) -> bool {
+        match self.finished {
+            Some(at) => at.elapsed() >= FINISHED_TTL,
+            None => self.local && self.last_heartbeat.elapsed() >= CLAIM_TTL,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.reservation = None;
+        self.cancelling = false;
+        self.finished = Some(Instant::now());
+        self.reply.finished = true;
+    }
+
+    fn stop(&mut self, device: &str) {
+        if !self.local
+            && !self.summary
+            && !self.reply.finished
+            && self.readers.remove(device)
+            && self.readers.is_empty()
+        {
+            self.cancelling = true;
+            self.run.cancel();
+        }
+    }
+}
+
+// Release abandoned reservations even if the next model request comes
+// from server ingestion rather than a paired reader.
+async fn expire_claim(state: std::sync::Weak<AppState>, key: String, generation: String) {
+    let mut delay = CLAIM_TTL;
+    loop {
+        tokio::time::sleep(delay).await;
+        let Some(s) = state.upgrade() else { return };
+        let mut jobs = s.jobs.0.lock();
+        let Some(job) = jobs
+            .get(&key)
+            .filter(|j| j.reply.job == generation && !j.reply.finished)
+        else {
+            return;
+        };
+        delay = CLAIM_TTL.saturating_sub(job.last_heartbeat.elapsed());
+        if delay.is_zero() {
+            jobs.remove(&key);
+            return;
+        }
+    }
 }
 
 pub(crate) async fn endpoint(
@@ -103,34 +161,49 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
         AiAction::Poll | AiAction::Stop | AiAction::Release
     ) {
         let mut jobs = s.jobs.0.lock();
-        let Some(job) = jobs.get_mut(key).filter(|j| {
-            j.item == req.item_id && j.reply.job == req.job && j.readers.contains(device)
-        }) else {
+        if jobs.get(key).is_some_and(Job::expired) {
+            jobs.remove(key);
+        }
+        let released = || AiReply {
+            finished: true,
+            ..Default::default()
+        };
+        let Some(job) = jobs.get_mut(key).filter(|j| j.reply.job == req.job) else {
+            // An old release must never remove a replacement generation.
+            if req.action == AiAction::Release {
+                return Ok(released());
+            }
             return Ok(fail(
                 "The previous task is no longer available. Check the cached result before retrying.",
             ));
         };
+        if job.item != req.item_id || job.summary != req.summary || !job.readers.contains(device) {
+            return Ok(fail("Not a participant in this task."));
+        }
         if job.local {
-            if req.action != AiAction::Release {
-                return Ok(fail("Local task"));
+            match req.action {
+                AiAction::Poll if !job.reply.finished => {
+                    job.last_heartbeat = Instant::now();
+                    return Ok(job.reply.clone());
+                }
+                AiAction::Release => {
+                    if !job.reply.finished {
+                        if req.revision == 0 {
+                            jobs.remove(key);
+                        } else {
+                            job.finish();
+                        }
+                    }
+                    return Ok(released());
+                }
+                _ => return Ok(fail("Local claim unavailable.")),
             }
-            if req.revision == 0 {
-                jobs.remove(key);
-            } else {
-                job.reservation = None;
-                job.reply.finished = true;
-                job.started = Instant::now();
-            }
-            return Ok(AiReply {
-                finished: true,
-                ..Default::default()
-            });
+        }
+        if req.action == AiAction::Release || (req.action == AiAction::Stop && job.summary) {
+            return Ok(fail("Invalid action for this task."));
         }
         if req.action == AiAction::Stop && !job.reply.finished {
-            job.readers.remove(device);
-            if job.readers.is_empty() {
-                s.engine.cancel_translation(&req.item_id);
-            }
+            job.stop(device);
             let mut current = job.reply.clone();
             current.finished = true;
             return Ok(current);
@@ -161,22 +234,28 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
         ..Default::default()
     };
     let mut jobs = s.jobs.0.lock();
-    jobs.retain(|_, job| {
-        job.started.elapsed() < Duration::from_secs(if job.reply.finished { 120 } else { 3600 })
-    });
+    jobs.retain(|_, job| !job.expired());
     let active = jobs.get_mut(key).filter(|j| !j.reply.finished);
-    if req.automatic
-        && (cached || p.partial || active.is_some() && !p.sync)
-        && !permitted(s, device, &p)
-    {
+    if active.as_ref().is_some_and(|j| j.cancelling) {
+        return Ok(AiReply {
+            matched: true,
+            ..fail("Translation is stopping. Retry after it finishes.")
+        });
+    }
+    let private_job = active
+        .as_ref()
+        .is_some_and(|j| !j.sync && !j.readers.contains(device));
+    if req.automatic && (private_job || (cached || p.partial) && !permitted(s, device, &p)) {
         status.error = Some("Automatic sharing is disabled for this result.".into());
         status.finished = true;
         status.ready = false;
         return Ok(status);
     }
     if req.action == AiAction::Probe {
-        if active.is_some_and(|j| !j.local) {
+        if let Some(job) = active.filter(|j| !j.local) {
             status.ready = true;
+            status.provider.clone_from(&job.reply.provider);
+            status.limited = false;
         }
         return Ok(status);
     }
@@ -256,23 +335,36 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
     // Provider confirmation is checked separately for every model change.
     let remainder = !cached && !req.completed.is_empty();
     status.job = eddy_model::ids::new_local_id();
+    let token = TranslationRun::default();
     jobs.insert(
         key.clone(),
         Job {
             item: p.item.clone(),
             reservation: Some(reservation),
             remainder,
-            started: Instant::now(),
+            last_heartbeat: Instant::now(),
+            finished: None,
+            summary: p.summary,
+            sync: p.sync,
+            cancelling: false,
+            run: token.clone(),
             readers: HashSet::from([device.to_owned()]),
             local: req.action == AiAction::Claim,
             reply: status.clone(),
         },
     );
-    if req.action == AiAction::Start {
+    if req.action == AiAction::Claim {
+        tokio::spawn(expire_claim(
+            Arc::downgrade(s),
+            key.clone(),
+            status.job.clone(),
+        ));
+    } else {
         tokio::spawn(run(
             s.clone(),
             p,
             status.job.clone(),
+            token,
             if remainder {
                 req.completed.clone()
             } else {
@@ -289,7 +381,14 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
     Ok(status)
 }
 
-async fn run(s: Arc<AppState>, p: AiPlan, token: String, completed: Vec<String>, opts: RunOptions) {
+async fn run(
+    s: Arc<AppState>,
+    p: AiPlan,
+    token: String,
+    handle: TranslationRun,
+    completed: Vec<String>,
+    opts: RunOptions,
+) {
     let key = p.key.clone();
     let state = s.clone();
     let run_id = token.clone();
@@ -305,46 +404,10 @@ async fn run(s: Arc<AppState>, p: AiPlan, token: String, completed: Vec<String>,
             job.reply.revision += 1;
         }
     });
-    let result = async {
-        if s.jobs
-            .0
-            .lock()
-            .get(&p.key)
-            .is_none_or(|j| j.reply.job != token || j.readers.is_empty())
-        {
-            return Ok(AiReply::default());
-        }
-        let current = s.engine.ai_plan(&p.item, p.summary)?;
-        if current.key != p.key || current.provider != p.provider {
-            return Err(eddy_core::EngineError::Invalid(
-                "Article or AI settings changed.".into(),
-            ));
-        }
-        let mut out = AiReply {
-            complete: true,
-            ..Default::default()
-        };
-        if p.summary {
-            let r = s.engine.summarize_routed(&p.item, opts).await?;
-            out.summary = Some(serde_json::to_value(r.summary)?);
-            out.cached = r.cached;
-        } else {
-            let r = if completed.is_empty() {
-                s.engine
-                    .translate_routed(&p.item, opts, Some(callback))
-                    .await?
-            } else {
-                s.engine
-                    .remaining_translation(&p, completed, callback)
-                    .await?
-            };
-            out.complete = r.complete;
-            out.segments = r.segments;
-            out.cached = r.cached;
-        }
-        Ok::<_, eddy_core::EngineError>(out)
-    }
-    .await;
+    let result = s
+        .engine
+        .execute_ai_plan(&p, opts, Some(callback), &handle, &completed)
+        .await;
     if let Some(job) = s
         .jobs
         .0
@@ -365,10 +428,8 @@ async fn run(s: Arc<AppState>, p: AiPlan, token: String, completed: Vec<String>,
                 job.reply.error = Some(e.to_string());
             }
         }
-        job.reservation = None;
-        job.reply.finished = true;
+        job.finish();
         job.reply.revision += 1;
-        job.started = Instant::now();
     }
     s.announce();
 }
@@ -376,12 +437,8 @@ async fn run(s: Arc<AppState>, p: AiPlan, token: String, completed: Vec<String>,
 pub(crate) fn stop_web(s: &AppState, id: &str, device: &str) {
     if let Ok(p) = s.engine.ai_plan(id, false)
         && let Some(j) = s.jobs.0.lock().get_mut(&p.key)
-        && !j.local
-        && !j.reply.finished
-        && j.readers.remove(device)
-        && j.readers.is_empty()
     {
-        s.engine.cancel_translation(id);
+        j.stop(device);
     }
 }
 
@@ -419,8 +476,7 @@ mod tests {
     use super::*;
     use eddy_core::{AiRole, ProviderSettings, TextFormat};
 
-    #[tokio::test]
-    async fn shared_stop_claims_and_budgets() {
+    async fn fixture() -> (tempfile::TempDir, Arc<AppState>, AiPlan) {
         let dir = tempfile::tempdir().unwrap();
         let s = AppState::open(&crate::ServerConfig {
             data_dir: dir.path().into(),
@@ -444,12 +500,22 @@ mod tests {
             model: "example".into(),
             ..Default::default()
         });
+        settings.summary_provider = settings.translation_provider.clone();
         settings.translation_daily_limit = 0;
         s.engine.set_ai_settings(settings).unwrap();
         s.engine
             .set_ai_role_key(AiRole::Translation, Some("test"))
             .unwrap();
         let plan = s.engine.ai_plan(&item.item.id, false).unwrap();
+        s.engine
+            .set_ai_role_key(AiRole::Summary, Some("test"))
+            .unwrap();
+        (dir, s, plan)
+    }
+
+    #[tokio::test]
+    async fn shared_stop_claims_and_budgets() {
+        let (_dir, s, plan) = fixture().await;
         let mut req = request(&plan, false, false);
         req.automatic = true;
         assert!(
@@ -494,7 +560,20 @@ mod tests {
         assert!(handle(&s, "a", &req).unwrap().error.is_some());
         req.action = AiAction::Stop;
         assert!(handle(&s, "b", &req).unwrap().finished);
+        assert!(s.jobs.0.lock()[&plan.key].cancelling);
+        assert!(s.engine.reserve_ai(&plan.key).is_none());
+        for action in [AiAction::Start, AiAction::Claim] {
+            req.action = action;
+            assert!(
+                handle(&s, "c", &req)
+                    .unwrap()
+                    .error
+                    .unwrap()
+                    .contains("stopping")
+            );
+        }
         tokio::task::yield_now().await;
+        assert!(s.engine.reserve_ai(&plan.key).is_some());
         let jobs = s.jobs.0.lock();
         let job = &jobs[&plan.key];
         assert!(job.reply.finished && !job.reply.complete && job.reply.error.is_none());
@@ -502,5 +581,193 @@ mod tests {
             s.engine.ai_role_usage_today(AiRole::Translation).unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_belongs_to_one_claim_generation_and_release_is_idempotent() {
+        let (_dir, s, plan) = fixture().await;
+        let mut claim = request(&plan, false, false);
+        claim.action = AiAction::Claim;
+        let first = handle(&s, "a", &claim).unwrap();
+        assert!(first.ready);
+        let mut poll = claim.clone();
+        poll.job = first.job;
+        poll.action = AiAction::Poll;
+        let age =
+            |d| s.jobs.0.lock().get_mut(&plan.key).unwrap().last_heartbeat = Instant::now() - d;
+        age(CLAIM_TTL - Duration::from_secs(5));
+        assert!(handle(&s, "b", &poll).unwrap().error.is_some());
+        assert!(handle(&s, "a", &poll).unwrap().ready);
+        assert!(s.jobs.0.lock()[&plan.key].last_heartbeat.elapsed() < Duration::from_secs(5));
+        assert!(handle(&s, "b", &claim).unwrap().error.is_some());
+        age(CLAIM_TTL);
+        assert!(handle(&s, "a", &poll).unwrap().error.is_some());
+        let second = handle(&s, "a", &claim).unwrap();
+        assert!(second.ready);
+        assert_ne!(poll.job, second.job);
+        assert!(handle(&s, "a", &poll).unwrap().error.is_some());
+        poll.action = AiAction::Release;
+        assert!(handle(&s, "a", &poll).unwrap().error.is_none());
+        assert_eq!(s.jobs.0.lock()[&plan.key].reply.job, second.job);
+        poll.job = second.job;
+        assert!(handle(&s, "b", &poll).unwrap().error.is_some());
+        for _ in 0..2 {
+            let released = handle(&s, "a", &poll).unwrap();
+            assert!(released.finished && released.error.is_none());
+        }
+        assert!(s.engine.reserve_ai(&plan.key).is_some());
+    }
+
+    #[tokio::test]
+    async fn summary_stop_cannot_cancel_translation_or_leak_private_run_after_sync_toggle() {
+        let (_dir, s, plan) = fixture().await;
+        let mut settings = s.engine.ai_settings().unwrap();
+        settings.sync_translations = false;
+        s.engine.set_ai_settings(settings.clone()).unwrap();
+        let mut translation = request(&plan, false, false);
+        let start = handle(&s, "a", &translation).unwrap();
+        assert!(!start.job.is_empty());
+        let summary = s.engine.ai_plan(&plan.item, true).unwrap();
+        let mut stop = request(&summary, false, false);
+        stop.job = handle(&s, "a", &stop).unwrap().job;
+        assert!(!stop.job.is_empty());
+        stop.action = AiAction::Stop;
+        assert!(handle(&s, "a", &stop).unwrap().error.is_some());
+        stop.summary = false;
+        assert!(handle(&s, "a", &stop).unwrap().error.is_some());
+        assert!(!s.jobs.0.lock()[&plan.key].cancelling);
+        settings.sync_translations = true;
+        s.engine.set_ai_settings(settings).unwrap();
+        s.jobs.0.lock().get_mut(&plan.key).unwrap().last_heartbeat =
+            Instant::now() - Duration::from_secs(4000);
+        translation.automatic = true;
+        assert!(
+            handle(&s, "b", &translation)
+                .unwrap()
+                .error
+                .unwrap()
+                .contains("sharing")
+        );
+        translation.automatic = false;
+        assert_eq!(handle(&s, "b", &translation).unwrap().job, start.job);
+        assert!(!s.jobs.0.lock()[&plan.key].sync);
+        assert!(!s.jobs.0.lock()[&summary.key].cancelling);
+    }
+
+    #[tokio::test]
+    async fn provider_confirmation_is_typed_in_the_server_reply() {
+        let (_dir, s, plan) = fixture().await;
+        s.store
+            .put_ai_artifact(
+                &format!("{}.partial", plan.key),
+                &plan.item,
+                "translation_partial",
+                &plan.hash,
+                Some(&plan.language),
+                None,
+                "{}",
+                false,
+            )
+            .unwrap();
+        s.store
+            .meta_set(&format!("{}.source", plan.key), "previous")
+            .unwrap();
+        let reply = handle(&s, "a", &request(&plan, false, false)).unwrap();
+        assert!(reply.finished && reply.provider_changed && reply.error.is_some());
+        assert!(s.jobs.0.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paired_client_with_no_local_budget_leaves_server_to_finish_its_own_batch() {
+        use eddy_core::{AiKeyAction, Engine, MemoryPlatform};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let (_dir, s, _) = fixture().await;
+        let local_dir = tempfile::tempdir().unwrap();
+        let local = Engine::open(
+            local_dir.path(),
+            Arc::new(MemoryPlatform::default()),
+            Default::default(),
+        )
+        .unwrap();
+        let body = (0..24)
+            .map(|i| format!("A walk through the mountains, paragraph {i}."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let id = s
+            .engine
+            .save_text(None, &body, TextFormat::Markdown, None)
+            .await
+            .unwrap()
+            .item
+            .id;
+        let model = MockServer::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = crate::router(s.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let code = crate::create_pairing_code(&s.store, Duration::from_secs(60)).unwrap();
+        local.connect_server(&url, &code, "test").await.unwrap();
+        local.document(&id).await.unwrap().unwrap();
+        for (engine, limit) in [(&s.engine, 1), (&local, 0)] {
+            let mut settings = engine.ai_settings().unwrap();
+            settings.translation_provider = Some(ProviderSettings {
+                base_url: model.uri(),
+                model: "translator".into(),
+                max_concurrency: 1,
+                ..Default::default()
+            });
+            settings.translation_daily_limit = limit;
+            engine
+                .commit_ai_settings(settings, AiKeyAction::Set("test".into()), AiKeyAction::Keep)
+                .unwrap();
+        }
+        let reader = local.clone();
+        let item = id.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |req: &wiremock::Request| {
+                reader.leave_translation(&item);
+                let payload: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let content = payload["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.starts_with("<<<"))
+                    .map(|line| format!("{line}\nTranslated paragraph\n"))
+                    .collect::<String>();
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"choices":[{"message":{"content":content}}]}))
+            })
+            .mount(&model)
+            .await;
+        let result = local
+            .translate_routed(
+                &id,
+                RunOptions {
+                    automatic: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!result.complete);
+        let key = s.engine.ai_plan(&id, false).unwrap().key;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !s.jobs.0.lock()[&key].reply.finished {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.jobs.0.lock()[&key].readers.len(), 1);
+        let saved = s.engine.cached_translation(&id).unwrap().unwrap();
+        assert!(!saved.complete && !saved.segments.is_empty());
+        assert_eq!(local.ai_role_usage_today(AiRole::Translation).unwrap(), 0);
+        assert_eq!(
+            s.engine.ai_role_usage_today(AiRole::Translation).unwrap(),
+            1
+        );
+        server.abort();
     }
 }

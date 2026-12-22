@@ -534,6 +534,10 @@ impl EddyEngine {
         self.engine.cancel_translation(&item_id)
     }
 
+    pub fn leave_translation(&self, item_id: String) {
+        self.engine.leave_translation(&item_id)
+    }
+
     pub async fn summarize(&self, item_id: String, force: bool) -> R<SummaryView> {
         let r = self.engine.summarize(&item_id, force).await?;
         Ok(SummaryView {

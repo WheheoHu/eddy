@@ -10,6 +10,184 @@ use eddy_ai::PROMPT_VERSION;
 use eddy_model::{Entity, fields};
 use eddy_sync::{AiAction, AiReply, AiRequest, SyncClient};
 
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Phase {
+    #[default]
+    Probing,
+    Local,
+    Server,
+    Stopped,
+    Detached,
+}
+
+#[derive(Default)]
+struct RunState {
+    phase: Mutex<Phase>,
+    claim: OnceLock<Claim>,
+}
+
+/// One generation. Server jobs hold their own handle before spawning, so
+/// even a Stop arriving before the first poll cancels exactly that job.
+#[derive(Default, Clone)]
+pub struct TranslationRun(Arc<RunState>);
+
+impl TranslationRun {
+    fn enter(&self, phase: Phase) -> bool {
+        let mut current = self.0.phase.lock();
+        if *current != Phase::Probing {
+            return false;
+        }
+        *current = phase;
+        true
+    }
+
+    pub fn cancel(&self) {
+        self.stop(false);
+    }
+
+    fn stop(&self, leaving: bool) {
+        let mut phase = self.0.phase.lock();
+        *phase = match *phase {
+            Phase::Server if leaving => Phase::Detached,
+            Phase::Detached => Phase::Detached,
+            _ => Phase::Stopped,
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(*self.0.phase.lock(), Phase::Stopped | Phase::Detached)
+    }
+
+    pub(crate) fn local(&self) -> bool {
+        self.enter(Phase::Local)
+    }
+
+    pub(crate) async fn may_dispatch(&self) -> bool {
+        if !self.stopped()
+            && let Some(claim) = self.0.claim.get()
+            && !claim.renew().await
+        {
+            self.cancel();
+        }
+        !self.stopped()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveTranslations(Mutex<HashMap<String, Vec<TranslationRun>>>);
+
+pub(crate) struct ActiveRun<'a> {
+    registry: &'a ActiveTranslations,
+    id: &'a str,
+    pub token: TranslationRun,
+}
+
+impl ActiveTranslations {
+    pub(crate) fn begin<'a>(&'a self, id: &'a str) -> ActiveRun<'a> {
+        self.register(id, TranslationRun::default())
+    }
+
+    fn register<'a>(&'a self, id: &'a str, token: TranslationRun) -> ActiveRun<'a> {
+        self.0
+            .lock()
+            .entry(id.to_owned())
+            .or_default()
+            .push(token.clone());
+        ActiveRun {
+            registry: self,
+            id,
+            token,
+        }
+    }
+
+    pub(crate) fn stop(&self, id: &str, leaving: bool) {
+        if let Some(runs) = self.0.lock().get(id) {
+            for run in runs {
+                run.stop(leaving);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveRun<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.registry.0.lock();
+        if let Some(runs) = registry.get_mut(self.id) {
+            runs.retain(|r| !Arc::ptr_eq(&r.0, &self.token.0));
+            if runs.is_empty() {
+                registry.remove(self.id);
+            }
+        }
+    }
+}
+
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
+struct Claim {
+    client: SyncClient,
+    poll: AiRequest,
+    renewed: tokio::sync::Mutex<Instant>,
+}
+
+impl Claim {
+    // Serialize heartbeat checks at dispatch, including after a long
+    // semaphore wait or system sleep. A stale owner cannot launch more work.
+    async fn renew(&self) -> bool {
+        let mut renewed = self.renewed.lock().await;
+        if renewed.elapsed() < HEARTBEAT {
+            return true;
+        }
+        let sent = Instant::now();
+        if self
+            .client
+            .reader_ai(&self.poll)
+            .await
+            .is_ok_and(|r| r.job == self.poll.job && !r.finished && r.error.is_none())
+        {
+            *renewed = sent;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn paused() -> AiReply {
+    AiReply {
+        finished: true,
+        ..Default::default()
+    }
+}
+
+fn provider_key(p: &crate::ProviderSettings) -> String {
+    artifact_key(&[&format!("{:?}", p.protocol), &p.base_url, &p.model])
+}
+
+impl AiPlan {
+    /// Check the exact document and provider snapshot used by the batch loop.
+    pub(crate) fn validate(&self, hash: &str, settings: &AiSettings) -> Result<()> {
+        let provider = if self.summary {
+            &settings.summary_provider
+        } else {
+            &settings.translation_provider
+        };
+        if self.hash != hash
+            || self.key != result_key(&self.item, hash, settings, self.summary)
+            || provider.as_ref().map(provider_key).as_ref() != Some(&self.provider)
+        {
+            return Err(EngineError::Invalid(
+                "Article or AI settings changed.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct RunOptions {
     pub force: bool,
@@ -108,9 +286,7 @@ impl Engine {
             )
         };
         let ready = p.is_some() && self.has_ai_role_key(role);
-        let provider = p
-            .map(|p| artifact_key(&[&format!("{:?}", p.protocol), &p.base_url, &p.model]))
-            .unwrap_or_default();
+        let provider = p.as_ref().map(provider_key).unwrap_or_default();
         let limited = self.ai_role_usage_today(role)? >= limit;
         let cached = self.inner.store.ai_artifact(&key)?.is_some();
         let partial = !cached
@@ -203,24 +379,22 @@ impl Engine {
         Ok(())
     }
 
-    /// The remote participant has part of this article locally. Return the
-    /// remaining segments only, leaving assembly and publication to it.
-    pub async fn remaining_translation(
-        &self,
-        plan: &AiPlan,
-        completed: Vec<String>,
-        cb: BatchCallback,
-    ) -> Result<TranslationResult> {
-        self.inner
-            .translate(&plan.item, false, Some(cb), &completed)
-            .await
-    }
-
     pub async fn translate_routed(
         &self,
         id: &str,
         opts: RunOptions,
         cb: Option<BatchCallback>,
+    ) -> Result<TranslationResult> {
+        let active = self.inner.translations.begin(id);
+        self.translate_run(id, opts, cb, &active.token).await
+    }
+
+    pub(crate) async fn translate_run(
+        &self,
+        id: &str,
+        opts: RunOptions,
+        cb: Option<BatchCallback>,
+        run: &TranslationRun,
     ) -> Result<TranslationResult> {
         let plan = self.ai_plan(id, false)?;
         if opts.automatic && self.manual_translation(id, &plan.hash) {
@@ -237,7 +411,7 @@ impl Engine {
             }
             return Ok(result);
         }
-        let reply = self.run_ai(&plan, opts, cb).await?;
+        let reply = self.run_ai(&plan, opts, cb, run).await?;
         Ok(TranslationResult {
             content_hash: plan.hash,
             target_language: plan.language,
@@ -257,7 +431,9 @@ impl Engine {
                 cached: true,
             });
         }
-        let reply = self.run_ai(&plan, opts, None).await?;
+        let reply = self
+            .run_ai(&plan, opts, None, &TranslationRun::default())
+            .await?;
         Ok(SummaryResult {
             summary: serde_json::from_value(reply.summary.ok_or(EngineError::NotFound)?)?,
             cached: reply.cached,
@@ -269,7 +445,11 @@ impl Engine {
         p: &AiPlan,
         opts: RunOptions,
         cb: Option<BatchCallback>,
+        run: &TranslationRun,
     ) -> Result<AiReply> {
+        if run.stopped() {
+            return Ok(paused());
+        }
         let role = if p.summary {
             AiRole::Summary
         } else {
@@ -298,9 +478,6 @@ impl Engine {
             revision: 0,
             completed: Vec::new(),
         };
-        if !p.summary {
-            self.inner.translation_cancels.lock().remove(&p.item);
-        }
         let prior = self.inner.store.meta_get(&format!("{}.source", p.key))?;
         let prefer_remote = opts.server.unwrap_or_else(|| {
             if p.partial && !opts.force {
@@ -315,24 +492,30 @@ impl Engine {
             && (opts.automatic || prefer_remote || !opts.force)
         {
             let probe = client.reader_ai(&req).await;
+            if run.stopped() {
+                return Ok(paused());
+            }
             coordinated = probe.as_ref().is_ok_and(|r| r.matched);
             match probe {
-                Ok(r)
-                    if r.ready
-                        && (prefer_remote || r.cached && !opts.force && opts.server.is_none()) =>
-                {
-                    if r.limited && opts.automatic && !r.cached {
+                Ok(r) if r.matched && r.error.is_some() => {
+                    return Err(remote_error(r.provider_changed, r.error.unwrap()));
+                }
+                Ok(r) if r.ready => {
+                    let remote_limited = opts.automatic && r.limited && !r.cached;
+                    let local_limited = opts.automatic && p.limited;
+                    let remote_first = prefer_remote
+                        || opts.server.is_none() && (r.cached && !opts.force || local_limited);
+                    if remote_first && !remote_limited {
+                        if !r.cached {
+                            self.confirm_provider(p, &format!("server.{}", r.provider), opts)?;
+                        }
+                        return self.remote_ai(client, p, req, cb, run).await;
+                    }
+                    if remote_limited && (opts.server == Some(true) || !p.ready || local_limited) {
                         return Err(budget());
                     }
-                    if !r.cached {
-                        self.confirm_provider(p, &format!("server.{}", r.provider), opts)?;
-                    }
-                    return self.remote_ai(client, p, req, cb).await;
                 }
                 Err(e) if opts.server == Some(true) => return Err(e.into()),
-                Ok(r) if opts.automatic && r.matched && r.error.is_some() => {
-                    return Err(EngineError::Invalid(r.error.unwrap()));
-                }
                 Err(eddy_sync::SyncError::Upgrade(m)) if opts.automatic => {
                     return Err(EngineError::UpgradeRequired(m));
                 }
@@ -345,56 +528,98 @@ impl Engine {
         if opts.automatic && p.limited {
             return Err(budget());
         }
-        self.confirm_provider(p, &p.provider, opts)?;
-        let mut lease = None;
+        if run.stopped() {
+            return Ok(paused());
+        }
         if opts.automatic
             && coordinated
             && let Some(client) = &hub
         {
             req.action = AiAction::Claim;
+            let sent = Instant::now();
             match client.reader_ai(&req).await {
-                Ok(r) if r.ready => lease = Some((client, r.job)),
-                Ok(_) => {
-                    return Err(EngineError::Invalid(
-                        "Another device is generating this result.".into(),
+                Ok(r) if r.ready => {
+                    req.job = r.job;
+                    req.action = AiAction::Poll;
+                    let _ = run.0.claim.set(Claim {
+                        client: client.clone(),
+                        poll: req.clone(),
+                        renewed: tokio::sync::Mutex::new(sent),
+                    });
+                }
+                _ if run.stopped() => return Ok(paused()),
+                Ok(r) => {
+                    return Err(remote_error(
+                        r.provider_changed,
+                        r.error
+                            .unwrap_or_else(|| "Another device is generating this result.".into()),
                     ));
                 }
                 Err(eddy_sync::SyncError::Network(_)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let result = self.local_ai(p, opts, cb).await;
-        if let Some((client, job)) = lease {
-            req.action = AiAction::Release;
-            req.job = job;
-            req.revision = usize::from(result.as_ref().is_ok_and(|r| r.complete));
-            let _ = client.reader_ai(&req).await;
-        }
+        // All exits after a successful Claim, including a cancellation
+        // during the RPC, go through Release.
+        let work = self.execute_ai_plan(p, opts, cb, run, &[]);
+        let Some(claim) = run.0.claim.get() else {
+            return work.await;
+        };
+        let heartbeat = async {
+            loop {
+                tokio::time::sleep(HEARTBEAT).await;
+                if !claim.renew().await {
+                    run.cancel();
+                    return;
+                }
+            }
+        };
+        tokio::pin!(work);
+        let result = tokio::select! {
+            result = &mut work => result,
+            _ = heartbeat => work.await,
+        };
+        req.action = AiAction::Release;
+        req.revision = usize::from(result.as_ref().is_ok_and(|r| r.complete));
+        let _ = claim.client.reader_ai(&req).await;
         result
     }
 
-    async fn local_ai(
+    /// Execute the immutable plan on this executor. A server participant
+    /// with local segments requests only the remainder and owns publication.
+    pub async fn execute_ai_plan(
         &self,
         p: &AiPlan,
         opts: RunOptions,
         cb: Option<BatchCallback>,
+        run: &TranslationRun,
+        completed: &[String],
     ) -> Result<AiReply> {
+        if !run.local() {
+            return Ok(paused());
+        }
+        // Server jobs enter here directly, with their own pre-created
+        // handle. Keep engine-level cancellation available to the host.
+        let _registered =
+            (self.inner.options.server_role && opts.server == Some(false) && !p.summary)
+                .then(|| self.inner.translations.register(&p.item, run.clone()));
+        self.confirm_provider(p, &p.provider, opts)?;
         let mut reply = AiReply {
             finished: true,
             complete: true,
             ..Default::default()
         };
         if p.summary {
-            let r = self.inner.summarize(&p.item, opts.force).await?;
+            let r = self.inner.summarize(p, opts, run).await?;
             reply.summary = Some(serde_json::to_value(r.summary)?);
             reply.cached = r.cached;
         } else {
-            let r = self.inner.translate(&p.item, opts.force, cb, &[]).await?;
+            let r = self.inner.translate(p, opts, cb, completed, run).await?;
             reply.segments = r.segments;
             reply.cached = r.cached;
             reply.complete = r.complete;
         }
-        if (!p.cached || opts.force) && reply.complete {
+        if completed.is_empty() && (!p.cached || opts.force) && reply.complete {
             self.publish_ai(p)?;
             if p.sync && !self.inner.options.server_role {
                 self.inner.schedule_push();
@@ -409,13 +634,21 @@ impl Engine {
         p: &AiPlan,
         mut req: AiRequest,
         cb: Option<BatchCallback>,
+        run: &TranslationRun,
     ) -> Result<AiReply> {
-        if !p.summary && self.inner.translation_cancels.lock().remove(&p.item) {
-            return Ok(AiReply::default());
+        if run.stopped() {
+            return Ok(paused());
         }
         req.action = AiAction::Start;
         let mut all = if p.partial && !req.force {
+            let current = self.ai_plan(&p.item, false)?;
+            if current.key != p.key {
+                return Err(EngineError::Invalid(
+                    "Article or AI settings changed.".into(),
+                ));
+            }
             self.cached_translation(&p.item)?
+                .filter(|t| t.content_hash == p.hash && t.target_language == p.language)
                 .map(|t| t.segments)
                 .unwrap_or_default()
         } else {
@@ -436,6 +669,9 @@ impl Engine {
         let mut reset = req.force && !p.summary;
         // A paired server can still be running an older reply parser.
         let mut source = None;
+        if !run.enter(Phase::Server) {
+            return Ok(paused());
+        }
         loop {
             let mut r = client.reader_ai(&req).await?;
             if reset && r.error.is_none() && !r.job.is_empty() {
@@ -504,13 +740,7 @@ impl Engine {
                 }
             }
             if let Some(e) = r.error {
-                if r.provider_changed {
-                    return Err(EngineError::ProviderChanged {
-                        target_server: true,
-                        message: e,
-                    });
-                }
-                return Err(EngineError::Invalid(e));
+                return Err(remote_error(r.provider_changed, e));
             }
             if r.finished {
                 if mixed && r.complete {
@@ -525,13 +755,31 @@ impl Engine {
             req.completed.clear();
             req.job = r.job;
             req.revision = r.revision;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            req.action = if !p.summary && self.inner.translation_cancels.lock().remove(&p.item) {
-                AiAction::Stop
-            } else {
-                AiAction::Poll
+            if !run.stopped() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            req.action = match *run.0.phase.lock() {
+                Phase::Stopped => AiAction::Stop,
+                Phase::Detached => {
+                    return Ok(AiReply {
+                        segments: all,
+                        ..paused()
+                    });
+                }
+                _ => AiAction::Poll,
             };
         }
+    }
+}
+
+fn remote_error(provider_changed: bool, message: String) -> EngineError {
+    if provider_changed {
+        EngineError::ProviderChanged {
+            target_server: true,
+            message,
+        }
+    } else {
+        EngineError::Invalid(message)
     }
 }
 

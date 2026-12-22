@@ -143,8 +143,7 @@ pub(crate) struct Inner {
     pub pdf_reader: RwLock<Option<Arc<dyn crate::PdfReader>>>,
     pub progress_throttle:
         parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>>,
-    /// Items whose translation should stop after the batch in flight.
-    pub translation_cancels: parking_lot::Mutex<std::collections::HashSet<String>>,
+    pub translations: crate::routing::ActiveTranslations,
     /// Block being read per item; its translation batch goes first.
     pub translation_focus: parking_lot::Mutex<std::collections::HashMap<String, String>>,
     /// Serializes local AI configuration and keychain transactions. Never held across await.
@@ -242,7 +241,7 @@ impl Engine {
             web_renderer: RwLock::new(None),
             pdf_reader: RwLock::new(None),
             progress_throttle: parking_lot::Mutex::new(Default::default()),
-            translation_cancels: parking_lot::Mutex::new(Default::default()),
+            translations: Default::default(),
             translation_focus: parking_lot::Mutex::new(Default::default()),
             ai_config: parking_lot::Mutex::new(()),
             translation_gate: parking_lot::Mutex::new((

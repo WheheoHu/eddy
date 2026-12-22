@@ -4410,3 +4410,313 @@ async fn remote_provider_changed_is_typed_even_with_a_localized_message() {
     assert!(matches!(engine.translate(&id,false,None).await,
         Err(EngineError::ProviderChanged { target_server: true, message }) if message == "需要确认"));
 }
+
+async fn model_calls(llm: &MockServer) -> usize {
+    llm.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .count()
+}
+
+async fn long_article(engine: &Engine, label: &str) -> String {
+    let body = (0..32)
+        .map(|n| format!("This is paragraph {n} of the article about {label}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    engine
+        .save_text(None, &body, TextFormat::Markdown, None)
+        .await
+        .unwrap()
+        .item
+        .id
+}
+
+fn automatic_ai() -> RunOptions {
+    RunOptions {
+        automatic: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_probe_or_claim_stops_before_local_dispatch() {
+    use eddy_sync::{AiAction::*, AiReply};
+    for cancel_at in [Probe, Claim] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let llm = mock_llm().await;
+        configure_ai(&engine, &llm, vec![]);
+        let id = long_article(&engine, "forests").await;
+        let hub = MockServer::start().await;
+        let stopper = engine.clone();
+        let actions = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = actions.clone();
+        let expected = if cancel_at == Claim {
+            vec![Probe, Claim, Release]
+        } else {
+            vec![Probe]
+        };
+        mock_reader_ai(&hub, move |req| {
+            if req.action == cancel_at {
+                stopper.cancel_translation(&req.item_id);
+            }
+            if req.action == Release {
+                assert_eq!(req.job, "local-claim");
+                assert_eq!(req.revision, 0);
+            }
+            log.lock().push(req.action.clone());
+            AiReply {
+                matched: true,
+                ready: req.action == Claim,
+                job: "local-claim".into(),
+                ..Default::default()
+            }
+        })
+        .await;
+        attach_mock_hub(&engine, &hub);
+        let result = engine
+            .translate_routed(&id, automatic_ai(), None)
+            .await
+            .unwrap();
+        assert!(!result.complete && result.segments.is_empty());
+        assert_eq!(model_calls(&llm).await, 0);
+        assert_eq!(*actions.lock(), expected);
+        assert_eq!(engine.ai_usage_today().unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn leaving_local_keeps_completed_batches_and_releases_claim() {
+    use eddy_sync::{AiAction::*, AiReply};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let llm = mock_llm().await;
+    configure_ai(&engine, &llm, vec![]);
+    let id = long_article(&engine, "forests").await;
+    let hub = MockServer::start().await;
+    let actions = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log = actions.clone();
+    mock_reader_ai(&hub, move |req| {
+        log.lock().push(req.action.clone());
+        AiReply {
+            matched: true,
+            ready: true,
+            limited: true,
+            job: "lease".into(),
+            ..Default::default()
+        }
+    })
+    .await;
+    attach_mock_hub(&engine, &hub);
+    engine.set_server_first(AiRole::Translation, true).unwrap();
+    let reader = engine.clone();
+    let item = id.clone();
+    let result = engine
+        .translate_routed(
+            &id,
+            automatic_ai(),
+            Some(Arc::new(move |_| reader.leave_translation(&item))),
+        )
+        .await
+        .unwrap();
+    assert!(!result.complete && !result.segments.is_empty());
+    assert_eq!(
+        engine.cached_translation(&id).unwrap().unwrap().segments,
+        result.segments
+    );
+    assert_eq!(model_calls(&llm).await, 1);
+    assert_eq!(*actions.lock(), vec![Probe, Claim, Release]);
+    assert!(
+        engine
+            .translate_routed(
+                &id,
+                RunOptions {
+                    server: Some(false),
+                    ..Default::default()
+                },
+                None
+            )
+            .await
+            .unwrap()
+            .complete
+    );
+}
+
+#[tokio::test]
+async fn zero_local_budget_routes_to_server_and_leave_only_detaches() {
+    use eddy_sync::{AiAction::*, AiReply};
+    for leave in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let llm = mock_llm().await;
+        configure_ai(&engine, &llm, vec![]);
+        let mut settings = engine.ai_settings().unwrap();
+        settings.translation_daily_limit = 0;
+        engine.set_ai_settings(settings).unwrap();
+        let id = long_article(&engine, "forests").await;
+        let hub = MockServer::start().await;
+        let actions = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = actions.clone();
+        let reader = engine.clone();
+        mock_reader_ai(&hub, move |req| {
+            log.lock().push(req.action.clone());
+            if req.action == Start {
+                assert!(req.automatic);
+                if leave {
+                    reader.leave_translation(&req.item_id);
+                } else {
+                    reader.cancel_translation(&req.item_id);
+                }
+            }
+            if req.action == Stop {
+                assert_eq!(req.job, "server-job");
+            }
+            AiReply {
+                matched: true,
+                ready: true,
+                job: "server-job".into(),
+                finished: matches!(req.action, Stop | Poll),
+                ..Default::default()
+            }
+        })
+        .await;
+        attach_mock_hub(&engine, &hub);
+        assert!(
+            !engine
+                .translate_routed(&id, automatic_ai(), None)
+                .await
+                .unwrap()
+                .complete
+        );
+        let expected = if leave {
+            vec![Probe, Start]
+        } else {
+            vec![Probe, Start, Stop]
+        };
+        assert_eq!(*actions.lock(), expected);
+        assert_eq!(model_calls(&llm).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn automatic_quota_pauses_mid_article_and_manual_resume_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let llm = mock_llm().await;
+    configure_ai_with(&engine, &llm, vec![], 3);
+    let mut settings = engine.ai_settings().unwrap();
+    settings.translation_daily_limit = 1;
+    engine.set_ai_settings(settings).unwrap();
+    let id = long_article(&engine, "forests").await;
+    let partial = engine
+        .translate_routed(&id, automatic_ai(), None)
+        .await
+        .unwrap();
+    assert!(!partial.complete && !partial.segments.is_empty());
+    assert_eq!(
+        engine.cached_translation(&id).unwrap().unwrap().segments,
+        partial.segments
+    );
+    assert_eq!(model_calls(&llm).await, 1);
+    assert_eq!(engine.ai_role_usage_today(AiRole::Translation).unwrap(), 1);
+    let full = engine.translate(&id, false, None).await.unwrap();
+    assert!(full.complete && full.segments.len() > partial.segments.len());
+    assert_eq!(model_calls(&llm).await, full.segments.len().div_ceil(8));
+}
+
+#[tokio::test]
+async fn concurrent_automatic_articles_share_a_hard_per_role_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let llm = mock_llm().await;
+    configure_ai(&engine, &llm, vec![]);
+    let mut settings = engine.ai_settings().unwrap();
+    settings.translation_daily_limit = 2;
+    settings.summary_daily_limit = 1;
+    engine.set_ai_settings(settings).unwrap();
+    let a = long_article(&engine, "forests").await;
+    let b = long_article(&engine, "rivers").await;
+    let opts = automatic_ai();
+    let (one, two) = tokio::join!(
+        engine.translate_routed(&a, opts, None),
+        engine.translate_routed(&b, opts, None)
+    );
+    assert!(!one.unwrap().complete && !two.unwrap().complete);
+    assert_eq!(model_calls(&llm).await, 2);
+    let (one, two) = tokio::join!(
+        engine.summarize_routed(&a, opts),
+        engine.summarize_routed(&b, opts)
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    assert_eq!(model_calls(&llm).await, 3);
+    assert_eq!(engine.ai_role_usage_today(AiRole::Summary).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn automatic_format_retry_cannot_bypass_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"content":"malformed translation"}}]}),
+            ),
+        )
+        .mount(&llm)
+        .await;
+    configure_ai(&engine, &llm, vec![]);
+    let mut settings = engine.ai_settings().unwrap();
+    settings.translation_daily_limit = 1;
+    engine.set_ai_settings(settings).unwrap();
+    let id = long_article(&engine, "forests").await;
+    let partial = engine
+        .translate_routed(&id, automatic_ai(), None)
+        .await
+        .unwrap();
+    assert!(!partial.complete);
+    assert_eq!(model_calls(&llm).await, 1);
+}
+
+#[tokio::test]
+async fn switching_version_or_language_during_probe_invalidates_the_local_plan() {
+    for change_version in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let llm = mock_llm().await;
+        configure_ai(&engine, &llm, vec![]);
+        let id = long_article(&engine, "forests").await;
+        let old = engine.ai_plan(&id, false).unwrap();
+        let next = long_article(&engine, "rivers").await;
+        let hash = engine.ai_plan(&next, false).unwrap().hash;
+        let editor = engine.clone();
+        let hub = MockServer::start().await;
+        mock_reader_ai(&hub, move |req| {
+            if change_version {
+                editor
+                    .inner
+                    .store
+                    .set_current_version(&req.item_id, &hash, "new version", 100, None)
+                    .unwrap();
+            } else {
+                let mut settings = editor.ai_settings().unwrap();
+                settings.target_language = "French".into();
+                editor.set_ai_settings(settings).unwrap();
+            }
+            eddy_sync::AiReply::default()
+        })
+        .await;
+        attach_mock_hub(&engine, &hub);
+        assert!(matches!(
+            engine
+                .translate_routed(&id, RunOptions::default(), None)
+                .await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert_ne!(engine.ai_plan(&id, false).unwrap().key, old.key);
+        assert!(engine.inner.store.ai_artifact(&old.key).unwrap().is_none());
+        assert_eq!(model_calls(&llm).await, 0);
+    }
+}

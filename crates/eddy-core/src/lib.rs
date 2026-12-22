@@ -23,7 +23,7 @@ mod platform;
 mod progress;
 mod routing;
 mod rules;
-pub use routing::{AiPlan, RunOptions};
+pub use routing::{AiPlan, RunOptions, TranslationRun};
 mod save_text;
 mod search;
 mod server;
