@@ -59,6 +59,7 @@ struct MobilePanes: View {
     // Layer state for compact / portrait
     @State private var place: PaneTrack.Place = .list
     @State private var readerBar: ReaderBarRegion?
+    @State private var knownDuo = false
     @State private var focus = false
     @State private var sources = false
     @AppStorage("reader.duoListWidth") private var listWidth: Double = 0
@@ -82,8 +83,8 @@ struct MobilePanes: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
-            let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth)
-            let tier = columns.split ? WidthTier.medium : paneTier(for: width)
+            let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth, knownDuo: knownDuo)
+            let tier = columns.split ? WidthTier.duo : paneTier(for: width)
             let readerOwnsStatusBar = columns.split
                 ? canRead && !sources && surfaceMode != .gallery
                 : place == .reader && canRead && (tier == .compact || (tier == .medium && surfaceMode == .feeds))
@@ -98,7 +99,11 @@ struct MobilePanes: View {
             .environment(\.readerFocus, columns.split && surfaceMode != .gallery ? focusBinding : nil)
             .environment(\.readerBarPinned, readerBar != nil && width > geo.size.height)
             .environment(\.readerInlineBrowser, columns.duo)
-            .onChange(of: columns.split) { drag.distance = 0; sources = false }
+            // During an unfold the window can widen before the system reports
+            // the new bar edge. Remember the device, never the old bar frame.
+            .onChange(of: columns.duo, initial: true) { _, duo in
+                if duo { knownDuo = true }
+            }
             .clipped()
             // Move the whole pane, including the areas behind the status and home bars.
             .ignoresSafeArea(.container, edges: .vertical)
@@ -110,6 +115,11 @@ struct MobilePanes: View {
             .preferredColorScheme(readerOwnsStatusBar ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
             .onChange(of: tier, initial: true) { _, tier in
                 drag.distance = 0
+                if tier == .duo {
+                    if place == .sidebar { setDuoPlace(.sidebar, animated: false) }
+                    return
+                }
+                sources = false
                 if tier != .compact, place == .sidebar {
                     sidebarOpenWide = true
                     place = .list
@@ -211,7 +221,7 @@ struct MobilePanes: View {
         }
     }
 
-    private enum WidthTier { case compact, medium, wide }
+    private enum WidthTier { case compact, medium, wide, duo }
 
     // Leave 44 points per mode between the two 50-point glass buttons.
     private static let sidebarWidth: CGFloat = 276

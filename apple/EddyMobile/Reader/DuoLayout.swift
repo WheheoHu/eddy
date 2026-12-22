@@ -100,10 +100,10 @@ struct ReaderColumns {
     let range: ClosedRange<CGFloat>
 
     init(size: CGSize, edge: Edge?, division: CGRect?, hasInactiveDivision: Bool = false,
-         preferred: CGFloat = 0) {
+         preferred: CGFloat = 0, knownDuo: Bool = false) {
         let divider = division.flatMap { $0.height > $0.width ? $0 : nil }
-        duo = edge != nil || division != nil || hasInactiveDivision
-        split = (edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
+        duo = knownDuo || edge != nil || division != nil || hasInactiveDivision
+        split = (knownDuo || edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
         gap = max(1, divider?.width ?? 0)
         range = 280...max(280, size.width - gap - 380)
         let initial = preferred > 0 ? preferred : divider?.minX ?? size.width * 0.35
@@ -127,7 +127,7 @@ struct ReaderColumns {
         listWidth + (width - sidebar - listWidth) * progress
     }
 
-    init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat) {
+    init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat, knownDuo: Bool) {
         var division: CGRect?
         var hasInactiveDivision = false
         #if compiler(>=6.4)
@@ -140,7 +140,7 @@ struct ReaderColumns {
         }
         #endif
         self.init(size: geo.size, edge: edge, division: division, hasInactiveDivision: hasInactiveDivision,
-                  preferred: preferred)
+                  preferred: preferred, knownDuo: knownDuo)
     }
 }
 

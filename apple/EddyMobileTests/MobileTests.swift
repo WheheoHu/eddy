@@ -764,6 +764,11 @@ extension MobileTests {
         XCTAssertTrue(portrait.duo)
         XCTAssertFalse(portrait.split)
         XCTAssertFalse(ReaderColumns(size: CGSize(width: 1024, height: 768), edge: nil, division: nil).duo)
+        // The bar can disappear for a layout pass while the cover unfolds.
+        let unfolded = CGSize(width: 867, height: 635)
+        XCTAssertFalse(ReaderColumns(size: unfolded, edge: nil, division: nil).split)
+        XCTAssertTrue(ReaderColumns(size: unfolded, edge: nil, division: nil, knownDuo: true).split)
+        XCTAssertFalse(ReaderColumns(size: CGSize(width: 466, height: 562), edge: nil, division: nil, knownDuo: true).split)
     }
 
     func testDuoListWidthAndLayerTravel() {

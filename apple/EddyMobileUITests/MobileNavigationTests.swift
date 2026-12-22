@@ -186,8 +186,55 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertFalse(progress.isHittable)
         XCTAssertFalse(app.buttons["Settings"].firstMatch.isHittable)
         capture("FoldedToList")
+
+        // Reopen the sidebar on the cover. Unfolding should keep both
+        // navigation panes in front, with the previously chosen width.
+        app.swipeRight()
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        capture("CoverSidebar")
+        hinge.angle = .pi
+        XCTAssertTrue(side.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        XCTAssertEqual(side.frame.midX, resized, accuracy: 2)
+        XCTAssertLessThan(settings.frame.maxX, side.frame.midX)
+        XCTAssertGreaterThan(app.buttons["Search"].firstMatch.frame.minX, side.frame.midX)
+        XCTAssertFalse(progress.isHittable)
+        capture("UnfoldedFromSidebar")
+        hinge.angle = 0
+        XCTAssertTrue(side.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(settings.isHittable)
         app.swipeLeft()
         XCTAssertTrue(progress.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    func testDuoUnfoldSidebarWithoutArticle() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = 0
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launch()
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        XCTAssertTrue(sidebar.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        sidebar.tap()
+        XCTAssertTrue(app.buttons["Show list"].firstMatch.waitForExistence(timeout: 5))
+        hinge.angle = .pi
+        let side = app.descendants(matching: .any)["Duo.sidebarDivider"].firstMatch
+        let ready = side.wait(for: \.isHittable, toEqual: true, timeout: 8)
+        capture("UnfoldedEmpty")
+        XCTAssertTrue(ready)
+        XCTAssertTrue(app.buttons["Add from Sidebar"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        sidebar.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["Duo.divider"].firstMatch.waitForExistence(timeout: 5))
     }
 
     func testDuoFoldAndFocus() throws {
@@ -260,8 +307,10 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(translate.isHittable)
         capture("Portrait")
         hinge.angle = 0
-        // The previous horizontal toolbar still exists during the fold animation.
-        let more = app.buttons["More actions"].firstMatch
+        // Wait for the cover's scrollable rail. The outgoing horizontal
+        // toolbar can still expose a button with an invalid frame mid-fold.
+        let more = app.scrollViews.buttons["More actions"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
         XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(translate.waitForExistence(timeout: 10))
         XCTAssertTrue(translate.isHittable)
