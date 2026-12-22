@@ -240,7 +240,7 @@ struct CommandPalette: View {
         if model.entry(containing: item) != nil {
             items.append(PaletteItem(id: "contents", group: .reader, title: String(localized: "Show or Hide Contents (⌘B)"), icon: "list.bullet.indent") { command(.toggleContents) })
         }
-        if let url = item.url.flatMap(URL.init(string:)) {
+        if let url = item.webURL {
             if isVideoUrl(url: url.absoluteString) {
                 items.append(PaletteItem(id: "convertVideo", group: .reader, title: String(localized: "Convert Video to Book…"), icon: "book.pages") {
                     model.requestVideoConvert(source: url.absoluteString, title: item.title)

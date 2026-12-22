@@ -170,7 +170,7 @@ struct ReaderPane: View {
     /// The web page is on screen: chosen, or standing in for text there
     /// isn't any of.
     private var showingWeb: Bool {
-        guard !showingMedia, rendererID != RendererRegistry.pdf.id, item?.url != nil else { return false }
+        guard !showingMedia, rendererID != RendererRegistry.pdf.id, item?.webURL != nil else { return false }
         return rendererID == RendererRegistry.web.id || (document == nil && !loading && item?.kind != .feed && !needsUpgrade)
     }
     var body: some View {
@@ -266,31 +266,30 @@ struct ReaderPane: View {
     /// The text (or page, or media) and what shows over it, in the
     /// content's own appearance; the strip above keeps the app's.
     private var pane: some View {
-        VStack(spacing: 0) {
-            if showSummary {
-                SummaryPanel(
-                    id: "\(itemID)#\(document?.contentHash ?? "")",
-                    maxHeight: paneHeight * 0.4,
-                    regenerateToken: summaryRegenerateToken,
-                    cached: { (try? model.engine?.cachedSummary(itemId: itemID)) ?? nil },
-                    summarize: { force in
-                        try await model.engine?.summarizeRouted(itemId: itemID, force: force,
-                            automatic: summaryByRule && !force, server: summaryServer)
-                    },
-                    close: { toggleSummary(false) }
-                )
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                Divider()
-            }
-            ZStack {
-                content
-                    .overlay(alignment: .top) { banners }
-                    .offset(x: covered ? -paneWidth : 0)
-                    .allowsHitTesting(!covered)
-                    .accessibilityHidden(covered)
-                ForEach(Array(links.enumerated()), id: \.element.id) { index, page in
-                    linkedPage(page, onTop: index == links.count - 1)
+        ZStack {
+            VStack(spacing: 0) {
+                if showSummary {
+                    SummaryPanel(
+                        id: "\(itemID)#\(document?.contentHash ?? "")",
+                        maxHeight: paneHeight * 0.4,
+                        regenerateToken: summaryRegenerateToken,
+                        cached: { (try? model.engine?.cachedSummary(itemId: itemID)) ?? nil },
+                        summarize: { force in
+                            try await model.engine?.summarizeRouted(itemId: itemID, force: force,
+                                automatic: summaryByRule && !force, server: summaryServer)
+                        },
+                        close: { toggleSummary(false) }
+                    )
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Divider()
                 }
+                content.overlay(alignment: .top) { banners }
+            }
+            .offset(x: covered ? -paneWidth : 0)
+            .allowsHitTesting(!covered)
+            .accessibilityHidden(covered)
+            ForEach(Array(links.enumerated()), id: \.element.id) { index, page in
+                linkedPage(page, onTop: index == links.count - 1)
             }
         }
         .clipped()
@@ -319,8 +318,13 @@ struct ReaderPane: View {
                 } else {
                     ContentUnavailableView("PDF Unavailable", systemImage: "doc.richtext", description: Text("The file isn’t on this Mac and couldn’t be downloaded."))
                 }
-            } else if showingWeb, let url = item.url.flatMap(URL.init(string:)) {
-                WebPageView(url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape, focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance, translator: webTranslator, onLink: openLinksInApp ? openLink : nil)
+            } else if showingWeb, let url = item.webURL {
+                WebPageView(
+                    url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape,
+                    focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance,
+                    translator: webTranslator, onLink: openLinksInApp ? openLink : nil,
+                    onNavigation: { _ in webMode = .original }
+                )
                     .transition(.push(from: rendererArrival))
             } else if item.kind == .feed, !hasText, !needsUpgrade {
                 if loading || fetchingFullText || switchingFullText {
@@ -331,7 +335,7 @@ struct ReaderPane: View {
                     } description: {
                         Text(loadError ?? "This subscription didn’t include the article text.")
                     } actions: {
-                        if item.url != nil {
+                        if item.webURL != nil {
                             Button("Load Full Text") { setFullText(true) }.buttonStyle(KeyButtonStyle())
                             Button("Show Web Page") { slide(to: RendererRegistry.web.id) }.buttonStyle(FlatButtonStyle())
                         } else {
@@ -430,13 +434,12 @@ struct ReaderPane: View {
         VStack(spacing: 0) {
             if page.showSummary {
                 SummaryPanel(
-                    id: "\(page.id.uuidString)#\(page.loads)",
+                    id: "\(page.id.uuidString)#\(page.revision)",
                     maxHeight: paneHeight * 0.4,
                     livePage: true,
-                    waiting: page.loads == 0,
                     regenerateToken: page.summaryRegenerateToken,
-                    cached: { links.first { $0.id == page.id }?.summary },
-                    summarize: { _ in try await summarizeLink(page.id) },
+                    cached: { links.first { $0.id == page.id && $0.revision == page.revision }?.summary },
+                    summarize: { _ in try await summarizeLink(page) },
                     close: { toggleLinkSummary(false) }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -455,14 +458,12 @@ struct ReaderPane: View {
                 onLink: openLinksInApp ? openLink : nil,
                 onPage: { url, title in
                     guard let index = links.firstIndex(where: { $0.id == page.id }) else { return }
-                    if let url { links[index].current = url }
+                    if let url, url.isWebLink { links[index].current = url }
                     links[index].title = title.flatMap { $0.isEmpty ? nil : $0 }
                 },
-                // A new page: an open summary summarizes it afresh.
-                onLoad: {
+                onNavigation: { ready in
                     guard let index = links.firstIndex(where: { $0.id == page.id }) else { return }
-                    links[index].summary = nil
-                    links[index].loads += 1
+                    links[index].navigate(ready: ready)
                 }
             )
             .overlay(alignment: .top) { linkBanners(page) }
@@ -497,9 +498,8 @@ struct ReaderPane: View {
     }
 
     private func openLink(_ url: URL) {
-        // A summary on screen stays on for the page the link opens.
-        let summarizing = links.last?.showSummary ?? showSummary
-        withAnimation(.easeInOut(duration: 0.25)) { links.append(LinkedPage(url: url, model: model, showSummary: summarizing)) }
+        guard url.isWebLink else { return }
+        withAnimation(.easeInOut(duration: 0.25)) { links.append(LinkedPage(url: url, model: model)) }
     }
 
     private func closeLink() {
@@ -510,7 +510,7 @@ struct ReaderPane: View {
 
     /// Translates the page on top as `mode` asks, once Translation is set up.
     private func setLinkMode(_ mode: ReadingMode) {
-        guard let top = links.indices.last else { return }
+        guard let top = links.indices.last, links[top].ready else { return }
         if mode != .original, !model.translationConfigured {
             model.message = "Add a provider in Settings → Translation to translate."
             return
@@ -521,13 +521,13 @@ struct ReaderPane: View {
     }
 
     private func toggleLinkSummary(_ show: Bool) {
-        guard let top = links.indices.last else { return }
+        guard let top = links.indices.last, links[top].ready else { return }
         if !show { links[top].summaryRegenerateToken = 0 }
         withAnimation(.easeInOut(duration: 0.2)) { links[top].showSummary = show }
     }
 
     private func regenerateLinkSummary() {
-        guard let top = links.indices.last else { return }
+        guard let top = links.indices.last, links[top].ready else { return }
         links[top].summaryRegenerateToken += 1
         if !links[top].showSummary {
             withAnimation(.easeInOut(duration: 0.2)) { links[top].showSummary = true }
@@ -535,7 +535,7 @@ struct ReaderPane: View {
     }
 
     private func retryLinkTranslation() {
-        guard let top = links.indices.last else { return }
+        guard let top = links.indices.last, links[top].ready else { return }
         guard model.translationConfigured else {
             model.message = "Add a provider in Settings → Translation to translate."
             return
@@ -548,12 +548,21 @@ struct ReaderPane: View {
 
     /// Summarizes the page as it is now, without the translations written
     /// into it; the summary stays with the page.
-    private func summarizeLink(_ id: UUID) async throws -> SummaryView? {
-        guard let page = links.first(where: { $0.id == id }), let view = page.translator.webView else { return nil }
+    private func summarizeLink(_ page: LinkedPage) async throws -> SummaryView? {
+        guard let view = page.translator.webView, page.ready, model.localSummaryConfigured else { return nil }
+        let language = model.summaryCacheKey.language
+        func currentIndex() -> Int? {
+            guard !Task.isCancelled, language == model.summaryCacheKey.language,
+                  page.address == view.url, page.address.isWebLink else { return nil }
+            return links.firstIndex { $0.id == page.id && $0.revision == page.revision && $0.showSummary }
+        }
+        guard currentIndex() != nil else { return nil }
         let script = "(() => { const d = document.documentElement.cloneNode(true); d.querySelectorAll('.eddy-tr').forEach(e => e.remove()); return '<!doctype html>\\n' + d.outerHTML })()"
-        guard let html = try await view.evaluateJavaScript(script) as? String else { return nil }
+        guard let html = try await view.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient) as? String,
+              currentIndex() != nil else { return nil }
         let summary = try await model.engine?.summarizePage(url: page.address.absoluteString, html: html)
-        if let index = links.firstIndex(where: { $0.id == id }) { links[index].summary = summary }
+        guard let index = currentIndex() else { return nil }
+        links[index].summary = summary
         return summary
     }
 
@@ -667,9 +676,11 @@ struct ReaderPane: View {
                     .frame(maxWidth: 220)
                     .foregroundStyle(Theme.text2)
             }
-            languageMenu(Binding(get: { page.mode }, set: setLinkMode), onRetry: retryLinkTranslation, canRetry: true)
+            languageMenu(Binding(get: { page.mode }, set: setLinkMode), onRetry: retryLinkTranslation, canRetry: page.ready)
+                .disabled(!page.ready)
             Button { toggleLinkSummary(!page.showSummary) } label: { Label("Summary", systemImage: "sparkles") }
                 .buttonStyle(FlatButtonStyle(on: page.showSummary))
+                .disabled(!page.ready)
                 .help(page.showSummary ? "Hide the AI summary" : "AI summary")
             Button { Task { await model.save(url: page.address.absoluteString) } } label: {
                 Label("Save Page", systemImage: "square.and.arrow.down")
@@ -750,7 +761,7 @@ struct ReaderPane: View {
             if !compact, exports {
                 FlatMenu("Export", symbol: "arrow.down.doc", help: "Export as PDF or EPUB") { exportItems(item) }
             }
-            if let url = item.url.flatMap(URL.init(string:)) {
+            if let url = item.webURL {
                 openInBrowser(url)
             }
             if compact, !showingMedia {
@@ -881,7 +892,7 @@ struct ReaderPane: View {
     /// A button, not a `Link`: a link's label takes the accent color, and
     /// the mark is drawn like the symbols beside it.
     private func openInBrowser(_ url: URL) -> some View {
-        Button { openURL(url) } label: {
+        Button { if url.isWebLink { openURL(url) } } label: {
             Label { Text("Open in Browser") } icon: { BrowserIcon() }
         }
         .help("Open in Browser")
@@ -1427,17 +1438,24 @@ struct LinkedPage: Identifiable {
     var title: String?
     let translator: WebTranslator
     var mode: ReadingMode = .original
-    var showSummary: Bool
-    /// Bumped to force-regenerate this linked page's summary.
+    var showSummary = false
     var summaryRegenerateToken = 0
-    /// Pages finished loading here; the summary is of the latest.
-    var loads = 0
+    var revision = 0
+    var ready = false
     var summary: SummaryView?
 
+    mutating func navigate(ready: Bool) {
+        revision += 1
+        self.ready = ready
+        mode = .original
+        showSummary = false
+        summaryRegenerateToken = 0
+        summary = nil
+    }
+
     @MainActor
-    init(url: URL, model: AppModel, showSummary: Bool) {
+    init(url: URL, model: AppModel) {
         self.url = url
-        self.showSummary = showSummary
         translator = WebTranslator(model: model, key: "link:\(id.uuidString)")
     }
 
@@ -1468,8 +1486,6 @@ struct SummaryPanel: View {
     let maxHeight: CGFloat
     var livePage = false
     private var configured: Bool { livePage ? model.localSummaryConfigured : model.summaryConfigured }
-    /// What is to be summarized isn't there yet (a page still loading).
-    var waiting = false
     /// Bumped by the reader (e.g. Command Palette) to force-regenerate.
     var regenerateToken = 0
     let cached: () -> SummaryView?
@@ -1491,7 +1507,7 @@ struct SummaryPanel: View {
                     ProgressView().controlSize(.small)
                 }
                 Spacer()
-                if (summary != nil || errorText != nil), !waiting, configured {
+                if (summary != nil || errorText != nil), configured {
                     Button { triggerLoad(force: true) } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
                         .disabled(loading)
@@ -1515,21 +1531,21 @@ struct SummaryPanel: View {
         .background(.background.secondary)
         .onChange(of: model.summaryCacheKey) { old, new in
             guard !livePage || old.language != new.language else { return }
-            readCache()
+            readCache(clearPage: livePage)
         }
         .task(id: id) {
             readCache()
             if regenerateToken != handledRegenerateToken {
                 handledRegenerateToken = regenerateToken
-                if !waiting, configured { triggerLoad(force: true) }
-            } else if summary == nil, !waiting, configured {
+                if configured { triggerLoad(force: true) }
+            } else if summary == nil, configured {
                 triggerLoad(force: false)
             }
         }
         .onChange(of: regenerateToken) { _, new in
             guard new != handledRegenerateToken else { return }
             handledRegenerateToken = new
-            guard !waiting, configured else { return }
+            guard configured else { return }
             triggerLoad(force: true)
         }
         .onDisappear {
@@ -1563,10 +1579,10 @@ struct SummaryPanel: View {
                 }
                 .opacity(loading ? 0.55 : 1)
                 .animation(.easeInOut(duration: 0.15), value: loading)
-            } else if loading || (waiting && configured) {
+            } else if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(loading ? "Summarizing…" : "Waiting for the page to load…").foregroundStyle(.secondary)
+                    Text("Summarizing…").foregroundStyle(.secondary)
                 }
             } else if let errorText {
                 HStack {
@@ -1586,16 +1602,16 @@ struct SummaryPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func readCache() {
+    private func readCache(clearPage: Bool = false) {
         loadTask?.cancel()
         loadGeneration += 1
         loading = false
-        summary = cached()
+        summary = clearPage ? nil : cached()
         errorText = nil
     }
 
     private func triggerLoad(force: Bool) {
-        guard configured, !waiting else { return }
+        guard configured else { return }
         loadTask?.cancel()
         loadGeneration += 1
         let generation = loadGeneration
