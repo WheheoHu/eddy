@@ -784,7 +784,7 @@ private struct OpenReader: View {
             .padding(.top, 22)
             switch panel {
             case .tags:
-                ReaderTags(engine: store.engine, itemID: input.item.id, changed: store.changed)
+                ReaderTags(engine: input.engine, itemID: input.item.id, changed: store.changed)
             case .code:
                 if let id = session.codeMenu, let block = session.document?.blocks.first(where: { $0.id == id }),
                    case let .code(language, text, _) = block.kind {

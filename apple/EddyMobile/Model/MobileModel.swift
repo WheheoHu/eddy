@@ -19,9 +19,13 @@ enum MobileMarkAllRequest: Equatable {
 /// Only the presentation and the most recent library snapshot live here.
 @MainActor @Observable
 final class MobileModel {
-    let engine: EddyEngine
+    // A folded display can keep its old SwiftUI view graph (including the
+    // environment model) after teardown. Retire the library independently.
+    @ObservationIgnored private(set) var engine: EddyEngine?
+    @ObservationIgnored private(set) weak var retiredEngine: EddyEngine?
     let feedIcons: MobileFeedIcons
     private(set) var status: StatusView?
+    private(set) var erased = false
     private(set) var feeds: [SourceView] = []
     private(set) var folders: [String] = []
     private(set) var galleryFolders: Set<String> = []
@@ -76,13 +80,60 @@ final class MobileModel {
     init(engine: EddyEngine) {
         self.engine = engine
         feedIcons = MobileFeedIcons(engine: engine)
-        engine.setSyncListener(listener: MobileSync { [weak self] in self?.changed() })
+        engine.setSyncListener(listener: MobileSync { [weak self] in
+            self?.changed()
+        } progress: { [weak self] in
+            // A progress update alone should not rebuild every list and gallery.
+            guard let self, let current = try? self.engine?.status() else { return }
+            guard status?.serverOnline != current.serverOnline || status?.syncBlock != current.syncBlock else { return }
+            status = current
+        })
     }
 
     func setActive(_ value: Bool) {
+        guard !erased else { return }
         active = value
         updateLiveSync()
         refreshIfStale()
+    }
+
+    func refreshStatus() {
+        guard let engine else { return }
+        ticket += 1 // Discard any overview captured before disconnect or re-pair.
+        status = (try? engine.status()) ?? status
+        updateLiveSync()
+        changed()
+    }
+
+    func disconnect() async throws {
+        guard let engine else { throw CancellationError() }
+        defer { refreshStatus() }
+        try await engine.disconnectServer()
+    }
+
+    func pair(url: String, code: String, device: String) async throws -> ServerStatusView {
+        guard let engine else { throw CancellationError() }
+        defer { refreshStatus() }
+        return try await engine.connectServer(url: url, pairingCode: code, deviceName: device)
+    }
+
+    func signOut(discardUnsent: Bool) async throws -> SignOutView {
+        guard let engine else { throw CancellationError() }
+        let result = try await engine.signOutAndErase(discardUnsent: discardUnsent)
+        guard result.erased else {
+            refreshStatus()
+            return result
+        }
+        // The marker is durable. Stop scheduling work against this library.
+        erased = true
+        active = false
+        ticket += 1
+        pending?.cancel()
+        pending = nil
+        engine.setSyncListener(listener: nil)
+        retiredEngine = engine
+        self.engine = nil
+        return result
     }
 
     private func refreshIfStale() {
@@ -114,12 +165,13 @@ final class MobileModel {
     }
 
     private func updateLiveSync() {
+        guard let engine else { return }
         let next = active && status?.mode == .server
         guard next != live else { return }
         live = next
         if next {
             Task {
-                guard live else { return }
+                guard live, !erased else { return }
                 await engine.startLiveSync()
                 if !live { engine.stopLiveSync() }
             }
@@ -129,12 +181,13 @@ final class MobileModel {
     }
 
     func refresh(quiet: Bool = false) async {
-        guard !refreshing else { return }
+        guard let engine, !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
         if status?.mode != .unconfigured {
             do {
                 _ = try await engine.refresh()
+                guard !erased else { return }
                 feedIcons.retryMissing()
             } catch {
                 if !quiet { message = "Couldn’t refresh. Your local library is still available." }
@@ -144,7 +197,7 @@ final class MobileModel {
     }
 
     func changed() {
-        guard pending == nil else { return }
+        guard !erased, pending == nil else { return }
         pending = Task {
             try? await Task.sleep(for: .milliseconds(150))
             pending = nil
@@ -199,6 +252,7 @@ final class MobileModel {
     }
 
     func reload(initial: Bool = false) async {
+        guard let engine else { return }
         ticket += 1
         let request = ticket
         do {
@@ -231,6 +285,7 @@ final class MobileModel {
     }
 
     func prepareMarkAllRead(_ list: PaneBrowsing.ReadList) -> MobileMarkAllRequest? {
+        guard let engine else { return nil }
         let until = Int64(Date.now.timeIntervalSince1970 * 1000)
         do {
             let request: MobileMarkAllRequest
@@ -257,6 +312,7 @@ final class MobileModel {
     // The bulk API accepts one filter. For Starred within a feed or folder,
     // capture just the matching unread IDs before asking for confirmation.
     private func starredRequest(sources: Set<String>) throws -> MobileMarkAllRequest {
+        guard let engine else { throw CancellationError() }
         let query = ItemQueryView(filter: .starred, unreadOnly: true, keep: [], limit: .max, offset: 0)
         return .starred(ids: try engine.items(query: query).compactMap { item in
             guard item.kind == .feed, let id = item.sourceId, sources.contains(id) else { return nil }
@@ -265,12 +321,16 @@ final class MobileModel {
     }
 
     func markAllRead(_ request: MobileMarkAllRequest) async -> Bool {
+        guard let engine else { return false }
         do {
             switch request {
             case let .list(filter, _, until):
                 _ = try await engine.markAllRead(filter: filter, until: until)
             case let .starred(ids):
-                for id in ids { try await engine.setRead(itemId: id, read: true) }
+                for id in ids {
+                    guard !erased else { return false }
+                    try await engine.setRead(itemId: id, read: true)
+                }
             }
             await reload()
             return true
@@ -282,7 +342,7 @@ final class MobileModel {
     }
 
     func setFullText(source: SourceView, _ mode: FullTextModeView?) async {
-        guard !source.saved, source.sourceRule != mode else { return }
+        guard let engine, !source.saved, source.sourceRule != mode else { return }
         do {
             try engine.setSourceFullTextRule(sourceId: source.id, mode: mode)
             await reload()
@@ -294,6 +354,7 @@ final class MobileModel {
     }
 
     func toggleGallery(_ target: PaneScope) {
+        guard let engine else { return }
         do {
             switch target {
             case let .feed(id):
@@ -310,7 +371,11 @@ final class MobileModel {
 
 private final class MobileSync: SyncListener, Sendable {
     let update: @MainActor @Sendable () -> Void
-    init(_ update: @escaping @MainActor @Sendable () -> Void) { self.update = update }
+    let progress: @MainActor @Sendable () -> Void
+    init(_ update: @escaping @MainActor @Sendable () -> Void, progress: @escaping @MainActor @Sendable () -> Void) {
+        self.update = update
+        self.progress = progress
+    }
     func onChange() { Task { @MainActor in update() } }
-    func onProgress() {}
+    func onProgress() { Task { @MainActor in progress() } }
 }

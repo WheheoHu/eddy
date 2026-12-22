@@ -164,7 +164,7 @@ struct MobilePanes: View {
         .task(id: store.revision) {
             guard let id = selectedItemID else { return }
             let current = await Task.detached(priority: .userInitiated) { [engine = store.engine] in
-                try? engine.item(id: id)
+                try? engine?.item(id: id)
             }.value
             if !Task.isCancelled, let current, id == selectedItemID, current != reading?.item {
                 reading?.item = current
@@ -175,27 +175,31 @@ struct MobilePanes: View {
             browser = link
             return .handled
         })
-        .sheet(item: $browser) { InAppBrowser(url: $0.url, engine: store.engine) }
+        .sheet(item: $browser) { link in
+            if let engine = store.engine { InAppBrowser(url: link.url, engine: engine) }
+        }
         .sheet(item: $action) { selected in
-            MobileActionSheet(action: selected, engine: store.engine, status: store.status,
-                              changed: store.changed, saved: openSaved, subscribed: { id in
-                Task {
-                    await store.reload()
-                    if surfaceMode == .gallery && !store.feeds.contains(where: { $0.id == id && store.included($0) }) {
-                        store.message = "Subscribed. Use Manage Sources in the sidebar to show this feed in Gallery."
-                        return
-                    } else if surfaceMode == .library {
-                        let folder = store.feeds.first { $0.id == id }?.category
-                        choose(folder.map(PaneScope.folder) ?? .subscriptions)
-                    } else {
-                        choose(.feed(id))
+            if let engine = store.engine {
+                MobileActionSheet(action: selected, engine: engine, status: store.status,
+                                  changed: store.changed, saved: openSaved, subscribed: { id in
+                    Task {
+                        await store.reload()
+                        if surfaceMode == .gallery && !store.feeds.contains(where: { $0.id == id && store.included($0) }) {
+                            store.message = "Subscribed. Use Manage Sources in the sidebar to show this feed in Gallery."
+                            return
+                        } else if surfaceMode == .library {
+                            let folder = store.feeds.first { $0.id == id }?.category
+                            choose(folder.map(PaneScope.folder) ?? .subscriptions)
+                        } else {
+                            choose(.feed(id))
+                        }
+                        place = .list
                     }
-                    place = .list
-                }
-            })
-            .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
-            .presentationDragIndicator(.visible)
-            .preferredColorScheme(appAppearance.scheme ?? systemScheme)
+                })
+                .presentationDetents(selected == .settings ? [.large] : [.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(appAppearance.scheme ?? systemScheme)
+            }
         }
         .sheet(item: $translationRules) { target in
             NavigationStack {
@@ -546,8 +550,8 @@ struct MobilePanes: View {
     // would mark an article read before the user ever selected it.
     @ViewBuilder
     private func readerPane(visible: Bool = true, track: PaneTrack? = nil, onBack: (() -> Void)? = nil) -> some View {
-        if canRead, let reading {
-            MobileReader(engine: store.engine, reading: reading,
+        if canRead, let reading, let engine = store.engine {
+            MobileReader(engine: engine, reading: reading,
                          visible: visible, track: track, back: onBack, navigate: navigate, changed: store.changed)
         } else {
             Theme.page.overlay {
@@ -719,7 +723,9 @@ struct MobilePanes: View {
         switch status.mode {
         case .unconfigured: return "Connect an Account"
         case .standalone: return "FreshRSS"
-        case .server: return status.serverOnline ? "Eddy Server" : "Server Offline"
+        case .server:
+            let state = MobileServerState(status)
+            return state.connected ? "Eddy Server" : state.title
         }
     }
 
@@ -793,11 +799,11 @@ struct MobilePanes: View {
         Group {
             if searching {
                 MobileSearch(selectedID: selectedItemID, open: read, state: searchState)
-            } else if surfaceMode == .gallery {
-                MobileGallery(engine: store.engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
+            } else if surfaceMode == .gallery, let engine = store.engine {
+                MobileGallery(engine: engine, scope: scope.galleryScope, unreadOnly: browsing.galleryUnread,
                               rowHeight: galleryHeight, revision: store.revision, changed: store.changed)
-            } else if surfaceMode == .library || scope.isCollection || scope == .reading {
-                MobileShelf(engine: store.engine, volumes: store.shelf(browsing),
+            } else if surfaceMode == .library || scope.isCollection || scope == .reading, let engine = store.engine {
+                MobileShelf(engine: engine, volumes: store.shelf(browsing),
                             covers: surfaceMode == .library && browsing.layout == .covers,
                             selectedID: reading?.volumeID ?? reading?.item.sourceId, open: openVolume,
                             translationRules: showTranslationRules)
@@ -1138,7 +1144,8 @@ struct MobilePanes: View {
         opening?.cancel()
         opening = Task {
             do {
-                let result = try await Task.detached(priority: .userInitiated) { [engine = store.engine, lastItemID] in
+                guard let engine = store.engine else { return }
+                let result = try await Task.detached(priority: .userInitiated) { [lastItemID] in
                     try MobileReading.open(volume, current: lastItemID, engine: engine)
                 }.value
                 guard !Task.isCancelled else { return }
@@ -1159,7 +1166,7 @@ struct MobilePanes: View {
     private func navigate(_ id: String) {
         guard var next = reading, let item = next.contents.first(where: { $0.id == id }) else { return }
         // The directory is a snapshot. A previous visit may have changed this item.
-        next.item = (try? store.engine.item(id: id)) ?? item
+        next.item = (try? store.engine?.item(id: id)) ?? item
         read(next)
     }
 
@@ -1182,7 +1189,8 @@ struct MobilePanes: View {
                 importing = false
             }
             do {
-                let result = try await store.engine.importFile(path: url.path)
+                guard let engine = store.engine else { return }
+                let result = try await engine.importFile(path: url.path)
                 openSaved(result.itemId)
             } catch { store.message = "Couldn’t import this file. Check that it is a readable EPUB or PDF." }
         }
@@ -1191,7 +1199,7 @@ struct MobilePanes: View {
     private func openSaved(_ id: String) {
         Task {
             await store.reload()
-            guard let item = try? store.engine.item(id: id) else {
+            guard let item = try? store.engine?.item(id: id) else {
                 store.message = "This item is not available yet. Refresh your library and try again."
                 return
             }

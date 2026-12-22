@@ -5,7 +5,7 @@ import SwiftUI
 /// rules may change during a sync while the sheet is open.
 struct MobileAIDraft {
     let role: AiRoleView
-    private let originalURL: String?
+    private let original: AiSettingsView
     var api: AiProtocolView
     var baseURL: String
     var model: String
@@ -18,7 +18,7 @@ struct MobileAIDraft {
         self.role = role
         let translation = role == .translation
         let provider = translation ? settings.translationProvider : settings.summaryProvider
-        originalURL = provider?.baseUrl
+        original = settings
         api = provider?.protocol ?? .auto
         baseURL = provider?.baseUrl ?? ""
         model = provider?.model ?? ""
@@ -42,7 +42,8 @@ struct MobileAIDraft {
 
     /// Don't silently send a saved key to another server, even for a test.
     var sameServer: Bool {
-        guard let originalURL, let old = URL(string: originalURL), let endpoint else { return false }
+        let saved = role == .translation ? original.translationProvider : original.summaryProvider
+        guard let originalURL = saved?.baseUrl, let old = URL(string: originalURL), let endpoint else { return false }
         return old.scheme?.lowercased() == endpoint.scheme?.lowercased()
             && old.host?.lowercased() == endpoint.host?.lowercased() && old.port == endpoint.port
     }
@@ -59,18 +60,48 @@ struct MobileAIDraft {
 
     func merged(into current: AiSettingsView) -> AiSettingsView {
         let translation = role == .translation
+        let initial = MobileAIDraft(role: role, settings: original)
+        var latest = MobileAIDraft(role: role, settings: current)
+        if api != initial.api { latest.api = api }
+        if baseURL != initial.baseURL { latest.baseURL = baseURL }
+        if model != initial.model { latest.model = model }
+        if concurrency != initial.concurrency { latest.concurrency = concurrency }
+        if language != initial.language { latest.language = language.mobileTrimmed }
+        if glossary != initial.glossary { latest.glossary = glossary }
+        if syncResults != initial.syncResults { latest.syncResults = syncResults }
         return AiSettingsView(
-            translationProvider: translation ? provider : current.translationProvider,
-            targetLanguage: translation ? language.mobileTrimmed : current.targetLanguage,
-            glossary: translation ? glossary : current.glossary,
-            syncTranslations: translation ? syncResults : current.syncTranslations,
+            translationProvider: translation ? latest.provider : current.translationProvider,
+            targetLanguage: translation ? latest.language : current.targetLanguage,
+            glossary: translation ? latest.glossary : current.glossary,
+            syncTranslations: translation ? latest.syncResults : current.syncTranslations,
             translationDailyLimit: current.translationDailyLimit,
-            summaryProvider: translation ? current.summaryProvider : provider,
-            summaryLanguage: translation ? current.summaryLanguage : language.mobileTrimmed,
-            syncSummaries: translation ? current.syncSummaries : syncResults,
+            summaryProvider: translation ? current.summaryProvider : latest.provider,
+            summaryLanguage: translation ? current.summaryLanguage : latest.language,
+            syncSummaries: translation ? current.syncSummaries : latest.syncResults,
             summaryDailyLimit: current.summaryDailyLimit,
             rules: current.rules
         )
+    }
+
+    func commit(to engine: EddyEngine, removeKey: Bool, newKey: String?, reuseKey: Bool) throws {
+        let current = try engine.aiSettingsSnapshot().settings
+        let updated = merged(into: current)
+        let target = role == .translation ? updated.translationProvider : updated.summaryProvider
+        let action: AiKeyActionView
+        if removeKey {
+            action = .clear
+        } else if let newKey {
+            // A second settings window could have changed the endpoint.
+            guard target?.baseUrl == provider?.baseUrl else { throw URLError(.badURL) }
+            action = .set(key: newKey)
+        } else if reuseKey && !sameServer {
+            guard target?.baseUrl == provider?.baseUrl else { throw URLError(.badURL) }
+            action = .reuseForNewOrigin
+        } else {
+            action = .keep
+        }
+        try engine.commitAiSettings(settings: updated, translation: role == .translation ? action : .keep,
+                                    summary: role == .summary ? action : .keep)
     }
 }
 
@@ -106,7 +137,7 @@ struct MobileAISettings: View {
                 let requiresConsent = usingStoredKey && draft.provider != nil && !draft.sameServer && !reuseKey
                 Button("Test") { test(draft) }.paneAction()
                     .disabled(draft.problem != nil || draft.provider == nil || requiresConsent
-                              || (!usingStoredKey && newKey == nil))
+                              || (newKey == nil && (!usingStoredKey || !draft.sameServer)))
                 Button("Save") { save(draft) }.paneAction(prominent: true)
                     .disabled(draft.problem != nil || requiresConsent || (newKey != nil && draft.provider == nil))
             } else {
@@ -141,6 +172,7 @@ struct MobileAISettings: View {
             if savedKey {
                 if usingStoredKey && values.provider != nil && !values.sameServer {
                     Toggle("Use saved key with the new server", isOn: $reuseKey)
+                    if reuseKey { Text("Save the new server before testing with the saved key.").mobileHint() }
                 }
                 Button(removeKey ? "Keep Saved Key" : "Remove Key on Save") {
                     key = ""
@@ -181,8 +213,9 @@ struct MobileAISettings: View {
     private func load() {
         guard draft == nil else { return }
         do {
-            draft = MobileAIDraft(role: role, settings: try engine.aiSettings())
-            savedKey = engine.hasAiRoleKey(role: role)
+            let snapshot = try engine.aiSettingsSnapshot()
+            draft = MobileAIDraft(role: role, settings: snapshot.settings)
+            savedKey = translation ? snapshot.hasTranslationKey : snapshot.hasSummaryKey
             request.problem = nil
         } catch {
             request.problem = "Couldn’t load AI settings."
@@ -191,24 +224,12 @@ struct MobileAISettings: View {
 
     private func save(_ draft: MobileAIDraft) {
         do {
-            let current = try engine.aiSettings()
-            let updated = draft.merged(into: current)
-            if updated != current { try engine.setAiSettings(settings: updated) }
-            if removeKey || newKey != nil {
-                do {
-                    try engine.setAiRoleKey(role: role, key: removeKey ? nil : newKey)
-                } catch {
-                    // Don't leave the previous key paired with a new endpoint.
-                    if updated != current { try engine.setAiSettings(settings: current) }
-                    request.problem = "Couldn’t update the API key. Unlock this device and try again."
-                    return
-                }
-            }
+            try draft.commit(to: engine, removeKey: removeKey, newKey: newKey, reuseKey: reuseKey)
             key = ""
             changed()
             dismiss()
         } catch {
-            request.problem = "Couldn’t save AI settings. Check the URL and model."
+            request.problem = "Couldn’t save AI settings or update the API key. Unlock this device and check the URL and model."
         }
     }
 
@@ -216,14 +237,9 @@ struct MobileAISettings: View {
         guard let provider = draft.provider else { return }
         let failure = "Test failed. Check the URL, protocol, model and API key."
         request.run("Testing provider…", failure: failure) {
-            let result: AiTestView
-            if translation {
-                result = try await engine.testTranslationProvider(provider: provider, key: newKey,
-                                                                  targetLanguage: draft.language.mobileTrimmed)
-            } else {
-                result = try await engine.testSummaryProvider(provider: provider, key: newKey,
-                                                              summaryLanguage: draft.language.mobileTrimmed)
-            }
+            let result = try await engine.testProviderConnection(role: role, provider: provider, key: newKey,
+                                                                language: draft.language.mobileTrimmed,
+                                                                shareTranslationKey: false)
             // Upstream error text can include the full request or credentials.
             if result.passed == result.total && result.error == nil {
                 request.notice = "\(result.passed) of \(result.total) passed in \(result.elapsedMs) ms."

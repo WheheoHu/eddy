@@ -692,6 +692,42 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(segments["Unread"].isSelected)
     }
 
+    func testSignOutReturnsToFreshLibraryWithoutRelaunch() {
+        startOnPhoneDisplay()
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        app.launch()
+        // Leave an article mounted under the settings sheet during sign-out.
+        if app.frame.width < 1020 {
+            let back = app.buttons["Back to list"].firstMatch
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            back.tap()
+        }
+        let add = app.buttons["Add"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 15))
+        let settings = app.buttons["Settings"].firstMatch
+        if app.frame.width < 700 { app.swipeRight() }
+        else if !settings.exists { app.buttons["Sidebar"].firstMatch.tap() }
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        settings.tap()
+        let server = app.buttons["Eddy Server"].firstMatch
+        if !server.waitForExistence(timeout: 2) || !server.isHittable { app.swipeUp() }
+        server.tap()
+        let erase = app.buttons["Sign Out and Erase Data…"].firstMatch
+        XCTAssertTrue(erase.waitForExistence(timeout: 5))
+        if !erase.isHittable { app.swipeUp() }
+        erase.tap()
+        let confirm = app.buttons["Sign Out and Erase"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        XCTAssertTrue(erase.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        XCTAssertFalse(app.buttons["Reader.progress"].firstMatch.exists)
+    }
+
     func testReaderSettingsAndSeparateAIProviders() {
         startOnPhoneDisplay()
         continueAfterFailure = false

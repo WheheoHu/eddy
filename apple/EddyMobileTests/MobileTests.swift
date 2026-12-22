@@ -567,6 +567,123 @@ extension MobileTests {
         draft.language = "  "
         XCTAssertNotNil(draft.problem)
     }
+
+    private final class FailingKeychain: PlatformServices, @unchecked Sendable {
+        private var secrets: [String: String] = [:]
+        var refused = false
+        func secretsAvailable() -> Bool { true }
+        func secretGet(key: String) -> String? { secrets[key] }
+        func secretSet(key: String, value: String) -> Bool { secrets[key] = value; return true }
+        func secretDelete(key: String) -> Bool { refused = true; return false }
+        func secretClear() -> Bool { secrets.removeAll(); return true }
+        func secretUpdate(values: [String: String], removing: [String]) -> Bool {
+            guard removing.isEmpty else { refused = true; return false }
+            secrets.merge(values) { _, replacement in replacement }
+            return true
+        }
+        func log(level: String, message: String) {}
+    }
+
+    func testHostChangeAndRemovalAreOneTransaction() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let platform = FailingKeychain()
+        let engine = try EddyEngine(dataDir: dir.path, platform: platform, defaultCacheLimit: 64 * 1024 * 1024)
+        try engine.commitAiSettings(settings: aiDefaults, translation: .set(key: UUID().uuidString), summary: .keep)
+        let original = try engine.aiSettingsSnapshot()
+        XCTAssertTrue(original.hasTranslationKey)
+        platform.refused = false
+        var draft = MobileAIDraft(role: .translation, settings: original.settings)
+        draft.baseURL = "https://other.example.invalid"
+        XCTAssertThrowsError(try draft.commit(to: engine, removeKey: true, newKey: nil, reuseKey: false))
+        XCTAssertTrue(platform.refused)
+        XCTAssertEqual(try engine.aiSettingsSnapshot(), original)
+    }
+
+    func testProviderEditsDoNotRevertConcurrentSync() {
+        var local = MobileAIDraft(role: .translation, settings: aiDefaults)
+        local.concurrency = 4
+        local.model = "new"
+        let latest = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "French",
+                                    glossary: "old = ancien", syncTranslations: false, translationDailyLimit: 12,
+                                    summaryProvider: nil, summaryLanguage: "Italian", syncSummaries: true,
+                                    summaryDailyLimit: 20, rules: [])
+        let merged = local.merged(into: latest)
+        XCTAssertEqual(merged.translationProvider?.maxConcurrency, 4)
+        XCTAssertEqual(merged.translationProvider?.model, "new")
+        XCTAssertEqual(merged.targetLanguage, "French")
+        XCTAssertEqual(merged.glossary, latest.glossary)
+        XCTAssertFalse(merged.syncTranslations)
+        XCTAssertEqual(merged.rules, [])
+        var summary = MobileAIDraft(role: .summary, settings: aiDefaults)
+        summary.model = "model"
+        summary.baseURL = "https://summary.example.invalid"
+        XCTAssertEqual(summary.merged(into: latest).summaryLanguage, "Italian")
+        XCTAssertTrue(summary.merged(into: latest).syncSummaries)
+    }
+
+    private final class AccountEngine: EddyEngine, @unchecked Sendable {
+        var paired = true
+        var block: SyncBlock? = .revoked(message: "Removed")
+        override func setSyncListener(listener: SyncListener?) {}
+        override func status() throws -> StatusView {
+            StatusView(mode: paired ? .server : .unconfigured, account: nil, lastRefresh: nil, lastError: nil,
+                       serverOnline: paired, syncBlock: block, pendingUploads: 0, rejectedUploads: 0,
+                       offlineRefresh: false, sync: nil)
+        }
+        override func disconnectServer() async throws { paired = false; block = nil }
+        override func connectServer(url: String, pairingCode: String, deviceName: String) async throws -> ServerStatusView {
+            XCTAssertFalse(paired)
+            paired = true
+            return ServerStatusView(url: url, serverId: "new", account: nil, cursor: 0,
+                                    videoCapable: false, version: "test", docSchema: nil)
+        }
+        override func signOutAndErase(discardUnsent: Bool) async throws -> SignOutView {
+            SignOutView(erased: discardUnsent, unsent: discardUnsent ? 0 : 3)
+        }
+        override func overview() throws -> OverviewView { throw CancellationError() }
+    }
+
+    @MainActor
+    func testRevokedDeviceCanDisconnectAndPairThenConfirmUnsentErase() async throws {
+        let engine = AccountEngine(noHandle: .init())
+        let model = MobileModel(engine: engine)
+        model.refreshStatus()
+        XCTAssertEqual(model.status?.syncBlock, .revoked(message: "Removed"))
+        try await model.disconnect()
+        XCTAssertEqual(model.status?.mode, .unconfigured)
+        _ = try await model.pair(url: "https://example.invalid", code: "test", device: "Test")
+        XCTAssertEqual(model.status?.mode, .server)
+        XCTAssertNil(model.status?.syncBlock)
+        let warning = try await model.signOut(discardUnsent: false)
+        XCTAssertEqual(warning.unsent, 3)
+        XCTAssertFalse(model.erased)
+        _ = try await model.signOut(discardUnsent: true)
+        XCTAssertTrue(model.erased)
+        XCTAssertNil(model.engine)
+        XCTAssertTrue(model.retiredEngine === engine)
+    }
+
+    func testOnlineServerNeverMasksSyncBlock() throws {
+        let engine = AccountEngine(noHandle: .init())
+        let holds: [(SyncBlock, String)] = [
+            (.upgradePending(message: "Test"), "Sync Paused — Waiting for Other Devices to Upgrade"),
+            (.upgradeRequired(message: "Test"), "Update Required"),
+            (.revoked(message: "Test"), "Device Removed"),
+            (.offline(message: "Test"), "Offline")
+        ]
+        for (hold, title) in holds {
+            engine.block = hold
+            let state = MobileServerState(try engine.status())
+            XCTAssertFalse(state.connected)
+            XCTAssertEqual(state.title, title)
+            XCTAssertTrue(state.detail?.contains("Test") == true)
+        }
+        engine.block = nil
+        XCTAssertTrue(MobileServerState(try engine.status()).connected)
+        engine.paired = false
+        XCTAssertFalse(MobileServerState(try engine.status()).connected)
+    }
 }
 
 extension MobileTests {
