@@ -14,6 +14,7 @@ final class ActiveExportState: Identifiable {
     var completed: UInt32 = 0
     var total: UInt32 = 0
     var cancelled = false
+    @ObservationIgnored var renderTask: Task<Void, Error>?
 
     init(id: String, title: String, format: ExportFormatView, phase: String = "Preparing export…") {
         self.id = id
@@ -206,6 +207,7 @@ extension AppModel {
     func cancelActiveExport() {
         guard let active = activeExport else { return }
         active.cancelled = true
+        active.renderTask?.cancel()
         active.phase = "Canceling…"
         engine?.cancelExport(jobId: active.id)
     }
@@ -316,10 +318,16 @@ extension AppModel {
             state.total = progress.total
         }
 
+        // Both core passthroughs and the PDF writer must finish before the
+        // destination is touched. A sibling keeps the final rename atomic.
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".eddy-\(jobID).\(destination.pathExtension)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+
         let request = ExportRequestView(
             jobId: jobID,
             targetId: targetID,
-            destinationPath: destination.path,
+            destinationPath: staging.path,
             scope: choices.scope,
             mode: choices.mode,
             includeSummary: includeSummary
@@ -336,43 +344,36 @@ extension AppModel {
                 case .copiedOriginal:
                     break
                 case let .prepared(payload):
-                    if state.cancelled { throw PDFExporter.ExportRenderError.cancelled }
+                    guard !state.cancelled else { return }
                     state.phase = "Typesetting PDF…"
                     state.completed = 0
                     state.total = 1
 
-                    var imageMap: [String: Data] = [:]
-                    for ch in payload.chapters {
-                        for block in ch.blocks {
-                            if case let .image(src, _, _, _, _) = block.kind, imageMap[src] == nil {
-                                if state.cancelled { throw PDFExporter.ExportRenderError.cancelled }
-                                if let img = try? await engine.image(url: src, page: nil) {
-                                    imageMap[src] = Data(img.bytes)
-                                }
-                            }
-                        }
-                    }
-
+                    let assets = try await PDFExporter.prepareAssets(
+                        for: payload, engine: engine, isCancelled: { state.cancelled || Task.isCancelled }
+                    )
                     let fonts = ReaderFonts.stored
-                    let flagBox = CancelFlagBox(state)
-                    try await Task.detached(priority: .userInitiated) {
+                    let render = Task.detached(priority: .userInitiated) {
                         try PDFExporter.render(
                             payload: payload,
-                            images: imageMap,
-                            destination: destination,
-                            fonts: fonts,
-                            translatedRuns: { text in
-                                engine.translatedRuns(text: text)
-                            },
-                            isCancelled: { flagBox.isCancelled }
+                            assets: assets,
+                            destination: staging,
+                            fonts: fonts
                         )
-                    }.value
+                    }
+                    state.renderTask = render
+                    defer { state.renderTask = nil }
+                    try await withTaskCancellationHandler {
+                        try await render.value
+                    } onCancel: {
+                        render.cancel()
+                    }
                 }
             }
 
-            if state.cancelled {
-                try? FileManager.default.removeItem(at: destination)
-                return
+            guard !state.cancelled, !Task.isCancelled else { return }
+            guard rename(staging.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
 
             notice = Notice(
@@ -380,45 +381,8 @@ extension AppModel {
                 kind: .exported(path: destination.path)
             )
         } catch {
-            if state.cancelled || error.localizedDescription.localizedCaseInsensitiveContains("canceled") {
-                try? FileManager.default.removeItem(at: destination)
-                return
-            }
+            if state.cancelled || error is CancellationError { return }
             report(error)
         }
-    }
-}
-
-private final class CancelFlagBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-
-    @MainActor
-    init(_ state: ActiveExportState) {
-        cancelled = state.cancelled
-        observe(state)
-    }
-
-    @MainActor
-    private func observe(_ state: ActiveExportState) {
-        withObservationTracking {
-            _ = state.cancelled
-        } onChange: { [weak self, weak state] in
-            Task { @MainActor in
-                guard let self, let state else { return }
-                self.lock.lock()
-                self.cancelled = state.cancelled
-                self.lock.unlock()
-                if !state.cancelled {
-                    self.observe(state)
-                }
-            }
-        }
-    }
-
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
     }
 }
