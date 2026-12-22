@@ -195,6 +195,8 @@ struct ReaderCommand: Equatable {
 struct MediaRequest: Identifiable {
     let id = UUID()
     let entry: GalleryEntryView
+    /// A specific article video takes precedence over the item's gallery cache.
+    var selectedVideo: MediaSetView?
 }
 
 /// A list of subscription articles, as "Mark All as Read" sees it.
@@ -1442,7 +1444,10 @@ final class AppModel {
         let kind: MediaTypeView = value("kind") == "embed" ? .embed : .video
         let video = MediaItemView(kind: kind, src: src, poster: value("poster"), width: nil, height: nil, duration: nil, hasAudio: true, provider: nil)
         let set = MediaSetView(status: .ready, items: [video], thumbnail: value("poster"))
-        mediaRequest = MediaRequest(entry: GalleryEntryView(item: item, media: set, thumbnail: value("poster")))
+        mediaRequest = MediaRequest(
+            entry: GalleryEntryView(item: item, media: nil, thumbnail: value("poster")),
+            selectedVideo: set
+        )
     }
 
     /// After a thumbnail fails: drops the media the sites removed.

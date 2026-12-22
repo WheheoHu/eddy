@@ -36,6 +36,7 @@ struct MediaViewer: View {
     @State private var pageOffset: CGFloat = 0
     /// A picture is sliding into place.
     @State private var turning = false
+    @State private var motionGeneration = 0
     @FocusState private var focused: Bool
 
     /// Seconds a Left or Right press moves a video.
@@ -49,7 +50,11 @@ struct MediaViewer: View {
 
     private var index: Int { entries.firstIndex { $0.id == current } ?? 0 }
     private var entry: GalleryEntryView { entries[index] }
-    private var items: [MediaItemView] { media.set(for: entry)?.items ?? [] }
+    private var selectedVideo: MediaSetView? {
+        guard let request = model.mediaRequest, request.entry.id == current else { return nil }
+        return request.selectedVideo
+    }
+    private var items: [MediaItemView] { (selectedVideo ?? media.set(for: entry))?.items ?? [] }
     private var currentItem: MediaItemView? { items.indices.contains(playback.page) ? items[playback.page] : nil }
     private var starred: Bool { model.item(entry.item.id)?.starred ?? entry.item.starred }
     private var scrubs: Bool { items.count <= 1 && currentItem?.kind == .video }
@@ -67,14 +72,14 @@ struct MediaViewer: View {
                 // after wait to its sides the same way.
                 let insets = Self.insets(pictures: items.count)
                 if items.count > 1 {
-                    if playback.page > 0 {
+                    if items.indices.contains(playback.page - 1) {
                         PicturePreview(item: items[playback.page - 1], insets: insets).offset(x: pageOffset - stageWidth, y: dragOffset)
                     }
-                    if playback.page < items.count - 1 {
+                    if items.indices.contains(playback.page + 1) {
                         PicturePreview(item: items[playback.page + 1], insets: insets).offset(x: pageOffset + stageWidth, y: dragOffset)
                     }
                 }
-                MediaStage(entry: entry, media: media, playback: playback, muted: $muted, insets: insets)
+                MediaStage(entry: entry, media: media, playback: playback, muted: $muted, insets: insets, selectedVideo: selectedVideo)
                     .offset(x: pageOffset, y: dragOffset)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,10 +90,19 @@ struct MediaViewer: View {
             }
         }
         .overlay(alignment: .top) { topBar }
-        .overlay(alignment: .bottom) { if items.count > 1 { MediaStrip(items: items, page: $playback.page).background(.black.opacity(0.4)) } }
+        .overlay(alignment: .bottom) {
+            if items.count > 1 {
+                MediaStrip(items: items, page: Binding(get: { playback.page }, set: { page in
+                    guard items.indices.contains(page) else { return }
+                    cancelMotion()
+                    playback.page = page
+                }))
+                .background(.black.opacity(0.4))
+            }
+        }
         .overlay(alignment: .trailing) { itemButtons }
-        .overlay(alignment: .leading) { if items.count > 1, playback.page > 0 { MediaPageButton(by: -1, turn: turn) } }
-        .overlay(alignment: .trailing) { if items.count > 1, playback.page < items.count - 1 { MediaPageButton(by: 1, turn: turn).padding(.trailing, 52) } }
+        .overlay(alignment: .leading) { if items.count > 1, items.indices.contains(playback.page - 1) { MediaPageButton(by: -1, turn: turn) } }
+        .overlay(alignment: .trailing) { if items.count > 1, items.indices.contains(playback.page + 1) { MediaPageButton(by: 1, turn: turn).padding(.trailing, 52) } }
         .background(WindowReader { scroll.window = $0 })
         .environment(\.colorScheme, .dark)
         .focusable()
@@ -99,6 +113,7 @@ struct MediaViewer: View {
             scroll.start()
         }
         .onDisappear {
+            cancelMotion()
             scroll.stop()
             model.viewedItemID = nil
         }
@@ -118,7 +133,25 @@ struct MediaViewer: View {
         // What the scroll does is worked out from the item showing: told
         // again when that changes, or a swipe would still start from the
         // item before and land back on this one.
-        .onChange(of: current) { configureScroll() }
+        .onChange(of: current) {
+            cancelMotion()
+            playback.page = 0
+            configureScroll()
+        }
+        .onChange(of: items.count) {
+            if !items.indices.contains(playback.page) {
+                cancelMotion()
+                playback.page = 0
+            }
+        }
+    }
+
+    private func cancelMotion() {
+        motionGeneration += 1
+        sliding = false
+        turning = false
+        dragOffset = 0
+        pageOffset = 0
     }
 
     private var topBar: some View {
@@ -218,21 +251,27 @@ struct MediaViewer: View {
     /// Slides the next (`by` 1) or previous item into place, from wherever
     /// a drag left things; at the ends the items spring back.
     private func slide(_ by: Int) {
-        guard !sliding else { return }
+        guard !sliding, !turning else { return }
         guard let target = neighbor(by) else {
             withAnimation(.spring(duration: 0.3)) { dragOffset = 0 }
             return
         }
         sliding = true
+        motionGeneration += 1
+        let generation = motionGeneration
+        let source = current
         let id = entries[target].id
         withAnimation(.easeOut(duration: 0.22)) {
             dragOffset = by > 0 ? -stageHeight : stageHeight
         } completion: {
+            guard generation == motionGeneration, source == current else { return }
             var still = Transaction()
             still.disablesAnimations = true
             withTransaction(still) {
-                current = id
+                playback.page = 0
+                pageOffset = 0
                 dragOffset = 0
+                current = id
             }
             sliding = false
         }
@@ -249,13 +288,17 @@ struct MediaViewer: View {
             return
         }
         turning = true
+        motionGeneration += 1
+        let generation = motionGeneration
+        let source = current
         withAnimation(.easeOut(duration: 0.22)) {
             pageOffset = by > 0 ? -stageWidth : stageWidth
         } completion: {
+            guard generation == motionGeneration, source == current else { return }
             var still = Transaction()
             still.disablesAnimations = true
             withTransaction(still) {
-                playback.page = target
+                if items.indices.contains(target) { playback.page = target }
                 pageOffset = 0
             }
             turning = false
@@ -343,7 +386,8 @@ struct MediaStage: View {
     /// Room left for the controls laid over the stage.
     var insets = EdgeInsets()
 
-    private var mediaSet: MediaSetView? { media.set(for: entry) }
+    var selectedVideo: MediaSetView?
+    private var mediaSet: MediaSetView? { selectedVideo ?? media.set(for: entry) }
     private var items: [MediaItemView] { mediaSet?.items ?? [] }
     private var current: MediaItemView? { items.indices.contains(playback.page) ? items[playback.page] : nil }
 
@@ -376,9 +420,11 @@ struct MediaStage: View {
             playback.page = 0
             playback.playing = true
             model.markOpened(entry.item.id)
-            guard entry.media == nil || mediaSet?.status == .failed else { return }
+            playback.resolving = false
+            guard selectedVideo == nil, entry.media == nil || mediaSet?.status == .failed else { return }
             playback.resolving = true
             await media.resolve(entry.item.id)
+            guard !Task.isCancelled else { return }
             playback.resolving = false
         }
     }
@@ -411,8 +457,8 @@ struct MediaStrip: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(items.indices, id: \.self) { i in
-                        StripThumbnail(item: items[i], selected: i == page)
+                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                        StripThumbnail(item: item, selected: i == page)
                             .id(i)
                             .onTapGesture { page = i }
                             .accessibilityAddTraits(.isButton)
@@ -425,6 +471,7 @@ struct MediaStrip: View {
             }
             .frame(maxWidth: .infinity)
             .onChange(of: page, initial: true) { _, now in
+                guard items.indices.contains(now) else { return }
                 withAnimation(.easeInOut(duration: 0.15)) { proxy.scrollTo(now, anchor: .center) }
             }
         }

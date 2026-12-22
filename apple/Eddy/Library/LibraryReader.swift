@@ -35,8 +35,16 @@ struct LibraryReader: View {
 
     private var entries: [ItemView] {
         switch book.kind {
-        case let .feed(sourceID): model.items(.source(id: sourceID), limit: 300)
-        case let .entry(entry): entry.seriesId.map { model.chapters($0) } ?? model.item(entry.id).map { [$0] } ?? []
+        case let .feed(sourceID):
+            var page = model.items(.source(id: sourceID), limit: 300)
+            // Palette and cross-mode jumps may name an older subscription article.
+            if let id = model.currentItemID, !page.contains(where: { $0.id == id }),
+               let target = model.item(id), target.kind == .feed, target.sourceId == sourceID {
+                page.append(target)
+            }
+            return page
+        case let .entry(entry):
+            return entry.seriesId.map { model.chapters($0) } ?? model.item(entry.id).map { [$0] } ?? []
         }
     }
 
