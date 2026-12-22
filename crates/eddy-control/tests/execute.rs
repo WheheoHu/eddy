@@ -140,6 +140,15 @@ async fn items_are_marked_tagged_and_deleted_by_id() {
     let one = add(&engine, "One", "First text.").await.id;
     let two = add(&engine, "Two", "Second text.").await.id;
 
+    engine.mark_unread(std::slice::from_ref(&one)).unwrap();
+    let opened = serde_json::from_value(serde_json::json!({
+        "cmd":"items.mark","args":{"ids":[one],"mark":"opened"}
+    }))
+    .unwrap();
+    let _: Count = run(&engine, opened).await;
+    let item = engine.item(&one).unwrap().unwrap().item;
+    assert!(item.read && !item.finished);
+
     // One wrong ID and nothing is changed.
     let missing = refused(
         &engine,
@@ -178,6 +187,7 @@ async fn items_are_marked_tagged_and_deleted_by_id() {
         },
     )
     .await;
+    assert!(engine.item(&one).unwrap().unwrap().item.finished);
 
     let tagged: ItemTags = run(
         &engine,

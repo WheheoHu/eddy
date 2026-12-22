@@ -817,12 +817,18 @@ impl Store {
         sync: bool,
     ) -> Result<()> {
         self.with(|c| {
-            c.execute(
-                "INSERT INTO ai_artifacts(key,item_id,kind,content_hash,lang,model,payload,sync,uploaded,created_at)
-                 VALUES(?,?,?,?,?,?,?,?,0,?)
-                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, model=excluded.model, sync=excluded.sync, uploaded=0, created_at=excluded.created_at",
+            let tx = c.transaction()?;
+            // A forced translation can delete and reinsert a key while an
+            // upload is in flight. Never reuse a revision after deletion.
+            tx.execute("INSERT INTO meta(key,value) VALUES('ai.revision',1)
+                        ON CONFLICT(key) DO UPDATE SET value=value+1", [])?;
+            tx.execute(
+                "INSERT INTO ai_artifacts(key,item_id,kind,content_hash,lang,model,payload,sync,uploaded,created_at,revision)
+                 VALUES(?,?,?,?,?,?,?,?,0,?,(SELECT value FROM meta WHERE key='ai.revision'))
+                 ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, model=excluded.model, sync=excluded.sync, uploaded=0, created_at=excluded.created_at, revision=excluded.revision",
                 params![key, item_id, kind, content_hash, lang, model, payload, sync, now_ms()],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -887,27 +893,26 @@ impl Store {
         })
     }
 
-    /// Removes cached AI artifacts of the given kinds for an item's content
-    /// version (e.g. before a forced re-translation so resuming never mixes
-    /// stale cached batches back in).
-    pub fn delete_ai_artifacts(
+    /// Drop only this translation and its resumable work. Older batch
+    /// keys did not include a result key, so scope those by language.
+    pub fn delete_translation(
         &self,
         item_id: &str,
-        content_hash: &str,
-        kinds: &[&str],
+        hash: &str,
+        language: &str,
+        key: &str,
     ) -> Result<()> {
         self.with(|c| {
-            for kind in kinds {
-                c.execute(
-                    "DELETE FROM ai_artifacts WHERE item_id=? AND content_hash=? AND kind=?",
-                    params![item_id, content_hash, kind],
-                )?;
-            }
+            c.execute(
+                "DELETE FROM ai_artifacts WHERE item_id=?1 AND content_hash=?2 AND
+                 (key IN (?3, ?3 || '.partial') OR (kind='translation_batch' AND lang=?4))",
+                params![item_id, hash, key, language],
+            )?;
             Ok(())
         })
     }
 
-    /// Synced artifacts not yet uploaded: (key, item_id, kind, content_hash, lang, model, payload).
+    /// Synced artifacts not yet uploaded: (key, item_id, kind, content_hash, lang, model, payload, revision).
     #[allow(clippy::type_complexity)]
     pub fn unuploaded_ai_artifacts(
         &self,
@@ -920,22 +925,26 @@ impl Store {
             Option<String>,
             Option<String>,
             String,
+            i64,
         )>,
     > {
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT key,item_id,kind,content_hash,lang,model,payload FROM ai_artifacts WHERE sync=1 AND uploaded=0",
+                "SELECT key,item_id,kind,content_hash,lang,model,payload,revision FROM ai_artifacts WHERE sync=1 AND uploaded=0",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
-    pub fn mark_ai_artifacts_uploaded(&self, keys: &[String]) -> Result<()> {
+    pub fn mark_ai_artifacts_uploaded(&self, keys: &[(String, i64)]) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
-            for key in keys {
-                tx.execute("UPDATE ai_artifacts SET uploaded=1 WHERE key=?", [key])?;
+            for (key, revision) in keys {
+                tx.execute(
+                    "UPDATE ai_artifacts SET uploaded=1 WHERE key=? AND revision=?",
+                    params![key, revision],
+                )?;
             }
             tx.commit()?;
             Ok(())

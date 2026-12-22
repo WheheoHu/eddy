@@ -149,7 +149,10 @@ impl EddyEngine {
 
     /// Whether the item belongs in the Gallery.
     pub fn in_gallery(&self, item_id: String) -> R<bool> {
-        let row = self.engine.item(&item_id)?.ok_or(EddyError::NotFound)?;
+        let row = self
+            .engine
+            .item(&item_id)?
+            .ok_or(eddy_core::EngineError::NotFound)?;
         Ok(self.engine.in_gallery(&row)?)
     }
 }

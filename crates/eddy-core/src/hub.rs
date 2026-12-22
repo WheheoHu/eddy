@@ -118,8 +118,8 @@ impl HubUpstream {
             let mut ops = Vec::new();
             let mut keys = Vec::new();
             let mut bytes = 0;
-            while let Some((key, item_id, kind, content_hash, lang, model, payload)) = artifacts
-                .next_if(|a| {
+            while let Some((key, item_id, kind, content_hash, lang, model, payload, revision)) =
+                artifacts.next_if(|a| {
                     ops.is_empty()
                         || (ops.len() < ARTIFACT_BATCH && bytes + a.6.len() <= ARTIFACT_BATCH_BYTES)
                 })
@@ -133,7 +133,7 @@ impl HubUpstream {
                     field: fields::CREATE.into(),
                     value: serde_json::json!({ "item_id": item_id, "kind": kind, "content_hash": content_hash, "lang": lang, "model": model, "payload": payload }),
                 });
-                keys.push(key);
+                keys.push((key, revision));
             }
             self.client.push(ops).await?;
             inner.store.mark_ai_artifacts_uploaded(&keys)?;
@@ -508,8 +508,9 @@ impl Inner {
     /// not wait for another timeout.
     pub(crate) fn reachable_hub_client(&self) -> Option<SyncClient> {
         if self
-            .hub_down_since
+            .hub_health
             .lock()
+            .down_since
             .is_some_and(|at| at.elapsed() < OFFLINE_GRACE)
         {
             return None;
@@ -694,7 +695,7 @@ impl Engine {
             .collect();
         inner.store.clear_upstream_pending(&pending)?;
         *inner.upstream.write() = Some(Arc::new(HubUpstream { client }));
-        *inner.hub_down_since.lock() = None;
+        inner.note_sync(&Ok(()));
         let cursor = inner
             .store
             .meta_get(CURSOR_META)?
@@ -723,7 +724,7 @@ impl Engine {
         inner.store.meta_delete(URL_META)?;
         inner.store.meta_delete(CURSOR_META)?;
         inner.store.meta_delete(SERVER_ACCOUNT_META)?;
-        *inner.hub_down_since.lock() = None;
+        inner.note_sync(&Ok(()));
         let direct = inner.direct.read().clone();
         if direct.is_some() {
             inner.store.requeue_unuploaded_for_upstream()?;
@@ -736,14 +737,16 @@ impl Engine {
         let Some(client) = self.inner.hub_client() else {
             return Ok(None);
         };
-        let info = client.info().await;
-        self.inner
-            .note_hub(&info.as_ref().map(|_| ()).map_err(|e| match e {
-                SyncError::Network(m) => EngineError::Offline(m.clone()),
-                other => EngineError::Network(other.to_string()),
-            }));
+        let info = client
+            .info()
+            .await
+            .and_then(|info| {
+                info.check_protocol()?;
+                Ok(info)
+            })
+            .map_err(EngineError::from);
+        self.inner.note_hub(&info);
         let info = info?;
-        info.check_protocol()?;
         self.inner.adopt_server(&info)?;
         let cursor = self
             .inner
@@ -863,7 +866,7 @@ impl Engine {
                             .store
                             .upload_counts()
                             .is_ok_and(|(pending, _)| pending > 0);
-                    *engine.inner.hub_down_since.lock() = None;
+                    engine.inner.note_hub(&Ok(()));
                     if cursor > local || pending {
                         if let Err(e) = engine.refresh().await {
                             engine

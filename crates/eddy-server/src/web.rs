@@ -167,7 +167,9 @@ fn not_found() -> ApiError {
 fn map_engine_error(e: EngineError) -> ApiError {
     let status = match &e {
         EngineError::NotFound => StatusCode::NOT_FOUND,
-        EngineError::Invalid(_) | EngineError::NotConfigured => StatusCode::BAD_REQUEST,
+        EngineError::ProviderChanged { .. }
+        | EngineError::Invalid(_)
+        | EngineError::NotConfigured => StatusCode::BAD_REQUEST,
         EngineError::Network(_) | EngineError::Offline(_) | EngineError::Upstream(_) => {
             StatusCode::BAD_GATEWAY
         }

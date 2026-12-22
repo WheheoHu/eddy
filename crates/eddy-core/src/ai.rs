@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use crate::content::LoadedDocument;
 use crate::engine::{Engine, Inner};
-use crate::{EngineError, LogLevel, Result};
+use crate::{AiPlan, EngineError, LogLevel, Result, RunOptions, TranslationRun};
 
 const LEGACY_AI_KEY: &str = "ai:api-key";
 const TRANSLATE_AI_KEY: &str = "ai:translate:api-key";
@@ -380,19 +380,23 @@ fn read_translations(
 }
 
 fn today() -> String {
-    // UTC day; good enough for a soft daily budget.
+    // The per-role quota resets at the UTC day boundary.
     let days = eddy_model::now_ms() / 86_400_000;
     format!("d{days}")
 }
 
 /// Waits for a slot in the role's concurrency limit before each request.
-struct Limited {
+struct Limited<'a> {
     inner: ChatProvider,
     gate: Arc<Semaphore>,
+    store: &'a eddy_store::Store,
+    role: AiRole,
+    limit: Option<u32>,
+    run: Option<&'a TranslationRun>,
 }
 
 #[async_trait]
-impl Provider for Limited {
+impl Provider for Limited<'_> {
     fn cache_identity(&self) -> String {
         self.inner.cache_identity()
     }
@@ -403,6 +407,25 @@ impl Provider for Limited {
 
     async fn complete(&self, messages: &[ChatMessage]) -> std::result::Result<String, AiError> {
         let _permit = self.gate.acquire().await;
+        // Charge at the actual dispatch boundary. This includes retries
+        // and smaller sub-batches after a malformed provider response.
+        if let Some(run) = self.run
+            && !run.may_dispatch().await
+        {
+            return Err(AiError::Config("Translation paused.".into()));
+        }
+        let day = self.role.usage_day_key();
+        let reserved = match self.limit {
+            Some(limit) => self.store.reserve_ai_usage(&day, limit),
+            None => self.store.add_ai_usage(&day, 1).map(|_| true),
+        }
+        .map_err(|e| AiError::Config(e.to_string()))?;
+        if !reserved {
+            if let Some(run) = self.run {
+                run.cancel();
+            }
+            return Err(AiError::Config("Automatic AI daily limit reached.".into()));
+        }
         self.inner.complete(messages).await
     }
 }
@@ -689,12 +712,12 @@ impl Inner {
         Ok(self.store.ai_usage_today(&role.usage_day_key())?)
     }
 
-    fn record_role_usage(&self, role: AiRole, count: u32) -> Result<()> {
-        self.store.add_ai_usage(&role.usage_day_key(), count)?;
-        Ok(())
-    }
-
-    fn provider_for(&self, role: AiRole) -> Result<(AiSettings, Arc<dyn Provider>)> {
+    fn provider_for<'a>(
+        &'a self,
+        role: AiRole,
+        automatic: bool,
+        run: Option<&'a TranslationRun>,
+    ) -> Result<(AiSettings, Limited<'a>)> {
         let _lock = self.ai_config.lock();
         let settings = self.read_settings()?;
         let (provider_cfg, missing_provider_msg, missing_key_msg) = match role {
@@ -714,23 +737,21 @@ impl Inner {
         let key = keys[role.index()]
             .as_ref()
             .ok_or_else(|| EngineError::Invalid(missing_key_msg.into()))?;
-        let provider = self.limited_provider(role, p, key.for_url(&p.base_url)?)?;
-        Ok((settings, provider))
-    }
-
-    /// A provider whose requests share the role's concurrency limit.
-    fn limited_provider(
-        &self,
-        role: AiRole,
-        p: &ProviderSettings,
-        key: &str,
-    ) -> Result<Arc<dyn Provider>> {
-        let provider = ChatProvider::new(p.protocol, &p.base_url, &p.model, key)
-            .map_err(|e| EngineError::Invalid(e.to_string()))?;
-        Ok(Arc::new(Limited {
+        let provider =
+            ChatProvider::new(p.protocol, &p.base_url, &p.model, key.for_url(&p.base_url)?)
+                .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let limited = Limited {
             inner: provider,
             gate: self.role_gate(role, p.concurrency()),
-        }))
+            store: &self.store,
+            role,
+            run,
+            limit: automatic.then_some(match role {
+                AiRole::Translation => settings.translation_daily_limit,
+                AiRole::Summary => settings.summary_daily_limit,
+            }),
+        };
+        Ok((settings, limited))
     }
 
     /// The per-role semaphore, replaced when the configured size changes;
@@ -766,31 +787,31 @@ impl Inner {
 
     pub(crate) async fn translate(
         &self,
-        item_id: &str,
-        force: bool,
+        plan: &AiPlan,
+        opts: RunOptions,
         on_batch: Option<BatchCallback>,
         completed: &[String],
+        run: &TranslationRun,
     ) -> Result<TranslationResult> {
-        let (settings, provider) = self.provider_for(AiRole::Translation)?;
+        let item_id = plan.item.as_str();
+        let force = opts.force;
+        let (settings, provider) =
+            self.provider_for(AiRole::Translation, opts.automatic, Some(run))?;
         let (doc, title) = self.ai_document(item_id)?;
+        plan.validate(&doc.version.hash, &settings)?;
         let segments = article_segments(&doc.document, title);
         let target = settings.target_language.clone();
         let identity = provider.cache_identity();
-        let item_key = crate::routing::result_key(item_id, &doc.version.hash, &settings, false);
-        // A fresh run starts uncancelled.
-        self.translation_cancels.lock().remove(item_id);
+        let item_key = plan.key.as_str();
         if force {
             // Clear cached translation, partial progress and batch results for
             // this version so cancelling and continuing a retry never mixes
             // stale cached batches back in.
-            self.store.delete_ai_artifacts(
-                item_id,
-                &doc.version.hash,
-                &["translation", "translation_partial", "translation_batch"],
-            )?;
+            self.store
+                .delete_translation(item_id, &doc.version.hash, &target, item_key)?;
         }
         if !force
-            && let Some(payload) = self.store.ai_artifact(&item_key)?
+            && let Some(payload) = self.store.ai_artifact(item_key)?
             && let Ok(segments) = read_translations(&payload, &segments)
         {
             if let Some(cb) = &on_batch {
@@ -882,10 +903,14 @@ impl Inner {
             .as_ref()
             .map_or(1, ProviderSettings::concurrency);
         let mut in_flight = FuturesUnordered::new();
-        let mut stopped = self.translation_cancels.lock().remove(item_id);
+        let mut incomplete = false;
         let mut failure = None;
         loop {
-            while !stopped && failure.is_none() && in_flight.len() < limit && !pending.is_empty() {
+            while !run.stopped()
+                && failure.is_none()
+                && in_flight.len() < limit
+                && !pending.is_empty()
+            {
                 let focus = self
                     .translation_focus
                     .lock()
@@ -894,7 +919,7 @@ impl Inner {
                     .unwrap_or(0);
                 let i = pending.remove(nearest(&pending, focus));
                 let (provider, batch, key, target, glossary, hash) = (
-                    provider.as_ref(),
+                    &provider,
                     &batches[i],
                     &keys[i],
                     &target,
@@ -912,12 +937,15 @@ impl Inner {
                                 .ai_artifact(key)?
                                 .and_then(|p| read_translations(&p, batch).ok())
                         {
-                            return Ok(r);
+                            return Ok(Some(r));
                         }
-                        self.record_role_usage(AiRole::Translation, 1)?;
-                        let r = eddy_ai::translate_batch(provider, batch, target, glossary)
+                        let r = match eddy_ai::translate_batch(provider, batch, target, glossary)
                             .await
-                            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+                        {
+                            Ok(r) => r,
+                            Err(_) if run.stopped() => return Ok(None),
+                            Err(e) => return Err(EngineError::Invalid(e.to_string())),
+                        };
                         self.store.put_ai_artifact(
                             key,
                             item_id,
@@ -928,7 +956,7 @@ impl Inner {
                             &serde_json::to_string(&r)?,
                             false,
                         )?;
-                        Ok::<HashMap<String, String>, EngineError>(r)
+                        Ok(Some(r))
                     }
                     .await
                 });
@@ -937,24 +965,24 @@ impl Inner {
                 break;
             };
             match result {
-                Ok(r) => {
+                Ok(Some(r)) => {
                     if let Some(cb) = &on_batch {
                         cb(&r);
                     }
                     all.extend(r);
                 }
+                Ok(None) => incomplete = true,
                 Err(e) => {
                     failure.get_or_insert(e);
                 }
             }
-            stopped |= self.translation_cancels.lock().remove(item_id);
         }
         drop(in_flight);
         if let Some(e) = failure {
             save_partial(&all)?;
             return Err(e);
         }
-        if !pending.is_empty() {
+        if incomplete || !pending.is_empty() {
             save_partial(&all)?;
             return Ok(TranslationResult {
                 content_hash: doc.version.hash.clone(),
@@ -976,14 +1004,14 @@ impl Inner {
             });
         }
         self.store.put_ai_artifact(
-            &item_key,
+            item_key,
             item_id,
             "translation",
             &doc.version.hash,
             Some(&target),
             Some(provider.model()),
             &serde_json::to_string(&all)?,
-            settings.sync_translations,
+            plan.sync,
         )?;
         Ok(TranslationResult {
             content_hash: doc.version.hash,
@@ -996,17 +1024,19 @@ impl Inner {
 
     /// Translates `segments` with the configured translation provider, as many
     /// requests at once as it allows, counting each against the day's
-    /// translation usage. Stops when cancelled under `key`, returning what is
+    /// translation usage. Stops when cancelled, returning what is
     /// done; a failed batch stops it with the error.
     pub(crate) async fn translate_text(
         &self,
-        key: &str,
+        run: &TranslationRun,
         segments: Vec<Segment>,
         on_batch: Option<BatchCallback>,
     ) -> Result<HashMap<String, String>> {
-        let (settings, provider) = self.provider_for(AiRole::Translation)?;
+        if !run.local() {
+            return Ok(HashMap::new());
+        }
+        let (settings, provider) = self.provider_for(AiRole::Translation, false, Some(run))?;
         let target = settings.target_language.clone();
-        self.translation_cancels.lock().remove(key);
         let (segments, skipped) = needing_translation(segments, &target);
         let batches = batches(&segments);
         let limit = settings
@@ -1022,14 +1052,16 @@ impl Inner {
             }
             all.extend(skipped);
         }
-        let mut stopped = false;
         let mut failure = None;
         loop {
-            while !stopped && failure.is_none() && in_flight.len() < limit && !pending.is_empty() {
+            while !run.stopped()
+                && failure.is_none()
+                && in_flight.len() < limit
+                && !pending.is_empty()
+            {
                 let i = pending.remove(0);
-                self.record_role_usage(AiRole::Translation, 1)?;
                 let (provider, batch, target, glossary) =
-                    (provider.as_ref(), &batches[i], &target, &settings.glossary);
+                    (&provider, &batches[i], &target, &settings.glossary);
                 in_flight.push(async move {
                     eddy_ai::translate_batch(provider, batch, target, glossary).await
                 });
@@ -1044,11 +1076,11 @@ impl Inner {
                     }
                     all.extend(r);
                 }
+                Err(_) if run.stopped() => {}
                 Err(e) => {
                     failure.get_or_insert(e);
                 }
             }
-            stopped |= self.translation_cancels.lock().remove(key);
         }
         drop(in_flight);
         if let Some(e) = failure {
@@ -1057,17 +1089,24 @@ impl Inner {
         Ok(all)
     }
 
-    pub(crate) async fn summarize(&self, item_id: &str, force: bool) -> Result<SummaryResult> {
-        let (settings, provider) = self.provider_for(AiRole::Summary)?;
-        let (doc, title) = self.ai_document(item_id)?;
-        let lang = settings.summary_language.clone();
-        let key = crate::routing::result_key(item_id, &doc.version.hash, &settings, true);
-        let request = self.ai_request(&key);
+    pub(crate) async fn summarize(
+        &self,
+        plan: &AiPlan,
+        opts: RunOptions,
+        run: &TranslationRun,
+    ) -> Result<SummaryResult> {
+        let item_id = plan.item.as_str();
+        let key = plan.key.as_str();
+        let request = self.ai_request(key);
         let _held = request.lock().await;
-        if !force
+        let (settings, provider) = self.provider_for(AiRole::Summary, opts.automatic, Some(run))?;
+        let (doc, title) = self.ai_document(item_id)?;
+        plan.validate(&doc.version.hash, &settings)?;
+        let lang = settings.summary_language.clone();
+        if !opts.force
             && let Some(summary) = self
                 .store
-                .ai_artifact(&key)?
+                .ai_artifact(key)?
                 .and_then(|p| serde_json::from_str::<Summary>(&p).ok())
         {
             return Ok(SummaryResult {
@@ -1075,20 +1114,18 @@ impl Inner {
                 cached: true,
             });
         }
-        self.record_role_usage(AiRole::Summary, 1)?;
-        let summary =
-            eddy_ai::summarize(provider.as_ref(), &title, &doc.document.plain_text(), &lang)
-                .await
-                .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let summary = eddy_ai::summarize(&provider, &title, &doc.document.plain_text(), &lang)
+            .await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
         self.store.put_ai_artifact(
-            &key,
+            key,
             item_id,
             "summary",
             &doc.version.hash,
             Some(&lang),
             Some(provider.model()),
             &serde_json::to_string(&summary)?,
-            settings.sync_summaries,
+            plan.sync,
         )?;
         Ok(SummaryResult {
             summary,
@@ -1099,7 +1136,7 @@ impl Inner {
     /// Summarizes a page that isn't stored (one a link opened) from its
     /// HTML, the article extracted as saving would. Nothing is kept.
     pub(crate) async fn summarize_page(&self, url: &str, html: &str) -> Result<Summary> {
-        let (settings, provider) = self.provider_for(AiRole::Summary)?;
+        let (settings, provider) = self.provider_for(AiRole::Summary, false, None)?;
         let rule = self.fetcher.read().rule_for(url).cloned();
         let extracted =
             extract(html, url, rule.as_ref()).map_err(|e| EngineError::Invalid(e.to_string()))?;
@@ -1110,9 +1147,8 @@ impl Inner {
                 title: extracted.title.as_deref(),
             },
         );
-        self.record_role_usage(AiRole::Summary, 1)?;
         eddy_ai::summarize(
-            provider.as_ref(),
+            &provider,
             extracted.title.as_deref().unwrap_or_default(),
             &document.plain_text(),
             &settings.summary_language,
@@ -1123,20 +1159,18 @@ impl Inner {
 
     /// Tags the item from the user's vocabulary. Tags the user rejected for
     /// this item are never re-applied; new names become suggestions.
-    pub(crate) async fn suggest_tags(&self, item_id: &str) -> Result<ItemTagsResult> {
-        let (_, provider) = self.provider_for(AiRole::Summary)?;
+    pub(crate) async fn suggest_tags(
+        &self,
+        item_id: &str,
+        automatic: bool,
+    ) -> Result<ItemTagsResult> {
+        let (_, provider) = self.provider_for(AiRole::Summary, automatic, None)?;
         let (doc, title) = self.ai_document(item_id)?;
         let vocabulary = self.store.tags()?;
         let names: Vec<String> = vocabulary.iter().map(|(_, n)| n.clone()).collect();
-        self.record_role_usage(AiRole::Summary, 1)?;
-        let result = eddy_ai::tag(
-            provider.as_ref(),
-            &title,
-            &doc.document.plain_text(),
-            &names,
-        )
-        .await
-        .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let result = eddy_ai::tag(&provider, &title, &doc.document.plain_text(), &names)
+            .await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let states: HashMap<String, String> =
             self.store.item_tag_states(item_id)?.into_iter().collect();
         for name in &result.tags {
@@ -1204,11 +1238,7 @@ impl Inner {
             return;
         };
         let jobs = self.auto_jobs(&settings, item_ids);
-        self.run_auto_jobs(
-            jobs,
-            settings.translation_daily_limit,
-            settings.summary_daily_limit,
-        );
+        self.run_auto_jobs(jobs);
     }
 
     /// The automatic rules for an item being read, within each role's daily
@@ -1237,11 +1267,7 @@ impl Inner {
             .into_iter()
             .filter(|(_, a)| !matches!(a, AutoAction::Summarize | AutoAction::Translate))
             .collect();
-        self.run_auto_jobs(
-            rest,
-            settings.translation_daily_limit,
-            settings.summary_daily_limit,
-        );
+        self.run_auto_jobs(rest);
         shown
     }
 
@@ -1311,12 +1337,7 @@ impl Inner {
         jobs
     }
 
-    fn run_auto_jobs(
-        self: &Arc<Self>,
-        jobs: Vec<(String, AutoAction)>,
-        translation_limit: u32,
-        summary_limit: u32,
-    ) {
+    fn run_auto_jobs(self: &Arc<Self>, jobs: Vec<(String, AutoAction)>) {
         if jobs.is_empty() {
             return;
         }
@@ -1327,17 +1348,6 @@ impl Inner {
                 .for_each_concurrent(AUTO_CONCURRENCY, |(id, action)| {
                     let inner = inner.clone();
                     async move {
-                        let (role, limit) = match action {
-                            AutoAction::Translate => (AiRole::Translation, translation_limit),
-                            AutoAction::Summarize | AutoAction::Tag => {
-                                (AiRole::Summary, summary_limit)
-                            }
-                        };
-                        if action == AutoAction::Tag
-                            && inner.role_usage_today(role).unwrap_or(u32::MAX) >= limit
-                        {
-                            return;
-                        }
                         let engine = Engine {
                             inner: inner.clone(),
                         };
@@ -1352,7 +1362,7 @@ impl Inner {
                             AutoAction::Summarize => {
                                 engine.summarize_routed(&id, opts).await.map(|_| ())
                             }
-                            AutoAction::Tag => inner.suggest_tags(&id).await.map(|_| ()),
+                            AutoAction::Tag => inner.suggest_tags(&id, true).await.map(|_| ()),
                         };
                         if let Err(e) = result {
                             inner
@@ -1463,16 +1473,18 @@ impl Engine {
         force: bool,
         on_batch: Option<BatchCallback>,
     ) -> Result<TranslationResult> {
+        let active = self.inner.translations.begin(item_id);
         if self.inner.current_document(item_id)?.is_none() {
             let _ = self.document(item_id).await?;
         }
-        self.translate_routed(
+        self.translate_run(
             item_id,
             crate::RunOptions {
                 force,
                 ..Default::default()
             },
             on_batch,
+            &active.token,
         )
         .await
     }
@@ -1488,7 +1500,10 @@ impl Engine {
         segments: Vec<Segment>,
         on_batch: Option<BatchCallback>,
     ) -> Result<HashMap<String, String>> {
-        self.inner.translate_text(key, segments, on_batch).await
+        let active = self.inner.translations.begin(key);
+        self.inner
+            .translate_text(&active.token, segments, on_batch)
+            .await
     }
 
     pub async fn summarize(&self, item_id: &str, force: bool) -> Result<SummaryResult> {
@@ -1513,7 +1528,7 @@ impl Engine {
         if self.inner.current_document(item_id)?.is_none() {
             let _ = self.document(item_id).await?;
         }
-        self.inner.suggest_tags(item_id).await
+        self.inner.suggest_tags(item_id, false).await
     }
 
     pub fn tags(&self) -> Result<Vec<TagInfo>> {
@@ -1756,10 +1771,13 @@ impl Engine {
     /// Stops the item's translation once the batch in flight is done; what
     /// is done is kept.
     pub fn cancel_translation(&self, item_id: &str) {
-        self.inner
-            .translation_cancels
-            .lock()
-            .insert(item_id.to_string());
+        self.inner.translations.stop(item_id, false);
+    }
+
+    /// Leaving the reader detaches from shared server work. A local
+    /// translation saves in-flight results and queues no further batches.
+    pub fn leave_translation(&self, item_id: &str) {
+        self.inner.translations.stop(item_id, true);
     }
 
     pub fn cached_summary(&self, item_id: &str) -> Result<Option<Summary>> {
