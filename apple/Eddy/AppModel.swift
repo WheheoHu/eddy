@@ -7,6 +7,18 @@ import os
 import PDFKit
 import SwiftUI
 
+extension EddyError {
+    /// UniFFI's localized description includes the case and field names.
+    var displayMessage: String {
+        switch self {
+        case let .Failed(message), let .Offline(message), let .Unauthorized(message),
+             let .UpgradeRequired(message), let .NotConfigured(message), let .NotFound(message),
+             let .ProviderChanged(_, message):
+            message
+        }
+    }
+}
+
 enum AppMode: String, CaseIterable, Identifiable {
     case threePane = "Three-Pane"
     case library = "Library"
@@ -330,7 +342,8 @@ final class AppModel {
 
     /// Shows what went wrong; the banner can copy it.
     func report(_ error: Error, about subject: String? = nil) {
-        let text = subject.map { "\($0): \(error.localizedDescription)" } ?? error.localizedDescription
+        let description = (error as? EddyError)?.displayMessage ?? error.localizedDescription
+        let text = subject.map { "\($0): \(description)" } ?? description
         notice = Notice(text: text, kind: .error)
     }
     var openError: String?
@@ -496,7 +509,7 @@ final class AppModel {
     /// What `reload` reads, in one piece so it can be read off the main thread.
     private struct Overview: Sendable {
         var status: StatusView?
-        var aiSettings: AiSettingsView?
+        var aiSettings: AiSettingsSnapshotView?
         var sources: [SourceView]
         var stats: [String: SourceStatsView]
         var series: [SeriesView]
@@ -509,10 +522,15 @@ final class AppModel {
     /// The core reads it all on a connection of its own, so the calls the
     /// interface goes on making meanwhile don't wait for it.
     private nonisolated static func overview(_ engine: EddyEngine) -> Overview {
+        // The keychain may be locked. Keep language and glossary available
+        // for cache reads without claiming the local providers are ready.
+        let aiSettings = (try? engine.aiSettingsSnapshot()) ?? (try? engine.aiSettings()).map {
+            AiSettingsSnapshotView(settings: $0, hasTranslationKey: false, hasSummaryKey: false)
+        }
         if let read = try? engine.overview() {
             return Overview(
                 status: read.status,
-                aiSettings: try? engine.aiSettings(),
+                aiSettings: aiSettings,
                 sources: read.sources,
                 stats: Dictionary(uniqueKeysWithValues: read.stats.map { ($0.sourceId, $0) }),
                 series: read.series,
@@ -526,7 +544,7 @@ final class AppModel {
         let started = ItemQueryView(filter: .continueReading, unreadOnly: false, keep: [], limit: 0, offset: 0)
         return Overview(
             status: try? engine.status(),
-            aiSettings: try? engine.aiSettings(),
+            aiSettings: aiSettings,
             sources: (try? engine.sources()) ?? [],
             stats: Dictionary(uniqueKeysWithValues: ((try? engine.sourceOverview()) ?? []).map { ($0.sourceId, $0) }),
             series: (try? engine.seriesList()) ?? [],
@@ -718,7 +736,7 @@ final class AppModel {
                 return .loaded(doc)
             }
             return .missing
-        } catch let EddyError.UpgradeRequired(message) {
+        } catch EddyError.UpgradeRequired(message: let message) {
             return .upgradeRequired(message)
         } catch {
             return .failed(error.localizedDescription)
@@ -990,16 +1008,16 @@ final class AppModel {
     /// Lists refresh when that happens, and whenever the position saved has
     /// moved on (the engine saves one every few seconds of reading), so the
     /// row being read shows how far it is.
-    func recordProgress(_ itemID: String, blockID: String, offset: Int, atEnd: Bool) {
+    func recordProgress(_ itemID: String, hash: String, blockID: String, offset: Int, atEnd: Bool) {
         let before = item(itemID)
-        _ = try? engine?.recordProgress(itemId: itemID, blockId: blockID, offset: UInt32(max(0, offset)), atEnd: atEnd, force: false)
+        _ = try? engine?.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: blockID, offset: UInt32(max(0, offset)), atEnd: atEnd, force: false)
         itemsCache.removeAll()
         guard let before, let now = try? engine?.item(id: itemID) else { return }
         if now.finished != before.finished || abs(now.progress - before.progress) >= 0.01 { reloadSoon() }
     }
 
-    func flushProgress(_ itemID: String, blockID: String, offset: Int, atEnd: Bool) {
-        _ = try? engine?.recordProgress(itemId: itemID, blockId: blockID, offset: UInt32(max(0, offset)), atEnd: atEnd, force: true)
+    func flushProgress(_ itemID: String, hash: String, blockID: String, offset: Int, atEnd: Bool) {
+        _ = try? engine?.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: blockID, offset: UInt32(max(0, offset)), atEnd: atEnd, force: true)
         reloadSoon()
     }
 
@@ -1189,8 +1207,6 @@ final class AppModel {
             message = String(localized: "Unsubscribed from “\(feed.title)”")
         } catch EddyError.Offline {
             notice = Notice(text: String(localized: "The sync server is offline, and it is the one that unsubscribes. Try again when it is back."), kind: .error)
-        } catch let EddyError.Failed(message), let EddyError.UpgradeRequired(message), let EddyError.Unauthorized(message) {
-            notice = Notice(text: message, kind: .error)
         } catch {
             report(error)
         }
@@ -1363,15 +1379,15 @@ final class AppModel {
     private(set) var fullTextRulesSourceID: String?
     private(set) var translationRulesVersion = 0
     private(set) var translationRulesSourceID: String?
-    @ObservationIgnored private var lastAISettings: AiSettingsView?
+    private var aiSnapshot: AiSettingsSnapshotView?
 
     /// A sync can change a rule or move the open article's subscription to
     /// another folder. Ignore ordinary list updates, including unread counts.
     private func checkReadingRules(_ overview: Overview) {
-        let previous = lastAISettings
-        if let next = overview.aiSettings { lastAISettings = next }
+        let old = aiSnapshot
+        if let next = overview.aiSettings, next != old { aiSnapshot = next }
         guard let itemID = currentItemID else { return }
-        if previous == lastAISettings, sources.elementsEqual(overview.sources, by: {
+        if old == aiSnapshot, sources.elementsEqual(overview.sources, by: {
             $0.id == $1.id && $0.fullText == $1.fullText && $0.category == $1.category
         }) { return }
 
@@ -1383,7 +1399,11 @@ final class AppModel {
             fullTextRulesVersion += 1
         }
 
-        guard let previous, let next = lastAISettings else { return }
+        // A cache change only reads stored results. It must not also
+        // launch rule-driven work for this open document.
+        guard let previous = old?.settings, let next = aiSnapshot?.settings,
+              previous.targetLanguage == next.targetLanguage, previous.glossary == next.glossary,
+              (status?.mode == .server) == (overview.status?.mode == .server) else { return }
         func matching(_ settings: AiSettingsView, _ feed: SourceView?) -> Set<AutoRuleView> {
             Set(settings.rules.filter { $0.action == .translate && $0.scope.matches(sourceID: sourceID, category: feed?.category) })
         }
@@ -1391,16 +1411,10 @@ final class AppModel {
         let newRules = matching(next, newFeed)
         guard !oldRules.isEmpty || !newRules.isEmpty else { return }
         if oldRules != newRules || previous.translationProvider != next.translationProvider ||
-            previous.translationDailyLimit != next.translationDailyLimit || previous.targetLanguage != next.targetLanguage {
-            notifyTranslationRulesChanged(sourceID: sourceID)
+            previous.translationDailyLimit != next.translationDailyLimit || old?.hasTranslationKey != aiSnapshot?.hasTranslationKey {
+            translationRulesSourceID = sourceID
+            translationRulesVersion += 1
         }
-    }
-
-    /// The translation key is device-local, so saving it doesn't change
-    /// the synced settings checked above.
-    func notifyTranslationRulesChanged(sourceID: String? = nil) {
-        translationRulesSourceID = sourceID
-        translationRulesVersion += 1
     }
 
     /// Gives the subscription its own full-text mode (a rule at the top),
@@ -1484,15 +1498,38 @@ final class AppModel {
 
     // MARK: AI
 
+    struct TranslationCacheKey: Equatable {
+        let language: String?
+        let glossary: String?
+        let paired: Bool
+    }
+
+    struct SummaryCacheKey: Equatable {
+        let language: String?
+        let paired: Bool
+    }
+
+    // These also change for articles without any matching automatic rule.
+    var translationCacheKey: TranslationCacheKey {
+        TranslationCacheKey(language: aiSnapshot?.settings.targetLanguage,
+                            glossary: aiSnapshot?.settings.glossary, paired: status?.mode == .server)
+    }
+
+    var summaryCacheKey: SummaryCacheKey {
+        SummaryCacheKey(language: aiSnapshot?.settings.summaryLanguage, paired: status?.mode == .server)
+    }
+
     var translationConfigured: Bool {
-        guard let engine, engine.hasAiRoleKey(role: .translation) else { return false }
-        return (try? engine.aiSettings().translationProvider) != nil
+        aiSnapshot?.hasTranslationKey == true && aiSnapshot?.settings.translationProvider != nil
+    }
+
+    /// Live pages never go through the server, even when paired.
+    var localSummaryConfigured: Bool {
+        aiSnapshot?.hasSummaryKey == true && aiSnapshot?.settings.summaryProvider != nil
     }
 
     var summaryConfigured: Bool {
-        if status?.mode == .server { return true }
-        guard let engine, engine.hasAiRoleKey(role: .summary) else { return false }
-        return (try? engine.aiSettings().summaryProvider) != nil
+        status?.mode == .server || localSummaryConfigured
     }
 
     /// Returns what is translated, and whether that is all of it: a
@@ -1529,8 +1566,7 @@ final class AppModel {
     /// The stored translation, or the part of one that was stopped.
     func cachedTranslation(_ id: String, hash: String?) -> (segments: [String: String], complete: Bool) {
         guard let hash, let cached = try? engine?.cachedTranslation(itemId: id),
-              cached.contentHash == hash,
-              !translationConfigured || cached.targetLanguage == (try? engine?.aiSettings().targetLanguage)
+              cached.contentHash == hash, cached.targetLanguage == translationCacheKey.language
         else { return ([:], false) }
         return (cached.segments, cached.complete)
     }

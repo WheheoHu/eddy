@@ -999,7 +999,7 @@ private struct ThreePaneArticles: View, Equatable {
                         Button("Export as EPUB…") { model.beginExport(targetID: item.id, format: .epub, fromReader: false) }
                     }
                 }
-                if let url = item.url.flatMap(URL.init(string:)) {
+                if let url = item.webURL {
                     if isVideoUrl(url: url.absoluteString) {
                         Button("Convert Video to Book…") {
                             model.requestVideoConvert(source: url.absoluteString, title: item.title)

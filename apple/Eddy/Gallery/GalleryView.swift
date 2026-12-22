@@ -566,7 +566,7 @@ struct GalleryView: View {
             Button("Mark as Read") { model.markRead([item.id]) }
         }
         ArticleSubscriptionMenu(item: item)
-        if let url = item.url.flatMap(URL.init(string:)) {
+        if let url = item.webURL {
             Button("Open in Browser") { NSWorkspace.shared.open(url) }
             Button("Copy Link") {
                 NSPasteboard.general.clearContents()

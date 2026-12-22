@@ -138,9 +138,9 @@ struct AddFeedSheet: View {
                 problem = String(localized: "The sync server is offline, and it is the one that subscribes. Try again when it is back.")
             } catch EddyError.NotConfigured {
                 problem = String(localized: "Connect FreshRSS or a sync server in Settings to add feeds.")
-            } catch let EddyError.Failed(message), let EddyError.UpgradeRequired(message), let EddyError.Unauthorized(message) {
+            } catch let error as EddyError {
                 // The core's words, or FreshRSS's: not a feed, subscribed already.
-                problem = message
+                problem = error.displayMessage
             } catch {
                 problem = error.localizedDescription
             }

@@ -172,7 +172,7 @@ struct MediaViewer: View {
             }
             Button(action: toggleStar) { Image(systemName: starred ? "star.fill" : "star") }
                 .help(starred ? "Unstar (S)" : "Star (S)")
-            if let url = entry.item.url.flatMap(URL.init(string:)) {
+            if let url = entry.item.webURL {
                 Button { NSWorkspace.shared.open(url) } label: { BrowserIcon() }
                     .help("Open in Browser")
                     .accessibilityLabel("Open in Browser")
@@ -434,7 +434,7 @@ struct MediaStage: View {
             Image(systemName: symbol).font(.largeTitle).foregroundStyle(.secondary)
             Text(text).foregroundStyle(.secondary)
             HStack { actions() }
-            if let url = entry.item.url.flatMap(URL.init(string:)) {
+            if let url = entry.item.webURL {
                 Link("Open in Browser", destination: url)
             }
         }

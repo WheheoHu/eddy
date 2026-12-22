@@ -170,8 +170,8 @@ struct SettingsPanel: View {
     @ViewBuilder private var detail: some View {
         switch tab {
         case .accounts: AccountsSettings()
-        case .translation: TranslationSettingsPage()
-        case .summaries: SummariesSettingsPage()
+        case .translation: AISettingsPage(role: .translation).id(tab)
+        case .summaries: AISettingsPage(role: .summary).id(tab)
         case .video: VideoSettingsPage()
         case .agents: AgentsSettingsPage()
         case .reading: ReadingSettings()
@@ -254,7 +254,7 @@ private struct AccountsSettings: View {
                 }
                 if serverMode, let status {
                     LabeledContent("Server") {
-                        StatusValue(text: status.serverOnline ? String(localized: "Online") : String(localized: "Offline"), good: status.serverOnline)
+                        StatusValue(text: serverState, good: status.syncBlock == nil && status.serverOnline)
                     }
                     if let server {
                         LabeledContent("Server version", value: server.version.isEmpty ? "Unknown" : server.version)
@@ -285,14 +285,14 @@ private struct AccountsSettings: View {
                     if status.rejectedUploads > 0 {
                         LabeledContent("Refused by the server", value: "\(status.rejectedUploads) changes")
                     }
-                    if !status.serverOnline {
+                    if serverOffline {
                         Text(status.offlineRefresh
                             ? "Everything on this Mac keeps working. New articles come straight from FreshRSS, and your changes upload when the server is back."
                             : "Everything on this Mac keeps working, and your changes upload when the server is back. New articles wait for the server.")
                             .foregroundStyle(.secondary).font(.callout)
                     }
                 }
-                if let error = status?.lastError, !(serverMode && status?.serverOnline == false) {
+                if let error = status?.lastError, !serverMode || (status?.syncBlock == nil && status?.serverOnline == true) {
                     Text(error).foregroundStyle(.red).font(.callout)
                 }
             }
@@ -453,9 +453,24 @@ private struct AccountsSettings: View {
         }
     }
 
+    private var serverOffline: Bool {
+        if case .offline = status?.syncBlock { return true }
+        return status?.syncBlock == nil && status?.serverOnline == false
+    }
+
+    private var serverState: String {
+        switch status?.syncBlock {
+        case .upgradePending: "Waiting for other devices to upgrade"
+        case .upgradeRequired: "Upgrade required"
+        case .revoked: "Access revoked. Pair this Mac again."
+        case .offline: "Offline"
+        case nil: status?.serverOnline == true ? "Online" : "Offline"
+        }
+    }
+
     private var modeText: String {
         switch status?.mode {
-        case .server: "Syncing through a server"
+        case .server: "Sync server"
         case .standalone: "Connected to FreshRSS"
         default: "This Mac only"
         }
@@ -527,7 +542,7 @@ private struct AccountsSettings: View {
                 // on in the background and shows under Status.
                 _ = try await model.engine?.connectServer(url: url, pairingCode: code, deviceName: Host.current().localizedName ?? "Mac")
                 model.reload()
-                note = "Paired. The first sync runs in the background, and you can keep using Eddy."
+                note = status?.syncBlock == nil ? "Paired. The first sync runs in the background, and you can keep using Eddy." : ""
                 await loadServer()
             } catch {
                 note = error.localizedDescription
