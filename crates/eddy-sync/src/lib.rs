@@ -398,6 +398,8 @@ pub struct AiRequest {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AiReply {
+    #[serde(default)]
+    pub provider_changed: bool,
     pub matched: bool,
     pub job: String,
     pub revision: usize,

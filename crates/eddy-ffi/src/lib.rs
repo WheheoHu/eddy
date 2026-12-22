@@ -25,34 +25,43 @@ pub use views::*;
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum EddyError {
-    #[error("还没有连接 FreshRSS，请先在设置里填写。")]
-    NotConfigured,
-    #[error("找不到这篇内容。")]
-    NotFound,
+    #[error("{message}")]
+    NotConfigured { message: String },
+    #[error("{message}")]
+    NotFound { message: String },
     /// The sync server cannot be reached. Local work continues.
-    #[error("{0}")]
-    Offline(String),
+    #[error("{message}")]
+    Offline { message: String },
     /// The server no longer accepts this device: pair again.
-    #[error("{0}")]
-    Unauthorized(String),
+    #[error("{message}")]
+    Unauthorized { message: String },
     /// Client and server versions are too far apart to sync.
-    #[error("{0}")]
-    UpgradeRequired(String),
-    #[error("{0}")]
-    Failed(String),
+    #[error("{message}")]
+    UpgradeRequired { message: String },
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    ProviderChanged {
+        target_server: bool,
+        message: String,
+    },
 }
 
 impl From<EngineError> for EddyError {
     fn from(e: EngineError) -> Self {
+        let message = e.to_string();
         match e {
-            EngineError::NotConfigured => EddyError::NotConfigured,
-            EngineError::NotFound => EddyError::NotFound,
-            EngineError::Offline(_) => EddyError::Offline(e.to_string()),
-            EngineError::Unauthorized => EddyError::Unauthorized(e.to_string()),
-            EngineError::UpgradeRequired(_) => EddyError::UpgradeRequired(e.to_string()),
-            other => EddyError::Failed(other.to_string()),
+            EngineError::NotConfigured => Self::NotConfigured { message },
+            EngineError::NotFound => Self::NotFound { message },
+            EngineError::Offline(_) => Self::Offline { message },
+            EngineError::Unauthorized => Self::Unauthorized { message },
+            EngineError::UpgradeRequired(_) => Self::UpgradeRequired { message },
+            EngineError::ProviderChanged { target_server, .. } => Self::ProviderChanged {
+                target_server,
+                message,
+            },
+            _ => Self::Failed { message },
         }
     }
 }

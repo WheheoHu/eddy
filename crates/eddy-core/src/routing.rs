@@ -177,10 +177,12 @@ impl Engine {
                 .meta_get(&key)?
                 .is_some_and(|prev| prev != provider)
         {
-            return Err(EngineError::Invalid(
-                "Translation provider changed. Choose Continue with New Model or Retranslate."
-                    .into(),
-            ));
+            return Err(EngineError::ProviderChanged {
+                target_server: self.inner.options.server_role || provider.starts_with("server."),
+                message:
+                    "Translation provider changed. Choose Continue with New Model or Retranslate."
+                        .into(),
+            });
         }
         self.inner.store.meta_set(&key, provider)?;
         Ok(())
@@ -502,6 +504,12 @@ impl Engine {
                 }
             }
             if let Some(e) = r.error {
+                if r.provider_changed {
+                    return Err(EngineError::ProviderChanged {
+                        target_server: true,
+                        message: e,
+                    });
+                }
                 return Err(EngineError::Invalid(e));
             }
             if r.finished {

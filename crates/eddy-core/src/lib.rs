@@ -130,6 +130,11 @@ pub enum EngineError {
     /// Client and server speak incompatible protocol versions.
     #[error("{0}")]
     UpgradeRequired(String),
+    #[error("{message}")]
+    ProviderChanged {
+        target_server: bool,
+        message: String,
+    },
     #[error("{0}")]
     Invalid(String),
 }
@@ -147,6 +152,7 @@ impl EngineError {
             EngineError::Offline(_) => "offline",
             EngineError::Unauthorized => "unauthorized",
             EngineError::UpgradeRequired(_) => "upgrade_required",
+            EngineError::ProviderChanged { .. } => "provider_changed",
             EngineError::Invalid(_) => "invalid",
         }
     }

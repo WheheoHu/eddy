@@ -237,7 +237,10 @@ fn handle(s: &Arc<AppState>, device: &str, req: &AiRequest) -> Result<AiReply, A
             server: Some(false),
         };
         if let Err(e) = s.engine.confirm_provider(&p, &p.provider, opts) {
-            return Ok(fail(&e.to_string()));
+            return Ok(AiReply {
+                provider_changed: matches!(e, eddy_core::EngineError::ProviderChanged { .. }),
+                ..fail(&e.to_string())
+            });
         }
         if !cached && (req.force || !p.partial) {
             s.store
@@ -356,7 +359,11 @@ async fn run(s: Arc<AppState>, p: AiPlan, token: String, completed: Vec<String>,
                 job.reply.complete = r.complete;
                 job.reply.cached = r.cached;
             }
-            Err(e) => job.reply.error = Some(e.to_string()),
+            Err(e) => {
+                job.reply.provider_changed =
+                    matches!(e, eddy_core::EngineError::ProviderChanged { .. });
+                job.reply.error = Some(e.to_string());
+            }
         }
         job.reservation = None;
         job.reply.finished = true;

@@ -1303,7 +1303,13 @@ async fn cancelled_translation_keeps_what_is_done_and_resumes() {
     settings.translation_provider.as_mut().unwrap().model = "replacement".to_string();
     engine.set_ai_settings(settings.clone()).unwrap();
     let error = engine.translate(&id, false, None).await.unwrap_err();
-    assert!(error.to_string().contains("provider changed"));
+    assert!(matches!(
+        error,
+        EngineError::ProviderChanged {
+            target_server: false,
+            ..
+        }
+    ));
     assert_eq!(llm.received_requests().await.unwrap().len(), 1);
     engine
         .remember_mode(&id, &cached.content_hash, "Original")
@@ -4360,4 +4366,47 @@ async fn forced_translation_preserves_other_language() {
     let cached = engine.cached_translation(&id).unwrap().unwrap();
     assert!(cached.complete);
     assert_eq!(cached.segments, first.segments);
+}
+
+async fn mock_reader_ai(
+    hub: &MockServer,
+    respond: impl Fn(eddy_sync::AiRequest) -> eddy_sync::AiReply + Send + Sync + 'static,
+) {
+    Mock::given(path("/v1/reader-ai"))
+        .respond_with(move |req: &wiremock::Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(respond(serde_json::from_slice(&req.body).unwrap()))
+        })
+        .mount(hub)
+        .await;
+}
+
+#[tokio::test]
+async fn remote_provider_changed_is_typed_even_with_a_localized_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let id = engine
+        .save_text(None, "A paragraph of text.", TextFormat::Markdown, None)
+        .await
+        .unwrap()
+        .item
+        .id;
+    let hub = MockServer::start().await;
+    mock_reader_ai(&hub, |req| match req.action {
+        eddy_sync::AiAction::Probe => eddy_sync::AiReply {
+            ready: true,
+            matched: true,
+            ..Default::default()
+        },
+        _ => eddy_sync::AiReply {
+            finished: true,
+            provider_changed: true,
+            error: Some("需要确认".into()),
+            ..Default::default()
+        },
+    })
+    .await;
+    attach_mock_hub(&engine, &hub);
+    assert!(matches!(engine.translate(&id,false,None).await,
+        Err(EngineError::ProviderChanged { target_server: true, message }) if message == "需要确认"));
 }
