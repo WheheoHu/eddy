@@ -414,7 +414,15 @@ final class AppModel {
     var translationRuleSource: SourceView?
     var importing = false
     var mediaRequest: MediaRequest?
-    var pendingVideoConvert: VideoConvertRequest?
+    private var videoConversions: [VideoConvertRequest] = []
+    var pendingVideoConvert: VideoConvertRequest? {
+        didSet {
+            // SwiftUI clears the sheet binding on both submit and cancel.
+            if pendingVideoConvert == nil, !videoConversions.isEmpty {
+                Task { @MainActor in presentNextVideo() }
+            }
+        }
+    }
     var activeExport: ActiveExportState?
     var videoJobs: [VideoJobView] = []
     var serverVideoCapable = false
@@ -425,6 +433,7 @@ final class AppModel {
     var showingVideoJobs = false
     private var completedJobIDs: Set<String> = []
     private var videoJobsRefreshTask: Task<Void, Never>?
+    private var videoJobsGeneration = 0
 
     private var leadImages: [String: String?] = [:]
     /// Decoded pictures, up to about 768 MB of pixels.
@@ -925,9 +934,15 @@ final class AppModel {
         reload()
     }
 
+    /// Batch commands must include chapters beyond the contents list's UI limit.
+    private func itemIDs(in entry: CollectionEntryView) -> [String] {
+        guard let seriesID = entry.seriesId else { return [entry.id] }
+        return items(.series(id: seriesID), limit: .max).map(\.id)
+    }
+
     /// A book or series, all its chapters; a page or PDF itself.
     func markRead(entry: CollectionEntryView) {
-        markRead(entry.seriesId.map { chapters($0).map(\.id) } ?? [entry.id])
+        markRead(itemIDs(in: entry))
     }
 
     /// The one command that goes both ways (a key, the reader's button):
@@ -963,7 +978,7 @@ final class AppModel {
 
     /// A book or series resets all its chapters; a page or PDF itself.
     func markUnread(entry: CollectionEntryView) {
-        markUnread(entry.seriesId.map { chapters($0).map(\.id) } ?? [entry.id])
+        markUnread(itemIDs(in: entry))
     }
 
     func markOpened(_ id: String) {
@@ -1025,14 +1040,19 @@ final class AppModel {
     /// video files open the Video-to-Book preflight sheet.
     func importFiles(_ urls: [URL]) async {
         guard let engine, !urls.isEmpty else { return }
-        if let videoURL = urls.first(where: { isVideoFile(path: $0.path) }) {
-            pendingVideoConvert = VideoConvertRequest(source: videoURL.path, suggestedTitle: videoURL.deletingPathExtension().lastPathComponent)
-            return
+        var documents: [URL] = []
+        for url in urls {
+            if isVideoFile(path: url.path) {
+                requestVideoConvert(source: url.path, title: url.deletingPathExtension().lastPathComponent)
+            } else {
+                documents.append(url)
+            }
         }
+        guard !documents.isEmpty else { return }
         busy = true
         defer { busy = false }
         var imported: [ImportResultView] = []
-        for url in urls {
+        for url in documents {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
@@ -1059,10 +1079,11 @@ final class AppModel {
     /// Deletes a collection entry on every device.
     func delete(_ entry: CollectionEntryView) async {
         guard let engine else { return }
-        let reading = self.entry(containing: currentItemID)?.id == entry.id
+        let selected = currentItemID
+        let reading = self.entry(containing: selected)?.id == entry.id
         do {
             try await engine.deleteEntry(id: entry.id)
-            if reading { currentItemID = nil }
+            if reading, currentItemID == selected { currentItemID = nil }
             message = "Deleted “\(entry.title)”"
         } catch {
             report(error)
@@ -1159,10 +1180,11 @@ final class AppModel {
     /// had the feed chosen goes back to everything.
     func unsubscribe(_ feed: SourceView) async {
         guard let engine else { return }
-        let reading = currentItemID.flatMap { item($0) }.map { $0.kind == .feed && $0.sourceId == feed.id } ?? false
+        let selected = currentItemID
+        let reading = selected.flatMap { item($0) }.map { $0.kind == .feed && $0.sourceId == feed.id } ?? false
         do {
             try await engine.removeFeed(sourceId: feed.id)
-            if reading { currentItemID = nil }
+            if reading, currentItemID == selected { currentItemID = nil }
             if threePaneSelection == .feed(feed.id) { chose(.smart(.all)) }
             message = String(localized: "Unsubscribed from “\(feed.title)”")
         } catch EddyError.Offline {
@@ -1552,7 +1574,13 @@ final class AppModel {
     }
 
     func requestVideoConvert(source: String = "", title: String? = nil) {
-        pendingVideoConvert = VideoConvertRequest(source: source, suggestedTitle: title)
+        videoConversions.append(VideoConvertRequest(source: source, suggestedTitle: title))
+        presentNextVideo()
+    }
+
+    private func presentNextVideo() {
+        guard pendingVideoConvert == nil, !videoConversions.isEmpty else { return }
+        pendingVideoConvert = videoConversions.removeFirst()
     }
 
     func updateServerSchema(from server: ServerStatusView?) {
@@ -1595,7 +1623,9 @@ final class AppModel {
 
     func refreshVideoJobs(initial: Bool) async {
         guard let engine else { return }
-        let latest = (try? await engine.videoJobs()) ?? []
+        videoJobsGeneration += 1
+        let generation = videoJobsGeneration
+        guard let latest = try? await engine.videoJobs(), generation == videoJobsGeneration else { return }
         if initial {
             completedJobIDs = Set(latest.filter { $0.status == "succeeded" }.map(\.id))
             videoJobs = latest
@@ -1610,6 +1640,7 @@ final class AppModel {
         if let done = newlyFinished {
             if done.target == .server {
                 _ = try? await engine.refresh()
+                guard generation == videoJobsGeneration else { return }
             }
             reload()
             if let itemID = done.resultItemId {
