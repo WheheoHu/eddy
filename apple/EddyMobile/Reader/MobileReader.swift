@@ -430,11 +430,13 @@ private struct OpenReader: View {
 
     private func verticalControls(height: CGFloat) -> some View {
         let available = max(0, height - 8)
-        let extras = Int((available - 10) / 56) - (focus == nil ? 4 : 5)
+        let spacing: CGFloat = 6
+        let slots = Int((available - spacing) / (Theme.paneControlSize + spacing))
+        let extras = expanded ? slots - (focus == nil ? 4 : 5) : 0
         let layout = ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
                                       fullText: session.fullTextAction != nil, hasSummary: session.summary != nil)
         return ScrollView(.vertical) {
-            VStack(spacing: 6) {
+            VStack(spacing: spacing) {
                 if let back = input.back {
                     Button("Back to list", systemImage: "chevron.backward", action: back).paneButton()
                 } else if let showSources {
@@ -448,14 +450,16 @@ private struct OpenReader: View {
                 }
                 Spacer(minLength: 0)
                 if session.hasText {
-                    Button {
+                    Button(session.translating ? "Stop Translation" : "Translate",
+                           systemImage: session.translating ? "stop.circle" : "translate") {
                         if session.canTranslate { session.toggleTranslation() }
                         else { setup = MobileAIPage(id: .translation) }
-                    } label: {
-                        ReaderSymbol(session.translating ? "Stop Translation" : "Translate",
-                                     session.translating ? "stop.circle" : "translate", width: 46)
-                            .foregroundStyle(session.language == .original ? palette.text : palette.tint)
-                    }.contextMenu { languageMenu }.disabled(session.switching)
+                    }
+                    .paneButton()
+                    .foregroundStyle(session.language == .original || session.showsPDF ? palette.text : palette.tint)
+                    .contextMenu { languageMenu }
+                    .accessibilityValue(session.showsPDF ? ReadingLanguage.original.rawValue : session.language.rawValue)
+                    .disabled(session.switching)
                 }
                 if extras > 0 && session.hasText {
                     Button("Summary", systemImage: "sparkles", action: showSummaryPanel).paneButton()
@@ -469,8 +473,9 @@ private struct OpenReader: View {
                     Button(contentsTitle, systemImage: "list.bullet") { sheet = .contents }.paneButton()
                 }
                 Spacer(minLength: 0)
-                ReadingProgress(session: session, expanded: true, width: 48, checked: completion == .checked,
-                                confirming: false, toggle: toggleControls, hold: askToFinish)
+                ReadingProgress(session: session, expanded: expanded, width: Theme.paneControlSize,
+                                checked: completion == .checked, confirming: completion == .confirming,
+                                toggle: toggleControls, hold: askToFinish, vertical: true)
                 more(layout)
             }
             .frame(maxWidth: .infinity, minHeight: available)
@@ -1000,6 +1005,7 @@ private struct ReadingProgress: View {
     let confirming: Bool
     let toggle: () -> Void
     let hold: () -> Void
+    var vertical = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Tick: Shape {
@@ -1015,38 +1021,46 @@ private struct ReadingProgress: View {
     var body: some View {
         let done = !confirming && (checked || session.finished)
         let progress = checked ? 1 : min(1, max(0, session.progress))
-        // A release after a hold cannot toggle the dock or confirm the action.
-        let press = LongPressGesture(minimumDuration: 0.45).exclusively(before: TapGesture())
-        Group {
-            ZStack {
-                Circle().stroke(Color(uiColor: palette.muted).opacity(0.36), lineWidth: 4)
-                Circle().trim(from: 0, to: progress)
-                    .stroke(done ? Theme.ok : palette.tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Circle().fill(Theme.ok)
-                    .scaleEffect(done || reduceMotion ? 1 : 0.45)
-                    .opacity(done ? 1 : 0)
-                Tick().trim(from: 0, to: done || reduceMotion ? 1 : 0)
-                    .stroke(.white, style: StrokeStyle(lineWidth: expanded ? 3 : 3.6, lineCap: .round, lineJoin: .round))
-                    .opacity(done ? 1 : 0)
-            }
-            // Animate just the crossing, in either direction. Ordinary
-            // changes in the fraction keep tracking the scroll view 1:1.
-            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.36, bounce: 0.14), value: done)
-            .frame(width: expanded ? 29 : 36, height: expanded ? 29 : 36)
-            .frame(width: width, height: ReaderDockLayout.height)
-            .contentShape(Rectangle())
-            .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
-            .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
+        let diameter: CGFloat = vertical ? 23 : (expanded ? 29 : 36)
+        let ring = ZStack {
+            Circle().stroke(Color(uiColor: palette.muted).opacity(0.36), lineWidth: 4)
+            Circle().trim(from: 0, to: progress)
+                .stroke(done ? Theme.ok : palette.tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Circle().fill(Theme.ok)
+                .scaleEffect(done || reduceMotion ? 1 : 0.45)
+                .opacity(done ? 1 : 0)
+            Tick().trim(from: 0, to: done || reduceMotion ? 1 : 0)
+                .stroke(.white, style: StrokeStyle(lineWidth: expanded ? 3 : 3.6, lineCap: .round, lineJoin: .round))
+                .opacity(done ? 1 : 0)
         }
-        .gesture(press.onEnded { result in
-            switch result {
-            case .first: hold()
-            case .second: toggle()
+        // Animate just the crossing, in either direction. Ordinary
+        // changes in the fraction keep tracking the scroll view 1:1.
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.36, bounce: 0.14), value: done)
+        .frame(width: diameter, height: diameter)
+        let press = LongPressGesture(minimumDuration: 0.45)
+        Group {
+            if vertical {
+                Button(action: toggle) { ring }
+                    .paneButton()
+                    .highPriorityGesture(press.onEnded { _ in hold() })
+                    .accessibilityLabel(expanded ? "Hide extra reading controls" : "Show extra reading controls")
+            } else {
+                // A release after a hold cannot toggle the dock or confirm the action.
+                ring.frame(width: width, height: ReaderDockLayout.height)
+                    .contentShape(Rectangle())
+                    .gesture(press.exclusively(before: TapGesture()).onEnded { result in
+                        switch result {
+                        case .first: hold()
+                        case .second: toggle()
+                        }
+                    })
+                    .accessibilityLabel(expanded ? "Hide reading controls" : "Show reading controls")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(.default, toggle)
             }
-        })
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(.default, toggle)
+        }
+        .accessibilityValue(done ? "Completed" : min(0.99, progress).formatted(.percent.precision(.fractionLength(0))))
         .accessibilityAction(named: "Mark as Read", hold)
         .accessibilityHint("Touch and hold to mark as read.")
         .accessibilityIdentifier("Reader.progress")

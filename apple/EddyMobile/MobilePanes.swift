@@ -82,8 +82,9 @@ struct MobilePanes: View {
             let width = max(1, geo.size.width)
             let columns = ReaderColumns(geo, edge: readerBar?.edge)
             let tier = columns.split ? WidthTier.medium : paneTier(for: width)
-            let fullScreen = place == .reader && canRead &&
-                (tier == .compact || (tier == .medium && surfaceMode == .feeds))
+            let readerOwnsStatusBar = columns.split
+                ? canRead && surfaceMode != .gallery
+                : place == .reader && canRead && (tier == .compact || (tier == .medium && surfaceMode == .feeds))
 
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
@@ -113,7 +114,7 @@ struct MobilePanes: View {
             // Keep the mounted columns in the app's scheme throughout a drag.
             .environment(\.colorScheme, appAppearance.scheme ?? systemScheme ?? inheritedScheme)
             .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
-            .preferredColorScheme(fullScreen ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
+            .preferredColorScheme(readerOwnsStatusBar ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
             .onChange(of: tier, initial: true) { _, tier in
                 drag.distance = 0
                 if tier != .compact, place == .sidebar {
@@ -124,6 +125,15 @@ struct MobilePanes: View {
         }
         .background {
             BarEdgeObserver(region: $readerBar).ignoresSafeArea(.container)
+        }
+        // The panes clip at the horizontal safe area. Extend the reader's
+        // paper behind the whole system edge, including the status icons.
+        .backgroundPreferenceValue(ReaderBarContent.self) { controls in
+            if controls != nil {
+                Color(uiColor: readerAppearance.palette.page)
+                    .environment(\.colorScheme, readerAppearance.scheme ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+                    .ignoresSafeArea(.container)
+            }
         }
         .overlayPreferenceValue(ReaderBarContent.self) { controls in
             if let controls, let readerBar, !sources {

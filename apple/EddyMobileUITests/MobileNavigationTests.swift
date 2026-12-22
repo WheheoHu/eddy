@@ -17,6 +17,7 @@ final class MobileNavigationTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
         app.launchEnvironment["EDDY_TEST_READER"] = "1"
+        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
         app.launch()
         func capture(_ name: String, fullScreen: Bool = false) {
             let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
@@ -25,6 +26,7 @@ final class MobileNavigationTests: XCTestCase {
             add(picture)
         }
         let translate = app.buttons["Translate"].firstMatch
+        let progress = app.buttons["Reader.progress"].firstMatch
         func checkBar(belowStatus navigation: String) {
             let first = app.buttons[navigation].firstMatch
             let more = app.buttons["More actions"].firstMatch
@@ -36,9 +38,11 @@ final class MobileNavigationTests: XCTestCase {
             if screen.height > 500 {
                 XCTAssertGreaterThan(first.frame.minY, screen.minY + 80)
             }
-            for item in [first, translate, more] {
+            for item in [first, translate, progress, more] {
                 XCTAssertTrue(item.isHittable)
                 XCTAssertEqual(item.frame.midX, axis, accuracy: 2)
+                XCTAssertEqual(item.frame.width, first.frame.width, accuracy: 2)
+                XCTAssertEqual(item.frame.height, first.frame.height, accuracy: 2)
             }
             XCTAssertLessThan(first.frame.maxY, translate.frame.minY)
             XCTAssertLessThan(translate.frame.maxY, more.frame.minY)
@@ -47,6 +51,28 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(translate.waitForExistence(timeout: 15))
         capture("Outer")
         checkBar(belowStatus: "Back to list")
+        let summary = app.buttons["Summary"].firstMatch
+        XCTAssertTrue(summary.isHittable)
+        progress.tap()
+        XCTAssertTrue(summary.waitForNonExistence(timeout: 3))
+        checkBar(belowStatus: "Back to list")
+        capture("Collapsed")
+        progress.tap()
+        XCTAssertTrue(summary.waitForExistence(timeout: 3))
+        progress.press(forDuration: 0.8)
+        let markRead = app.buttons["Mark as Read"].firstMatch
+        XCTAssertTrue(markRead.waitForExistence(timeout: 3))
+        // Duo can present a popover with light dismissal, without a Cancel button.
+        let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1))
+        if app.buttons["Cancel"].firstMatch.exists { app.buttons["Cancel"].firstMatch.tap() }
+        else { outside.tap() }
+        XCTAssertTrue(markRead.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(summary.isHittable)
+        translate.press(forDuration: 0.8)
+        let settings = app.buttons["Translation Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 3))
+        outside.tap()
+        XCTAssertTrue(settings.waitForNonExistence(timeout: 3))
         hinge.angle = .pi
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         let focus = app.buttons["Focus"].firstMatch
