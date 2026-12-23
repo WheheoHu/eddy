@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Turn local translation and summaries on or off independently on each device. Turning a role off keeps its model, connection settings and API key available for later use.
 - The Web settings API supports editing shared automatic rules and server request limits, and reports today’s translation and summary usage.
+- Web reader: replaces the line-width slider with four Page Margin presets (`Compact`, `Standard`, `Wide`, `Extra Wide`), reorganizes Settings into `Reading` (including browser-local translation layout), `Server AI` (with direct 8-language pickers + `Other…`, embedded Translation/Summary/Tagging rules, and optional Daily Limit toggles), and `Offline & Device`.
 - The server’s Devices page shows each device’s last reported sync protocol and whether it needs an update.
 
 - Filter items by Unread, Reading or Read. The CLI supports `eddy items --reading` and `--status unread|reading|read`, and includes `reading_state` in item and progress JSON.
