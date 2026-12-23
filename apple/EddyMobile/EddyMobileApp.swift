@@ -57,6 +57,10 @@ final class MobileLibrary {
     private(set) var model: MobileModel?
     private(set) var initialReading: MobileReading?
     private(set) var failed = false
+    private(set) var pendingPairingLink: EddyPairingLink?
+    private(set) var pairingInProgress = false
+    var pairingResult: String?
+    private var addingServer = false
     private var opening = false
     private var pendingErase: String?
     private struct Retired {
@@ -218,6 +222,72 @@ final class MobileLibrary {
         while retired[id]?.engine != nil { try await Task.sleep(for: .milliseconds(20)) }
         retired = retired.filter { $0.value.engine != nil }
     }
+
+    func receiveOpenURL(_ url: URL) {
+        if let link = EddyPairingLink(url: url) { requestPairing(link) }
+    }
+
+    func requestPairing(_ link: EddyPairingLink, adding: Bool = false) {
+        // Never replace the server under a confirmation that's already visible.
+        guard pendingPairingLink == nil else { return }
+        addingServer = adding
+        pendingPairingLink = link
+    }
+
+    func dismissPairing() {
+        pendingPairingLink = nil
+        addingServer = false
+    }
+
+    var pairingPrompt: MobilePairingPrompt? {
+        // Mounting precedes the first snapshot. Don't treat missing status as local.
+        guard let link = pendingPairingLink, !opening, !pairingInProgress, pairingResult == nil,
+              let model, !model.erased, let status = model.status else { return nil }
+        let empty = status.mode == .unconfigured && model.feeds.isEmpty && model.volumes.isEmpty
+        return MobilePairingPrompt(link: link, profileID: model.profileID, paired: status.mode == .server,
+                                   singleDirectory: profileStore.isSingleDirectoryOverride,
+                                   addOnly: addingServer && !empty)
+    }
+
+    // Owned by the library, since switching profiles tears down the initiating sheet.
+    func pair(_ prompt: MobilePairingPrompt, newLibrary: Bool) async {
+        guard !opening, !pairingInProgress, let current = model, current.profileID == prompt.profileID,
+              !current.erased, let status = current.status,
+              newLibrary ? prompt.canAdd : (prompt.canPairCurrent && status.mode != .server) else { return }
+        pairingInProgress = true
+        defer { pairingInProgress = false }
+        let link = prompt.link
+        if newLibrary {
+            do { try await addProfileAndSwitch() }
+            catch {
+                pairingResult = "Couldn’t create a new library. Check available storage and try again."
+                return
+            }
+        }
+        do {
+            guard let model else { throw CancellationError() }
+            // Keep all scenes on the confirmed target until the request completes.
+            opening = true
+            defer { opening = false }
+            _ = try await model.pair(url: link.serverURL, code: link.code, device: UIDevice.current.model)
+            pairingResult = "Paired with \(link.hostLabel)."
+        } catch {
+            if newLibrary {
+                let createdID = activeProfile.id
+                do {
+                    try await switchProfile(to: prompt.profileID)
+                    try await waitForRelease(createdID)
+                    try await removeInactiveProfile(id: createdID)
+                } catch {
+                    pairingResult = "Pairing failed. Couldn’t remove the new library. Check Servers & Libraries."
+                    return
+                }
+            } else {
+                current.retryPairingURL = link.serverURL
+            }
+            pairingResult = "Couldn’t pair with \(link.hostLabel). Check the server address and FreshRSS account, then try a new pairing code."
+        }
+    }
 }
 
 @main
@@ -254,6 +324,7 @@ struct EddyMobileApp: App {
                 }
             }
             .environment(library)
+            .onOpenURL { url in library.receiveOpenURL(url) }
             .tint(Theme.accent)
         }
     }

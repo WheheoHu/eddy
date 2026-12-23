@@ -166,6 +166,8 @@ struct MobileAccounts: View {
             }
         }
         .presentationSizing(SettingsSizing())
+        .modifier(MobilePairingPresentation())
+        .interactiveDismissDisabled(library.pairingInProgress)
     }
 
     private func measureCache() {
@@ -276,6 +278,9 @@ private struct ServersAndLibrariesPage: View {
     @State private var unsent: UInt32?
     @State private var serverURL = ""
     @State private var pairingCode = ""
+    @State private var scanning = false
+    @State private var addingServer = false
+    @State private var scannedLink: EddyPairingLink?
 
     private var paired: Bool { store.status?.mode == .server }
 
@@ -291,6 +296,11 @@ private struct ServersAndLibrariesPage: View {
                             try await library.addProfileAndSwitch()
                         }
                     }
+                    Button("Scan QR to Add Server", systemImage: "qrcode.viewfinder") {
+                        addingServer = true
+                        scanning = true
+                    }
+                    .accessibilityIdentifier("Servers.scanAdd")
                 }
             }
             if paired, let status = store.status { serverDetails(status) }
@@ -311,6 +321,19 @@ private struct ServersAndLibrariesPage: View {
         .interactiveDismissDisabled(request.working != nil)
         .navigationBarBackButtonHidden(request.working != nil)
         .onDisappear { pairingCode = "" }
+        .onChange(of: store.retryPairingURL, initial: true) { _, retry in
+            guard let retry else { return }
+            serverURL = retry
+            pairingCode = ""
+            store.retryPairingURL = nil
+        }
+        .fullScreenCover(isPresented: $scanning, onDismiss: {
+            guard let link = scannedLink else { return }
+            scannedLink = nil
+            library.requestPairing(link, adding: addingServer)
+        }) {
+            MobileQRScannerSheet { scannedLink = $0 }
+        }
         .alert("Rename Library", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } }),
                presenting: rename) { profile in
             TextField("Library name", text: $name)
@@ -417,6 +440,11 @@ private struct ServersAndLibrariesPage: View {
 
     private var pairing: some View {
         Section {
+            Button("Scan QR Code", systemImage: "qrcode.viewfinder") {
+                addingServer = false
+                scanning = true
+            }
+            .accessibilityIdentifier("Servers.scanPair")
             TextField("Server URL", text: $serverURL)
                 .keyboardType(.URL).textContentType(.URL)
             SecureField("Pairing Code", text: $pairingCode)

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- On iPhone and iPad, scan an Eddy Server QR code or open a `eddy://pair` link to pair your current library or add a new one after confirming the server address.
 - Multi-server and multi-library profiles on Mac, iPhone and iPad: manage multiple Eddy Server or local libraries in Settings → Accounts & Servers (iOS: Servers & Libraries) and switch libraries quickly from the sidebar footer, with isolated local storage and Keychain credentials per profile while preserving existing libraries on upgrade.
 - Unified 4-preset Page Margin (`Compact`, `Standard`, `Wide`, `Extra Wide`) stored per device across Mac, iPhone and iPad in both the Reader Typography panel and Reading settings (Mac migrates existing `reader.width` preferences automatically).
 - Independent `Enable Local Provider` toggles for Translation and Summaries (default off; existing configured local providers stay enabled). Turning a local provider off hides local endpoint fields and priority controls while keeping saved provider settings and Keychain API keys intact.

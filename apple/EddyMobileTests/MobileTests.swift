@@ -2811,6 +2811,90 @@ extension MobileTests {
     }
 
     @MainActor
+    func testPairingLinkChoicesRespectPairingAndSingleDirectoryMode() throws {
+        let link = try XCTUnwrap(EddyPairingLink(string: "eddy://pair?url=https://eddy.example.com&code=TEST"))
+        for paired in [false, true] {
+            for single in [false, true] {
+                let prompt = MobilePairingPrompt(link: link, profileID: "test", paired: paired, singleDirectory: single)
+                XCTAssertEqual(prompt.canPairCurrent, !paired)
+                XCTAssertEqual(prompt.canAdd, !single)
+                XCTAssertTrue(prompt.message.contains(link.serverURL))
+                XCTAssertFalse(prompt.message.contains(link.code))
+                if paired && single {
+                    XCTAssertEqual(prompt.title, "Disconnect from the current server before pairing a different server.")
+                } else {
+                    XCTAssertEqual(prompt.title, paired ? "Add and pair eddy.example.com?" : "Pair with eddy.example.com?")
+                }
+            }
+        }
+        let add = MobilePairingPrompt(link: link, profileID: "test", paired: false, singleDirectory: false, addOnly: true)
+        XCTAssertFalse(add.canPairCurrent)
+        XCTAssertTrue(add.canAdd)
+    }
+
+    @MainActor
+    func testReceiveOpenURLQueuesOnlyValidPairingLinksUntilReady() async throws {
+        let id = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let profiles = EddyProfileStore(rootDirectory: dir, baseKeychainService: "dev.eddy.MobileTests.\(id)")
+        let library = MobileLibrary(profileStore: profiles)
+        library.receiveOpenURL(try XCTUnwrap(URL(string: "https://example.com")))
+        library.receiveOpenURL(try XCTUnwrap(URL(string: "eddy://pair?code=TEST")))
+        XCTAssertNil(library.pendingPairingLink)
+        let url = try XCTUnwrap(URL(string: "eddy://pair?url=http%3A%2F%2F192.168.1.20%3A8788&code=TEST"))
+        library.receiveOpenURL(url)
+        XCTAssertEqual(library.pendingPairingLink, EddyPairingLink(url: url))
+        XCTAssertNil(library.pairingPrompt)
+        library.receiveOpenURL(try XCTUnwrap(URL(string: "eddy://pair?url=https://other.example.com&code=NEW")))
+        for _ in 0..<100 where library.model?.status == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let prompt = try XCTUnwrap(library.pairingPrompt)
+        XCTAssertEqual(prompt.link.serverURL, "http://192.168.1.20:8788")
+        XCTAssertTrue(prompt.canPairCurrent && prompt.canAdd)
+        library.dismissPairing()
+        XCTAssertNil(library.pendingPairingLink)
+        XCTAssertEqual(profiles.profiles.count, 1)
+        XCTAssertEqual(library.model?.status?.mode, .unconfigured)
+    }
+
+    @MainActor
+    func testFailedQRPairingRollsBackOnlyTheNewLibrary() async throws {
+        let id = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let profiles = EddyProfileStore(rootDirectory: dir, baseKeychainService: "dev.eddy.MobileTests.\(id)")
+        let previous = try profiles.addProfile(name: "Keep", activate: true)
+        let original = profiles.profiles
+        let library = MobileLibrary(profileStore: profiles)
+        for _ in 0..<100 where library.model?.status == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let note = try await library.model?.engine?.saveSelection(body: "Keep this page", sourceUrl: nil)
+        let noteID = try XCTUnwrap(note?.id)
+        // Closed loopback port: exercise the real engine failure without touching a server.
+        let link = try XCTUnwrap(EddyPairingLink(string: "eddy://pair?url=http://127.0.0.1:1&code=EXPIRED"))
+        library.requestPairing(link)
+        let prompt = try XCTUnwrap(library.pairingPrompt)
+        library.dismissPairing()
+        await library.pair(prompt, newLibrary: true)
+        XCTAssertFalse(library.pairingInProgress)
+        XCTAssertTrue(library.pairingResult?.contains("Couldn’t pair") == true)
+        XCTAssertEqual(profiles.profiles, original)
+        XCTAssertEqual(library.profiles, original)
+        XCTAssertEqual(profiles.activeProfile, previous)
+        XCTAssertEqual(library.model?.profileID, previous.id)
+        XCTAssertNotNil(try library.model?.engine?.item(id: noteID))
+        let folders = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("profiles").path)
+        XCTAssertEqual(folders, [previous.id])
+        XCTAssertNil(library.model?.retryPairingURL)
+
+        library.pairingResult = nil
+        for _ in 0..<100 where library.model?.status == nil { try await Task.sleep(for: .milliseconds(20)) }
+        await library.pair(prompt, newLibrary: false)
+        XCTAssertEqual(library.model?.retryPairingURL, link.serverURL)
+        XCTAssertEqual(profiles.profiles, original)
+        XCTAssertNotNil(try library.model?.engine?.item(id: noteID))
+    }
+
+    @MainActor
     func testProfileSwitchKeepsLibrariesSeparateAndDoesNotWaitForUnrelatedEngine() async throws {
         let id = UUID().uuidString
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
