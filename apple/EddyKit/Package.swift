@@ -24,6 +24,7 @@ let package = Package(
                 .linkedLibrary("resolv"),
             ]
         ),
+        .testTarget(name: "EddyKitTests", dependencies: ["EddyKit"], path: "Tests/EddyKitTests"),
     ],
     swiftLanguageModes: [.v5]
 )

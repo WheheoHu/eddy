@@ -62,6 +62,10 @@ private struct SystemKeychain: KeychainItems {
 /// One JSON bundle per service keeps ad-hoc development builds to one ACL
 /// prompt on launch. A failed or corrupt read never permits an empty rewrite.
 public final class KeychainPlatform: PlatformServices, @unchecked Sendable {
+    public static func keychainService(forProfileID id: String, base: String = "dev.eddy.Eddy") -> String {
+        id == EddyProfile.defaultID ? base : "\(base).profile.\(id)"
+    }
+
     private static let primary = "secrets"
     private static let backup = "secrets.backup"
     private let items: KeychainItems
