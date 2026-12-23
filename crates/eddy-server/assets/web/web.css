@@ -374,8 +374,8 @@ button, input, textarea, select {
 .switch-seg:disabled { opacity: 0.35; cursor: default; }
 .switch-seg svg { width: 15px; height: 15px; }
 
-.switch-bar-filter .switch-seg { width: 52px; }
-.switch-bar-filter .switch-knob { width: 52px; }
+.switch-bar-filter { width: min(100%, 214px); grid-auto-columns: minmax(0, 1fr); }
+.switch-bar-filter .switch-knob { width: calc((100% - 6px) / 4); }
 
 .switch-bar-compact { margin-right: 4px; }
 .switch-bar-compact .switch-seg { width: 34px; }
@@ -885,7 +885,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   flex: 0 0 auto;
   background: var(--accent);
 }
-.item-row.read .unread-square { background: transparent; }
+.item-row:not(.unread) .unread-square { background: transparent; }
 
 .item-row-content {
   flex: 1 1 auto;
@@ -1112,6 +1112,7 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 .toc-row[data-chapter-level="2"] { padding-left: 34px; }
 .toc-row[data-chapter-level="3"] { padding-left: 46px; }
 .toc-check { color: var(--ok); font-size: 12px; width: 14px; flex: 0 0 auto; }
+.toc-check .progress-ring { vertical-align: middle; }
 
 /* Top Slide-Down SummaryPanel (ReaderPane.swift) */
 .summary-panel {
@@ -1745,10 +1746,21 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
 }
 .pdf-frame {
   flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
   height: 100%;
   border: none;
   background: var(--list);
+}
+.pdf-pages {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  color: var(--text2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border-top: 1px solid var(--line);
 }
 
 /* ================================================================
@@ -2367,9 +2379,9 @@ textarea.input { min-height: 120px; resize: vertical; line-height: 1.5; }
   .switch-bar-compact { height: 34px; margin-right: 0; }
   .switch-bar-compact .switch-seg,
   .switch-bar-compact .switch-knob { width: min(10vw, 36px); }
-  .switch-bar-filter { height: 38px; padding: 3px; }
-  .switch-bar-filter .switch-seg { width: clamp(42px, 13vw, 52px); height: 32px; }
-  .switch-bar-filter .switch-knob { width: clamp(42px, 13vw, 52px); top: 3px; bottom: 3px; }
+  .list-strip { flex-wrap: nowrap; }
+  .switch-bar-filter { flex: 1 1 214px; min-width: 0; max-width: 214px; height: 38px; }
+  .switch-bar-filter .switch-seg { height: 32px; }
   .switch-bar-filter svg { width: 17px; height: 17px; }
 
   .side-heading { font-size: 13px; padding: 20px 20px 8px; }

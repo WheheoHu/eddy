@@ -254,6 +254,12 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
         assert!(html.contains(&format!("/assets/{version}/{path}")));
     }
     assert!(html.contains("Pair This Browser"));
+    let filters: Vec<_> = html
+        .split(r#"data-filter=""#)
+        .skip(1)
+        .map(|segment| segment.split('"').next().unwrap())
+        .collect();
+    assert_eq!(filters, ["starred", "unread", "reading", "all"]);
     assert_eq!(html.matches(r#"data-appearance="comfort""#).count(), 2);
     for id in [
         "lightbox",
@@ -1043,6 +1049,8 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .await
         .unwrap();
     assert_eq!(bundle["item"]["title"], "New post");
+    assert_eq!(bundle["item"]["reading_state"], "unread");
+    assert_eq!(bundle["item"]["progress"], 0.0);
     assert!(!bundle["document"]["blocks"].as_array().unwrap().is_empty());
 
     web.rpc(
@@ -1092,6 +1100,47 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         continuing.iter().any(|r| r.item.id == new_post_id
             && r.item.reading_state == eddy_model::ReadingState::Reading)
     );
+
+    for (mark, finished, progress) in [("read", true, 1.0), ("unread", false, 0.0)] {
+        web.rpc(
+            "items.mark",
+            Some(json!({"ids":[&new_post_id], "mark":mark})),
+        )
+        .await;
+        let list = web
+            .rpc(
+                "items.list",
+                Some(json!({"scope":"all", "reading_state":mark, "limit":50, "offset":0})),
+            )
+            .await;
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == new_post_id)
+            .unwrap();
+        assert_eq!(row["reading_state"], mark);
+        assert_eq!(row["read"], finished);
+        assert_eq!(row["finished"], finished);
+        assert_eq!(row["progress"], progress);
+        let continuing = web
+            .rpc(
+                "items.list",
+                Some(
+                    json!({"scope":"continue", "reading_state":"reading", "limit":50, "offset":0}),
+                ),
+            )
+            .await;
+        assert_eq!(continuing["total"], 0);
+    }
+    let short = web
+        .post_json(
+            &format!("items/{new_post_id}/progress"),
+            json!({"block_id":bundle["document"]["blocks"][0]["id"], "at_end":true, "force":true}),
+        )
+        .await;
+    assert_eq!(short["reading_state"], "read");
+    assert_eq!(short["progress"], 1.0);
 
     // 2. Web refuses server filesystem commands on /api/rpc.
     let bad_file = web
@@ -1255,6 +1304,7 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     let series = &ch1_bundle["series"];
     assert_eq!(series["title"], "Web Test Book");
     assert_eq!(series["chapters"].as_array().unwrap().len(), 2);
+    assert_eq!(series["chapters"][0]["reading_state"], "unread");
     let ch2_id = series["next_item_id"].as_str().unwrap().to_string();
 
     // Extract epub:// link and epub:// image from chapter 1 blocks.
@@ -1310,6 +1360,14 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(pdf_res.headers()["content-type"], "application/pdf");
     assert_eq!(pdf_res.headers()["x-frame-options"], "SAMEORIGIN");
     assert!(pdf_res.bytes().await.unwrap().starts_with(b"%PDF-1.4"));
+    let single_page = web
+        .post_json(
+            &format!("items/{}/progress", pdf_imported.item_id),
+            json!({"page":0, "page_count":1, "force":true}),
+        )
+        .await;
+    assert_eq!(single_page["reading_state"], "read");
+    assert_eq!(single_page["progress"], 1.0);
 
     // 7. Verify session code_languages, code-language override, and streaming EPUB export.
     let session_view: Value = web.get("session").await.json().await.unwrap();
