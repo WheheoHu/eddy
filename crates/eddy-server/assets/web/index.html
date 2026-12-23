@@ -709,6 +709,7 @@
             <button type="button" class="grow active" data-appearance="app">App</button>
             <button type="button" class="grow" data-appearance="light">Light</button>
             <button type="button" class="grow" data-appearance="dark">Dark</button>
+            <button type="button" class="grow" data-appearance="comfort">Comfort</button>
           </div>
         </div>
 
@@ -803,6 +804,9 @@
 
 <!-- Popover / Mobile Sheet: Compact Reader More Actions -->
 <div id="more-popover" class="popover-menu more-popover menu-list" hidden>
+  <button id="more-back-local" type="button" class="menu-item" hidden>
+    <span class="menu-item-left">Go Back to Local Position</span>
+  </button>
   <div id="more-translate-group" class="more-group">
     <div class="menu-heading">Language</div>
     <div id="more-reading-mode" class="segmented full">
@@ -875,6 +879,7 @@
       <button type="button" class="grow active" data-appearance="app">App</button>
       <button type="button" class="grow" data-appearance="light">Light</button>
       <button type="button" class="grow" data-appearance="dark">Dark</button>
+      <button type="button" class="grow" data-appearance="comfort">Comfort</button>
     </div>
   </div>
 </div>
@@ -909,9 +914,25 @@
 </div>
 
 <!-- Image Lightbox -->
-<div id="lightbox" class="lightbox" hidden>
-  <img id="lightbox-img" alt="">
-</div>
+<dialog id="lightbox" class="lightbox" aria-label="Article images" hidden>
+  <div class="lightbox-tools">
+    <button id="lightbox-minus" type="button" aria-label="Zoom out" title="Zoom out (−)">−</button>
+    <button id="lightbox-reset" type="button" aria-label="Reset zoom" title="Reset zoom (0)">100%</button>
+    <button id="lightbox-plus" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+    <button id="lightbox-close" type="button" aria-label="Close" title="Close (Esc)" autofocus>×</button>
+  </div>
+  <div id="lightbox-stage">
+    <img id="lightbox-img" alt="" decoding="async" draggable="false">
+  </div>
+  <div class="lightbox-footer">
+    <button id="lightbox-prev" type="button" aria-label="Previous image" title="Previous image (←)">←</button>
+    <div aria-live="polite" aria-atomic="true">
+      <div id="lightbox-count"></div>
+      <div id="lightbox-caption" dir="auto"></div>
+    </div>
+    <button id="lightbox-next" type="button" aria-label="Next image" title="Next image (→)">→</button>
+  </div>
+</dialog>
 
 <button id="update-banner" type="button" class="toast" hidden>
   Refresh to use the new version of Eddy. Your offline changes will be kept.

@@ -222,7 +222,7 @@ export function parseTranslatedRuns(text) {
 function readerImage(src, alt, pageUrl, cls) {
   const proxy = escapeAttr(imageProxyUrl(String(src), pageUrl));
   const original = escapeAttr(sanitizeHref(String(src)) || "");
-  return `<img class="reader-img ${cls}" src="${proxy}" data-orig-src="${original}" alt="${escapeAttr(alt || "")}" loading="lazy" data-utf16-len="1">`;
+  return `<img class="reader-img ${cls}" src="${proxy}" data-orig-src="${original}" alt="${escapeAttr(alt || "")}" loading="lazy" decoding="async" data-utf16-len="1">`;
 }
 
 export function renderRunsHtml(runs, pageUrl = "") {
@@ -470,7 +470,7 @@ export function renderBlocksHtml(blocks, options = {}) {
           }
         }
         const origSrc = sanitizeHref(src) || "";
-        out += `<figure class="doc-block doc-image" data-block-id="${idAttr}"${qAttr}><img src="${escapeAttr(proxy)}" data-orig-src="${escapeAttr(origSrc)}" alt="${alt}" loading="lazy" class="reader-img"${dimAttrs}>${capHtml}</figure>`;
+        out += `<figure class="doc-block doc-image" data-block-id="${idAttr}"${qAttr}><img src="${escapeAttr(proxy)}" data-orig-src="${escapeAttr(origSrc)}" alt="${alt}" loading="lazy" decoding="async" class="reader-img"${dimAttrs}>${capHtml}</figure>`;
         break;
       }
       case "table": {

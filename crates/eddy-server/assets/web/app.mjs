@@ -64,8 +64,11 @@ import {
   KIND_META,
   KIND_ORDER,
   collectionOpenId,
+  lightboxSwipe,
+  lightboxTransform,
   newArticleCount,
   orderedCollection,
+  readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
 } from "./reading.mjs";
@@ -162,6 +165,7 @@ function newThread() {
 const state = {
   thread: newThread(),
   remoteResume: null,
+  resumeTimer: null,
   session: null,
   selection: { type: "smart", smart: "all" },
   listFilter: "all", // "starred" | "unread" | "all"
@@ -293,7 +297,7 @@ function applyPrefs() {
   p.width = clampNum(p.width, 540, 880, 700);
   p.lh = Number(clampNum(p.lh, 1.35, 1.95, 1.7).toFixed(2));
   if (!["sans", "serif"].includes(p.font)) p.font = "serif";
-  if (!["app", "light", "dark"].includes(p.appearance)) p.appearance = "app";
+  p.appearance = readerAppearance(p.appearance);
 
   const readerCol = $("reader-col");
   const readerPane = $("reader-pane");
@@ -1081,8 +1085,6 @@ function showPairView(errorMsg = "") {
   $("palette-input").value = "";
   $("add-modal").hidden = true;
   $("pdf-frame").removeAttribute("src");
-  $("lightbox").hidden = true;
-  $("lightbox-img").removeAttribute("src");
   renderReader();
   if (state.live) {
     state.live.stop();
@@ -2236,14 +2238,15 @@ async function openItem(id, opts = {}) {
     applyLayout();
   }
 
-  if (prevId !== id) state.progressLocked = false;
+  if (prevId !== id) {
+    state.progressLocked = false;
+    lightbox?.close();
+  }
   if (!sameReaderVersion(state.reader, bundle)) {
     if (state.translatingItemId) cancelActiveTranslation({ quiet: true, leave: true });
     state.thread = newThread();
   }
-  state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
-    ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
-    : null;
+  setRemoteResume(bundle);
   state.reader = bundle;
   restoreTranslation(bundle);
   if (missingPdf) {
@@ -2670,10 +2673,58 @@ function setOriginalLink(link, value) {
   else link.removeAttribute("href");
 }
 
+function hideResumeBanner() {
+  clearTimeout(state.resumeTimer);
+  state.resumeTimer = null;
+  $("resume-banner").hidden = true;
+  $("resume-banner").classList.remove("is-fading");
+}
+
+function setRemoteResume(bundle) {
+  hideResumeBanner();
+  state.scrollIntentUntil = 0;
+  state.remoteResume = bundle?.resume?.from_other_device && bundle.resume.block_id
+    ? { previous: bundle.browserPosition, progress: bundle.resume.progression, bannerDismissed: false }
+    : null;
+  // The full-width strip normally hides More. Keep the fallback reachable
+  // there too, even after a manual dismissal or a progress report.
+  $("btn-reader-more").classList.toggle("compact-only", !state.remoteResume?.previous);
+  $("more-back-local").hidden = !state.remoteResume?.previous;
+}
+
+function dismissResumeBanner(fade = false) {
+  if (state.remoteResume) state.remoteResume.bannerDismissed = true;
+  if (!fade) return hideResumeBanner();
+  $("resume-banner").classList.add("is-fading");
+  state.resumeTimer = setTimeout(hideResumeBanner, 220);
+}
+
+function showResumeBanner() {
+  const remote = state.remoteResume;
+  if (!remote || remote.bannerDismissed || !$("resume-banner").hidden) return;
+  $("resume-banner").hidden = false;
+  $("resume-message").textContent =
+    `Continued from another device · ${Math.round((remote.progress || 0) * 100)}%`;
+  $("back-local").hidden = !remote.previous;
+  state.resumeTimer = setTimeout(() => dismissResumeBanner(true), 6000);
+}
+
+function backToLocalPosition() {
+  if (!state.remoteResume?.previous || !state.reader) return;
+  closePopovers();
+  state.thread = newThread();
+  state.pdfMode = "text";
+  state.reader.resume = state.remoteResume.previous;
+  setRemoteResume(null);
+  renderReader();
+  flushProgress(true).catch(handleError);
+}
+
 function renderReader(opts = {}) {
   const b = state.reader;
-  $("resume-banner").hidden = true;
   if (!b) {
+    setRemoteResume(null);
+    lightbox?.close();
     cancelPageTurn();
     $("reader-empty").hidden = false;
     $("reader-scroll").hidden = true;
@@ -2786,6 +2837,7 @@ function renderReader(opts = {}) {
 
   // PDF view vs Reflowed text view
   if (isPdf && state.pdfMode === "pdf") {
+    hideResumeBanner();
     scroller.hidden = true;
     pdfContainer.hidden = false;
     syncArticleNext();
@@ -2821,12 +2873,8 @@ function renderReader(opts = {}) {
         .join("")}</div>`
     : "";
 
-  if (state.remoteResume && hasBlocks) {
-    $("resume-banner").hidden = false;
-    $("resume-message").textContent =
-      `Continued from another device · ${Math.round((state.remoteResume.progress || 0) * 100)}%`;
-    $("back-local").hidden = !state.remoteResume.previous;
-  }
+  if (hasBlocks) showResumeBanner();
+  else hideResumeBanner();
 
   const projection = hasBlocks ? projectThread(b.document.blocks, state.thread) : null;
   const bodyHtml = hasBlocks
@@ -3162,8 +3210,7 @@ function applyLocalMark(id, mark, opts = {}) {
     state.reader.resume = null;
     state.restoredPoint = null;
     delete state.reader.browserPosition;
-    state.remoteResume = null;
-    $("resume-banner").hidden = true;
+    setRemoteResume(null);
   }
   for (const it of state.items) apply(it);
   if (feedId && feedDelta !== 0) {
@@ -3238,7 +3285,7 @@ async function updateFullText(automatic, markIfRecovered = false) {
       if (!updated.summary) state.showSummary = false;
       if (!sameReaderVersion(state.reader, updated)) {
         state.thread = newThread();
-        state.remoteResume = null;
+        setRemoteResume(null);
       }
       state.reader = updated;
       restoreTranslation(updated);
@@ -5471,11 +5518,7 @@ function resolveContextMenu(target) {
       const copyUrl = img.dataset.origSrc || img.src;
       items.push({
         label: "View Image",
-        action: () => {
-          $("lightbox-img").src = img.src;
-          $("lightbox-img").alt = img.alt || "";
-          $("lightbox").hidden = false;
-        },
+        action: () => lightbox.open(img),
       });
       items.push({
         label: "Open Image in New Tab",
@@ -5588,6 +5631,236 @@ function setupLongPressContextMenus() {
   }
 }
 
+/* ---------- Article image viewer ---------- */
+
+const ARTICLE_IMAGES = ":is(.doc-image img.reader-img, img.cell-image):not(.inline-image, .broken)";
+let lightbox;
+
+function setupLightbox() {
+  const box = $("lightbox");
+  const stage = $("lightbox-stage");
+  const image = $("lightbox-img");
+  const pointers = new Map();
+  let images = [];
+  let index = 0;
+  let view = { scale: 1, x: 0, y: 0 };
+  let gesture = null;
+  let lastTap = null;
+  let dragged = false;
+  let touchInput = false;
+
+  function point(event) {
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left - rect.width / 2,
+      y: event.clientY - rect.top - rect.height / 2,
+    };
+  }
+
+  function transform(scale, anchor, target, start = view) {
+    view = lightboxTransform(start, scale, {
+      width: stage.clientWidth, height: stage.clientHeight,
+      imageWidth: image.offsetWidth, imageHeight: image.offsetHeight,
+    }, anchor, target);
+    image.style.transform = `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})`;
+    box.style.removeProperty("--shade");
+    box.classList.toggle("zoomed", view.scale > 1);
+    $("lightbox-minus").disabled = view.scale === 1;
+    $("lightbox-plus").disabled = view.scale === 5;
+    $("lightbox-reset").textContent = `${Math.round(view.scale * 100)}%`;
+  }
+
+  function reset() {
+    pointers.clear();
+    gesture = lastTap = null;
+    box.classList.remove("is-springing");
+    transform(1);
+  }
+
+  function show(at) {
+    if (at < 0 || at >= images.length) return;
+    index = at;
+    const source = images[index];
+    const caption = source.closest("figure")?.querySelector("figcaption")?.innerText.trim();
+    image.alt = source.alt;
+    image.src = source.currentSrc || source.src;
+    $("lightbox-caption").textContent = caption || source.alt;
+    $("lightbox-count").textContent = `${index + 1} / ${images.length}`;
+    $("lightbox-prev").disabled = index === 0;
+    $("lightbox-next").disabled = index === images.length - 1;
+    reset();
+    // Keep a single history entry for the viewer. Forward returns to the
+    // last image viewed without adding a Back step for each change.
+    if (box.open && history.state?.eddyLightbox) {
+      const entry = { ...history.state.eddyLightbox, index };
+      history.replaceState({ ...history.state, eddyLightbox: entry }, "");
+    }
+  }
+
+  function open(source, fromHistory = false) {
+    const article = $("reader-article");
+    images = [...article.querySelectorAll(ARTICLE_IMAGES)];
+    // An explicit View Image on an inline icon opens just that icon.
+    const standalone = !images.includes(source);
+    if (standalone) images = [source];
+    box.hidden = false;
+    show(images.indexOf(source));
+    box.showModal();
+    if (!fromHistory) {
+      const entry = { item: state.activeItemId, index };
+      if (standalone) entry.inline = [...article.querySelectorAll("img.inline-image")].indexOf(source);
+      history.pushState({ ...history.state, eddyLightbox: entry }, "");
+    }
+  }
+
+  function close(fromHistory = false) {
+    if (box.hidden) return;
+    box.close();
+    box.hidden = true;
+    reset();
+    images = [];
+    image.removeAttribute("src");
+    image.alt = $("lightbox-caption").textContent = $("lightbox-count").textContent = "";
+    if (!fromHistory && history.state?.eddyLightbox) {
+      state.suppressNextPop = true;
+      history.back();
+    }
+  }
+
+  function keydown(event) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    switch (event.key) {
+      case "Escape": close(); break;
+      case "ArrowLeft": show(index - 1); break;
+      case "ArrowRight": show(index + 1); break;
+      case "+": case "=": transform(view.scale + 0.5); break;
+      case "-": transform(view.scale - 0.5); break;
+      case "0": transform(1); break;
+      default: return;
+    }
+    event.preventDefault();
+  }
+
+  $("lightbox-prev").addEventListener("click", () => show(index - 1));
+  $("lightbox-next").addEventListener("click", () => show(index + 1));
+  $("lightbox-minus").addEventListener("click", () => transform(view.scale - 0.5));
+  $("lightbox-plus").addEventListener("click", () => transform(view.scale + 0.5));
+  $("lightbox-reset").addEventListener("click", () => transform(1));
+  $("lightbox-close").addEventListener("click", () => close());
+  box.addEventListener("cancel", event => {
+    event.preventDefault();
+    close();
+  });
+  box.addEventListener("click", event => {
+    if (event.target === box || (event.target === stage && !dragged)) close();
+  });
+  box.addEventListener("wheel", event => {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
+    const delta = -event.deltaY * unit * (event.ctrlKey ? 0.01 : 0.002);
+    transform(view.scale * Math.exp(delta), point(event));
+  }, { passive: false });
+  image.addEventListener("dblclick", event => {
+    // Some browsers also synthesize a mouse dblclick after two taps.
+    if (!touchInput) transform(view.scale === 1 ? 2.5 : 1, point(event));
+  });
+  const resize = new ResizeObserver(() => {
+    if (!box.hidden && view.scale > 1) transform(view.scale);
+  });
+  resize.observe(stage);
+  resize.observe(image);
+
+  function pinch() {
+    const [a, b] = pointers.values();
+    return {
+      center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+
+  stage.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || pointers.size >= 2) return;
+    // Capture on the original target so dragging off an image cannot turn
+    // the subsequent click into a backdrop click.
+    event.target.setPointerCapture(event.pointerId);
+    touchInput = event.pointerType === "touch";
+    box.classList.remove("is-springing");
+    const start = point(event);
+    pointers.set(event.pointerId, start);
+    dragged = pointers.size > 1;
+    if (dragged) {
+      lastTap = null;
+      transform(view.scale);
+      gesture = { view, pinch: pinch() };
+    } else {
+      gesture = { view, start, time: event.timeStamp };
+    }
+  });
+
+  stage.addEventListener("pointermove", event => {
+    if (!pointers.has(event.pointerId)) return;
+    const current = point(event);
+    pointers.set(event.pointerId, current);
+    if (pointers.size === 2) {
+      const { center, distance } = pinch();
+      const start = gesture.pinch;
+      transform(gesture.view.scale * distance / start.distance, start.center, center, gesture.view);
+      return;
+    }
+    const dx = current.x - gesture.start.x;
+    const dy = current.y - gesture.start.y;
+    if (Math.hypot(dx, dy) > 6) dragged = true;
+    if (gesture.view.scale > 1) {
+      transform(gesture.view.scale, gesture.start, current, gesture.view);
+    } else if (event.pointerType === "touch" && !gesture.afterPinch && dragged) {
+      const across = Math.abs(dx) > Math.abs(dy);
+      const down = across ? 0 : Math.max(0, dy);
+      const progress = Math.min(1, down / 240);
+      image.style.transform = `translate3d(${across ? dx * 0.5 : 0}px, ${down}px, 0) scale(${1 - 0.12 * progress})`;
+      box.style.setProperty("--shade", String(0.9 - progress * 0.65));
+    }
+  });
+
+  function finishPointer(event) {
+    if (!pointers.delete(event.pointerId)) return;
+    if (pointers.size) {
+      // Rebase on the remaining finger, allowing a pan but never a swipe.
+      gesture = { view, start: pointers.values().next().value, afterPinch: true };
+      return;
+    }
+    const { start, time, afterPinch } = gesture;
+    gesture = null;
+    if (afterPinch || event.pointerType !== "touch") return;
+    const end = point(event);
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const elapsed = event.timeStamp - time;
+    const released = event.type === "pointerup";
+    if (released && !dragged && event.target === image && elapsed < 300) {
+      if (lastTap && event.timeStamp - lastTap.time < 320 &&
+          Math.hypot(end.x - lastTap.x, end.y - lastTap.y) < 28) {
+        transform(view.scale === 1 ? 2.5 : 1, end);
+        lastTap = null;
+      } else {
+        lastTap = { ...end, time: event.timeStamp };
+      }
+      return;
+    }
+    lastTap = null;
+    if (view.scale > 1) return;
+    const action = released && lightboxSwipe(dx, dy, elapsed);
+    if (action === "dismiss") return close();
+    if (action === "next" && index < images.length - 1) return show(index + 1);
+    if (action === "previous" && index > 0) return show(index - 1);
+    box.classList.add("is-springing");
+    transform(1);
+  }
+  stage.addEventListener("pointerup", finishPointer);
+  stage.addEventListener("pointercancel", finishPointer);
+  stage.addEventListener("lostpointercapture", finishPointer);
+  return { open, close, keydown };
+}
+
 /* ---------- Event Wiring ---------- */
 
 // Reuse the same controls and listeners when crossing the mobile breakpoint.
@@ -5609,6 +5882,7 @@ function arrangeToolbars(phone) {
 }
 
 function wireEvents() {
+  lightbox = setupLightbox();
   window.addEventListener("popstate", () => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
@@ -5619,8 +5893,15 @@ function wireEvents() {
       return;
     }
     if (!$("lightbox").hidden) {
-      $("lightbox").hidden = true;
-      $("lightbox-img").removeAttribute("src");
+      lightbox.close(true);
+      return;
+    }
+    const entry = history.state?.eddyLightbox;
+    if (entry) {
+      const article = $("reader-article");
+      const source = entry.inline == null ? article.querySelectorAll(ARTICLE_IMAGES)[entry.index]
+        : article.querySelectorAll("img.inline-image")[entry.inline];
+      if (source && entry.item === state.activeItemId) lightbox.open(source, true);
       return;
     }
     if (state.paletteOpen) {
@@ -6317,18 +6598,9 @@ function wireEvents() {
     toast("Offline cache cleared.");
   });
 
-  $("dismiss-resume").addEventListener("click", () => {
-    state.remoteResume = null;
-    $("resume-banner").hidden = true;
-  });
-  $("back-local").addEventListener("click", () => {
-    if (!state.remoteResume?.previous || !state.reader) return;
-    state.thread = newThread();
-    state.reader.resume = state.remoteResume.previous;
-    state.remoteResume = null;
-    renderReader();
-    flushProgress(true).catch(handleError);
-  });
+  $("dismiss-resume").addEventListener("click", () => dismissResumeBanner());
+  $("back-local").addEventListener("click", backToLocalPosition);
+  $("more-back-local").addEventListener("click", backToLocalPosition);
 
   // Compact reader More actions sheet
   $("popover-backdrop").addEventListener("click", closePopovers);
@@ -6476,28 +6748,23 @@ function wireEvents() {
       return;
     }
 
-    const img = e.target.closest("img.reader-img");
-    if (img) {
-      $("lightbox-img").src = img.src;
-      $("lightbox-img").alt = img.alt || "";
-      $("lightbox").hidden = false;
-    }
-  });
-
-  $("lightbox").addEventListener("click", () => {
-    $("lightbox").hidden = true;
-    $("lightbox-img").removeAttribute("src");
+    const img = e.target.closest(ARTICLE_IMAGES);
+    if (img && !img.closest("a[href]")) lightbox.open(img);
   });
 
   // A resize, image decode or translation reflow can fire scroll events.
   // Unlock an unread article only on movement following user input.
-  const scrollIntent = () => {
-    if (state.progressLocked) state.scrollIntentUntil = performance.now() + 1000;
+  const scrollIntent = (event) => {
+    // Only a pointer on the scroller itself can be a scrollbar drag.
+    // A tap on an article image may be followed by an unrelated reflow.
+    if (event?.type === "pointerdown" && event.target !== event.currentTarget) return;
+    if (state.progressLocked || state.remoteResume) state.scrollIntentUntil = performance.now() + 1000;
   };
   for (const type of ["wheel", "touchmove", "pointerdown"]) {
     $("reader-scroll").addEventListener(type, scrollIntent, { passive: true });
   }
   document.addEventListener("keydown", e => {
+    if (hasModalOpen()) return;
     if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(e.key)) scrollIntent();
   });
 
@@ -6511,8 +6778,14 @@ function wireEvents() {
       // particular article was pinned to the bottom in the old viewport.
       state.readerAtEnd = e.target.scrollHeight - top - e.target.clientHeight < 1 ? state.reader?.item.id : null;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
-        if (performance.now() < state.scrollIntentUntil) state.progressLocked = false;
-        state.restoredPoint = null;
+        const active = performance.now() < state.scrollIntentUntil;
+        if (active) {
+          state.progressLocked = false;
+          if (!$("resume-banner").hidden) dismissResumeBanner();
+        }
+        // Hiding the banner can increase the viewport and clamp scrollTop
+        // near the end. That reflow alone must not accept a remote position.
+        if (active || !state.remoteResume) state.restoredPoint = null;
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
       }
@@ -6753,6 +7026,7 @@ function wireEvents() {
   // Keyboard shortcuts (matching macOS Eddy)
   document.addEventListener("keydown", (e) => {
     if ($("pair-view") && !$("pair-view").hidden) return;
+    if (!$("lightbox").hidden) return lightbox.keydown(e);
 
     if (!$("dialog-modal").hidden) {
       if (e.key === "Escape") {
@@ -6790,10 +7064,6 @@ function wireEvents() {
     if (e.key === "Escape") {
       if (!$("edge-indicator").hidden && state.cancelActiveGesture) {
         state.cancelActiveGesture();
-        return;
-      }
-      if (!$("lightbox").hidden) {
-        $("lightbox").hidden = true;
         return;
       }
       if (state.paletteOpen) {

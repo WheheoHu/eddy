@@ -33,8 +33,11 @@ import {
   touchReaderEdges,
 } from "../assets/web/layout.mjs";
 import {
+  lightboxSwipe,
+  lightboxTransform,
   newArticleCount,
   orderedCollection,
+  readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
 } from "../assets/web/reading.mjs";
@@ -76,6 +79,34 @@ assertEq(hostOf("https://www.example.com/a/b"), "example.com", "hostOf");
 assertEq(readingMinutes(1600), "2 min read", "readingMinutes");
 assertEq(ago(1000, 1000 + 120_000), "2m ago", "ago minutes");
 assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605").includes("Safari"), "device name");
+
+{
+  for (const appearance of ["app", "light", "dark", "comfort"]) {
+    assertEq(readerAppearance(appearance), appearance, "reader appearance");
+  }
+  assertEq(readerAppearance("unknown"), "app", "invalid saved appearance follows app");
+
+  const bounds = { width: 400, height: 600, imageWidth: 400, imageHeight: 300 };
+  const fit = { scale: 1, x: 0, y: 0 };
+  const zoom = lightboxTransform(fit, 2, bounds, { x: 80, y: 30 });
+  assertEq(zoom.x, -80, "zoom stays under cursor");
+  assertEq(zoom.y, 0, "no vertical pan until taller than viewport");
+  const pinch = lightboxTransform(zoom, 4, bounds, { x: 20, y: 0 }, { x: 40, y: 60 });
+  assertEq(pinch.x, -160, "pinch follows moving midpoint");
+  assertEq(pinch.y, 60, "vertical pinch pan");
+  const edge = lightboxTransform({ scale: 3, x: -2000, y: 2000 }, 10, bounds);
+  assertEq(edge.scale, 5, "maximum zoom");
+  assertEq(edge.x, -800, "pan clamps to right edge");
+  assertEq(edge.y, 450, "pan clamps to top edge");
+  assertEq(JSON.stringify(lightboxTransform(edge, 0.5, bounds)), JSON.stringify(fit), "reset recenters");
+  assertEq(lightboxSwipe(0, 89, 500), null, "short pull springs back");
+  assertEq(lightboxSwipe(25, 90, 500), "dismiss", "downward pull");
+  assertEq(lightboxSwipe(0, 39, 58), "dismiss", "quick downward flick");
+  assertEq(lightboxSwipe(0, -120, 70), null, "upward swipe ignored");
+  assertEq(lightboxSwipe(4, 20, 15), null, "small tap drift ignored");
+  assertEq(lightboxSwipe(-150, 100, 300), "next", "horizontal dominates downward");
+  assertEq(lightboxSwipe(68, 10, 200), "previous", "right swipe");
+}
 
 // 2. UTF-16 code highlight slicing (including surrogate pair emoji and CJK)
 {
@@ -946,13 +977,15 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   assert(!renderBlocksHtml([blocks[0]]).includes("thread-controls"), "ordinary articles have no thread UI");
   const src = "https://example.invalid/image?a=1&b=2";
   const images = [
+    { id: "f", kind: { type: "image", src: src + "1", alt: "Photo" } },
     { id: "r", kind: { type: "paragraph", runs: [{ image: src, text: '"><script>' }] } },
     { id: "t", kind: { type: "table", rows: [{ cells: [{ runs: [{ text: "Frame" }], images: [{ src: src + "2", alt: "Bridge" }] }] }] } },
   ];
   const rich = renderBlocksHtml(images, { readingMode: "translation", segments: { "t#r0c0": "画面" }, pageUrl: "https://source.example" });
   assert(rich.includes("inline-image") && rich.includes("cell-image") && rich.includes("画面"), "translated cells keep images");
   assert(!rich.includes("<script>") && rich.includes("&amp;r=https"), "escape alternate text and proxy against the page");
-  assertEq(extractBundleImageUrls({ document: { blocks: images } }).length, 2, "inline and table media are cached");
+  assertEq((rich.match(/decoding="async"/g) || []).length, 3, "block, inline and table images decode asynchronously");
+  assertEq(extractBundleImageUrls({ document: { blocks: images } }).length, 3, "block, inline and table media are cached");
   const local = applyOpToBundle({ item: { id: "a" } }, { itemId: "a", type: "progress", payload: { block_id: "h4", offset: 0 } });
   assertEq(local.browserPosition.block_id, "h4", "browser keeps its last position");
   const reset = applyOpToBundle(local, { itemId: "a", type: "mark", mark: "unread" });
@@ -1267,14 +1300,14 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed, refreshUpdatedApp };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed, refreshUpdatedApp, setRemoteResume, showResumeBanner, dismissResumeBanner };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
       id, style: {}, dataset: {}, children: [], value: "",
       scrollHeight: 100, clientHeight: 50, scrollTop: 50,
-      classList: { toggle() {}, remove() {}, contains: () => false },
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
       getBoundingClientRect: () => ({ top: 0, bottom: 100 }),
       focus() {}, removeAttribute() {}, replaceChildren() {}, querySelector: () => null,
       get lastElementChild() { return { remove: () => this.children.pop() }; },
@@ -1439,6 +1472,52 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await assert.rejects(offline.cacheMediaUrls(["/abort"]), { name: "AbortError" });
     cache.put = async () => { throw new DOMException("Full", "QuotaExceededError"); };
     await assert.rejects(offline.cacheMediaUrls(["/full"]), { name: "QuotaExceededError" });
+  });
+
+  test("fading or dismissing remote resume leaves the local fallback and progress guard intact", async t => {
+    const timers = new Map();
+    t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+      timers.set(fn, delay);
+      return fn;
+    });
+    t.mock.method(globalThis, "clearTimeout", id => timers.delete(id));
+    const fetch = t.mock.method(globalThis, "fetch", () => Response.json({}));
+    const previous = { block_id: "local", offset: 11 };
+    const remote = { block_id: "p", offset: 7, progression: 0.6, from_other_device: true };
+    state.session = session;
+    state.activeItemId = "a";
+    state.reader = { ...bundle(), resume: remote, browserPosition: previous };
+    state.restoredPoint = { block_id: "p", offset: 7 };
+    state.lastReaderScrollTop = element("reader-scroll").scrollTop;
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const timer = state.resumeTimer;
+    assert.equal(timers.get(timer), 6000);
+    app.showResumeBanner();
+    assert.equal(state.resumeTimer, timer, "re-render does not extend the timer");
+    assert.equal(element("resume-banner").hidden, false);
+    timer();
+    state.resumeTimer(); // fade completed
+    app.showResumeBanner();
+    assert.equal(element("resume-banner").hidden, true);
+    assert.equal(element("more-back-local").hidden, false);
+    assert.deepEqual(state.remoteResume.previous, previous);
+    await app.flushProgress(true, true);
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const manual = state.resumeTimer;
+    app.dismissResumeBanner();
+    assert.equal(timers.has(manual), false);
+    assert.deepEqual(state.remoteResume.previous, previous);
+    await app.flushProgress(true);
+    assert.equal(fetch.mock.callCount(), 0);
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const pending = state.resumeTimer;
+    app.setRemoteResume(bundle("b"));
+    assert.equal(timers.has(pending), false);
+    assert.equal(element("resume-banner").hidden, true);
+    assert.equal(element("more-back-local").hidden, true);
   });
 
   test("failed direct progress writes retain the displayed hash and client timestamp", async t => {

@@ -9,6 +9,37 @@ export const KIND_META = {
   media: { plural: "Media", singular: "Media" },
 };
 
+export function readerAppearance(value) {
+  return ["app", "light", "dark", "comfort"].includes(value) ? value : "app";
+}
+
+// Coordinates are relative to the center of the fitted image. Keep the point
+// under the cursor (or moving pinch midpoint) fixed until an edge is reached.
+export function lightboxTransform(view, requestedScale, bounds, anchor = { x: 0, y: 0 }, target = anchor) {
+  const scale = Math.max(1, Math.min(5, requestedScale));
+  const ratio = scale / view.scale;
+  function offset(axis, size, viewport) {
+    const limit = Math.max(0, (size * scale - viewport) / 2);
+    const value = target[axis] + (view[axis] - anchor[axis]) * ratio;
+    return limit ? Math.max(-limit, Math.min(limit, value)) : 0;
+  }
+  return {
+    scale,
+    x: offset("x", bounds.imageWidth, bounds.width),
+    y: offset("y", bounds.imageHeight, bounds.height),
+  };
+}
+
+// At fit scale only. Ignore upward pulls and require a minimum travel even
+// for quick flicks so a slightly unsteady double tap never changes images.
+export function lightboxSwipe(dx, dy, elapsed) {
+  const horizontal = Math.abs(dx) > Math.abs(dy);
+  const distance = horizontal ? Math.abs(dx) : dy;
+  const flick = distance >= 32 && distance / Math.max(1, elapsed) > 0.55;
+  if (!flick && distance < (horizontal ? 64 : 90)) return null;
+  return horizontal ? (dx < 0 ? "next" : "previous") : "dismiss";
+}
+
 // Cursor updates include read receipts, stars, progress, and history pages.
 // Subscription totals cover the whole library across all filters.
 export function newArticleCount(previous, feeds, loadingHistory = false) {
