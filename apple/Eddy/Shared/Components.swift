@@ -25,13 +25,39 @@ extension ItemView {
 
     var sourceName: String { kind == .feed ? (sourceTitle ?? host) : host }
 
-    var inProgress: Bool { progress > 0.02 && !finished }
+    var isUnread: Bool { readingState == .unread }
+    var inProgress: Bool { readingState == .reading }
+    var isDone: Bool { readingState == .read }
+    var hasBeenRead: Bool { readingState != .unread }
+}
 
-    /// Read, started or finished: "Mark as Unread" has something to reset.
-    var hasBeenRead: Bool { read || finished || progress > 0 || lastReadAt != nil }
+/// A partial percentage must never look like either endpoint.
+func readingPercentage(_ progress: Double) -> String {
+    let percent = Int(progress * 100)
+    return percent == 0 ? "<1%" : "\(min(99, percent))%"
+}
 
-    /// Read and finished: "Mark as Read" has nothing left to mark.
-    var isDone: Bool { read && finished }
+/// A partially read item can be completed or reset from any context menu.
+struct ItemReadActions: View {
+    @Environment(AppModel.self) private var model
+    let itemID: String
+    let state: ReadingState
+    var onMark: () -> Void = {}
+
+    var body: some View {
+        if state != .read {
+            Button("Mark as Read") {
+                onMark()
+                model.markRead([itemID])
+            }
+        }
+        if state != .unread {
+            Button("Mark as Unread") {
+                onMark()
+                model.markUnread([itemID])
+            }
+        }
+    }
 }
 
 struct ProgressRing: View {
@@ -44,6 +70,38 @@ struct ProgressRing: View {
             Circle().trim(from: 0, to: value).stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90))
         }
         .frame(width: size, height: size)
+    }
+}
+
+/// Keep the same views in each list cell as its reading state changes.
+struct ReadingIndicator: View {
+    let state: ReadingState
+    let progress: Double
+    var marksFinished = true
+    var showsPercentage = false
+
+    var body: some View {
+        let reading = state == .reading
+        let done = marksFinished && state == .read
+        HStack(spacing: reading ? 4 : 0) {
+            ZStack {
+                ProgressRing(value: progress, size: 12).opacity(reading ? 1 : 0)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.ok)
+                    .opacity(done ? 1 : 0)
+            }
+            .frame(width: reading || done ? 12 : 0)
+            if showsPercentage {
+                Text(reading ? readingPercentage(progress) : "")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(Theme.text2)
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(done ? Text("Finished") : Text("Reading \(readingPercentage(progress))"))
+        .accessibilityHidden(!reading && !done)
     }
 }
 
@@ -120,15 +178,14 @@ extension FeedIcon where Placeholder == EmptyView {
 
 struct ArticleRow: View {
     let item: ItemView
-    /// A finished article shows a check where its progress was: in
-    /// Continue Reading, where it stays listed until the list starts over.
+    /// A finished article can stay listed until the list starts over.
     var marksFinished = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             // Unread: a small square in the accent colour.
             RoundedRectangle(cornerRadius: 2)
-                .fill(item.read ? Color.clear : Theme.accent)
+                .fill(item.isUnread ? Theme.accent : Color.clear)
                 .frame(width: 7, height: 7)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 2) {
@@ -139,25 +196,13 @@ struct ArticleRow: View {
                         Text(item.sourceName).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text2).lineLimit(1)
                     }
                     if item.starred { Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(Theme.star) }
-                    let done = marksFinished && item.finished
-                    if item.inProgress || done {
-                        // One view either way: a row's views don't change
-                        // kind as it is read.
-                        ZStack {
-                            ProgressRing(value: item.progress, size: 12).opacity(done ? 0 : 1)
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.ok)
-                                .opacity(done ? 1 : 0)
-                        }
-                        .accessibilityLabel(done ? Text("Finished") : Text("Reading"))
-                    }
+                    ReadingIndicator(state: item.readingState, progress: item.progress, marksFinished: marksFinished, showsPercentage: true)
                     Spacer(minLength: 4)
                     Text(item.date, format: .relative(presentation: .named)).font(.system(size: 12)).foregroundStyle(Theme.text3).lineLimit(1)
                 }
                 Text(item.title)
-                    .font(.system(size: 15, weight: item.read ? .regular : .semibold))
-                    .foregroundStyle(item.read ? Theme.text2 : Theme.text1)
+                    .font(.system(size: 15, weight: item.isDone ? .regular : .semibold))
+                    .foregroundStyle(item.isDone ? Theme.text2 : Theme.text1)
                     .lineLimit(2)
                 if let excerpt = item.excerpt, !excerpt.isEmpty {
                     Text(excerpt).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(2)

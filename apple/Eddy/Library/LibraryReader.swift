@@ -192,7 +192,7 @@ struct LibraryReader: View {
         case .entry:
             currentID = entry?.resumeItemId ?? items.first?.id
         case .feed:
-            currentID = items.first { $0.inProgress }?.id ?? items.first { !$0.read }?.id ?? items.first?.id
+            currentID = items.first { $0.inProgress }?.id ?? items.first { $0.isUnread }?.id ?? items.first?.id
         }
         model.currentItemID = currentID
     }
@@ -281,22 +281,17 @@ private struct FeedContents: View {
                     ForEach(items.filter { $0.title.matches(filter: query) }) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                RoundedRectangle(cornerRadius: 2).fill(item.read ? Color.clear : Theme.accent).frame(width: 6, height: 6)
+                                RoundedRectangle(cornerRadius: 2).fill(item.isUnread ? Theme.accent : Color.clear).frame(width: 6, height: 6)
                                 Text(item.date, format: .relative(presentation: .named)).font(.system(size: 11)).foregroundStyle(Theme.text3)
-                                if item.inProgress { ProgressRing(value: item.progress, size: 10) }
+                                ReadingIndicator(state: item.readingState, progress: item.progress, marksFinished: false)
                             }
-                            Text(item.title).font(.system(size: 13.5, weight: item.read ? .regular : .semibold)).foregroundStyle(item.read ? Theme.text2 : Theme.text1).lineLimit(3)
+                            Text(item.title).font(.system(size: 13.5, weight: item.isDone ? .regular : .semibold)).foregroundStyle(item.isDone ? Theme.text2 : Theme.text1).lineLimit(3)
                         }
                         .padding(.vertical, 6)
                         .flatRow(chosen: item.id == currentID, active: active, activeEdge: reading ? .trailing : .leading)
                         .tag(item.id)
                         .contextMenu {
-                            if !item.isDone {
-                                Button("Mark as Read") { model.markRead([item.id]) }
-                            }
-                            if item.hasBeenRead {
-                                Button("Mark as Unread") { model.markUnread([item.id]) }
-                            }
+                            ItemReadActions(itemID: item.id, state: item.readingState)
                             ArticleSubscriptionMenu(item: item)
                             if model.canExport(item.id, fromReader: false) {
                                 Menu("Export") {

@@ -662,7 +662,7 @@ private struct ShortcutsSettings: View {
         Shortcut("Fold or unfold a folder", ["Space"]),
         Shortcut("Next and previous article", ["J"], ["K"]),
         Shortcut("Star", ["S"]),
-        Shortcut("Mark as read or unread", ["M"]),
+        Shortcut("Mark as read (100%) or unread (0%)", ["M"]),
         Shortcut("Delete from the collection", ["⌘", "⌫"]),
     ]
 
@@ -675,8 +675,8 @@ private struct ShortcutsSettings: View {
         Shortcut("Back to the text from the web page", ["Hold ←"]),
         Shortcut("Show or hide the contents", ["⌘", "B"]),
         Shortcut("Translate", ["⌥", "A"]),
-        Shortcut("Mark as read or unread", ["⇧", "⌘", "U"]),
-        Shortcut("Mark all as read", ["⇧", "⌘", "K"]),
+        Shortcut("Mark as read (100%) or unread (0%)", ["⇧", "⌘", "U"]),
+        Shortcut("Mark all unread articles as read", ["⇧", "⌘", "K"]),
     ]
 
     private static let library = [

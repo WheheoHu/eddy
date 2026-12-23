@@ -223,7 +223,8 @@ struct CommandPalette: View {
             items.append(PaletteItem(id: "read", group: .reader, title: String(localized: "Mark as Read (⇧⌘U)"), icon: "checkmark.circle") { model.markRead([item.id]) })
         }
         if item.hasBeenRead {
-            items.append(PaletteItem(id: "unread", group: .reader, title: String(localized: "Mark as Unread"), icon: "circle.inset.filled") { model.markUnread([item.id]) })
+            let title = item.isDone ? String(localized: "Mark as Unread (⇧⌘U)") : String(localized: "Mark as Unread")
+            items.append(PaletteItem(id: "unread", group: .reader, title: title, icon: "circle.inset.filled") { model.markUnread([item.id]) })
         }
         if model.canExport(id, fromReader: true) {
             items.append(PaletteItem(id: "exportPDF", group: .reader, title: String(localized: "Export as PDF…"), icon: "doc.richtext") { command(.export(.pdf)) })

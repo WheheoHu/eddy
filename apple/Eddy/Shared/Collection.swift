@@ -90,8 +90,16 @@ enum ReadingScope: String, Hashable {
 extension CollectionEntryView {
     var isSeries: Bool { seriesId != nil }
 
-    /// Read to the end, all of it: "Mark as Read" has nothing left to mark.
-    var isDone: Bool { finished >= chapters }
+    /// The core aggregates a series across its chapters. Only finishing
+    /// every chapter completes it, even when the average rounds to 100%.
+    var readingState: ReadingState {
+        if chapters > 0 && finished == chapters { return .read }
+        return progress > 0 ? .reading : .unread
+    }
+
+    var isDone: Bool { readingState == .read }
+    var inProgress: Bool { readingState == .reading }
+    var hasBeenRead: Bool { readingState != .unread }
 
     var host: String? {
         url.flatMap { URL(string: $0)?.host() }.map { $0.replacingOccurrences(of: "www.", with: "") }
@@ -99,11 +107,6 @@ extension CollectionEntryView {
 
     /// Author, else the site.
     var byline: String? { author ?? host }
-
-    var inProgress: Bool { progress > 0.01 && progress < 0.995 }
-
-    /// Started or finished: "Mark as Unread" has something to reset.
-    var hasBeenRead: Bool { progress > 0 || finished > 0 || lastReadAt != nil }
 
     var readingMinutes: Int {
         let perMinute = (lang == "cmn" || lang == "jpn") ? 400.0 : 1200.0
@@ -114,8 +117,8 @@ extension CollectionEntryView {
     /// for a single page or PDF.
     var progressText: String {
         if isSeries { return String(localized: "\(finished) of \(chapters) chapters") }
-        if progress >= 0.995 || finished > 0 { return String(localized: "Finished") }
-        if kind == .pdf { return inProgress ? "\(Int(progress * 100))%" : String(localized: "PDF") }
+        if isDone { return String(localized: "Finished") }
+        if kind == .pdf { return inProgress ? readingPercentage(progress) : String(localized: "PDF") }
         let left = max(1, Int(Double(readingMinutes) * (1 - progress)))
         return inProgress ? String(localized: "\(left) min left") : String(localized: "\(readingMinutes) min")
     }
@@ -153,8 +156,8 @@ struct CollectionRow: View {
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.title)
-                    .font(.system(size: 15, weight: entry.hasBeenRead ? .regular : .semibold))
-                    .foregroundStyle(entry.hasBeenRead ? Theme.text2 : Theme.text1)
+                    .font(.system(size: 15, weight: entry.isDone ? .regular : .semibold))
+                    .foregroundStyle(entry.isDone ? Theme.text2 : Theme.text1)
                     .lineLimit(2)
                 if let byline = entry.byline {
                     Text(byline).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1)
@@ -162,11 +165,7 @@ struct CollectionRow: View {
             }
             Spacer(minLength: 8)
             Text(entry.progressText).font(.system(size: 12)).foregroundStyle(Theme.text3).lineLimit(1)
-            if entry.progress >= 0.995 {
-                Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.ok).accessibilityLabel("Finished")
-            } else if entry.inProgress {
-                ProgressRing(value: entry.progress, size: 12)
-            }
+            ReadingIndicator(state: entry.readingState, progress: entry.progress)
         }
         .padding(.vertical, 9)
         .overlay(alignment: .bottom) { Hairline().padding(.leading, 30) }

@@ -37,6 +37,12 @@ struct Book: Identifiable, Equatable {
     var entry: CollectionEntryView? {
         if case let .entry(entry) = kind { entry } else { nil }
     }
+
+    var readingState: ReadingState {
+        if let entry { return entry.readingState }
+        if progress == 1 { return .read }
+        return progress > 0 ? .reading : .unread
+    }
 }
 
 enum ShelfSort: String, CaseIterable, Identifiable {
@@ -370,7 +376,7 @@ struct LibraryView: View {
         return ScrollViewReader { proxy in
             Table(rows, selection: $tableSelection, sortOrder: $tableSort, columnCustomization: $columns) {
                 TableColumn("Title", value: \.title) { book in
-                    Label { Text(book.title).lineLimit(1) } icon: {
+                    Label { Text(book.title).lineLimit(1).foregroundStyle(book.readingState == .read ? Theme.text2 : Theme.text1) } icon: {
                         // A subscription's own icon, once it has one.
                         FeedIcon(sourceID: book.feedID, size: 15) { Image(systemName: book.symbol).foregroundStyle(.secondary) }
                     }
@@ -598,10 +604,12 @@ struct LibraryView: View {
     private var allBooks: [Book] {
         _ = model.revision
         var books: [Book] = []
-        let reading = model.readingArticles
+        let reading = model.libraryReading
         for feed in model.feeds {
             let s = model.stats[feed.id]
             let total = Int(s?.total ?? 0)
+            let partial = reading.feeds[feed.id] ?? (count: 0, progress: 0)
+            let finished = max(0, total - Int(feed.unread) - partial.count)
             books.append(Book(
                 id: "feed:\(feed.id)", kind: .feed(sourceID: feed.id), title: feed.title,
                 byline: feed.category ?? feed.siteUrl.flatMap { URL(string: $0)?.host() } ?? "",
@@ -609,11 +617,12 @@ struct LibraryView: View {
                 detail: feed.unread > 0 ? String(localized: "\(feed.unread) unread") : String(localized: "\(total) articles"),
                 symbol: "dot.radiowaves.up.forward",
                 updated: s?.latestPublishedAt ?? 0, lastRead: s?.lastReadAt ?? 0, added: 0, unread: Int(feed.unread),
-                progress: total > 0 ? 1 - Double(feed.unread) / Double(total) : 0,
-                reading: reading[feed.id] ?? 0
+                progress: total > 0 ? min(1, (Double(finished) + partial.progress) / Double(total)) : 0,
+                reading: partial.count
             ))
         }
         for entry in model.collection {
+            let partial = entry.isSeries ? reading.chapters[entry.id, default: 0] : (entry.inProgress ? 1 : 0)
             books.append(Book(
                 id: "entry:\(entry.id)", kind: .entry(entry), title: entry.title,
                 subtitle: entry.kind == .book || entry.kind == .pdf ? entry.author : nil,
@@ -622,7 +631,7 @@ struct LibraryView: View {
                 coverItemID: entry.kind == .webPage ? entry.id : nil, coverURL: entry.cover,
                 pdfItemID: entry.kind == .pdf ? entry.id : nil,
                 updated: entry.updatedAt, lastRead: entry.lastReadAt ?? 0, added: entry.addedAt,
-                unread: Int(entry.chapters) - Int(entry.finished), progress: entry.progress
+                unread: max(0, Int(entry.chapters) - Int(entry.finished) - partial), progress: entry.progress
             ))
         }
         return books
@@ -661,7 +670,7 @@ private struct LibrarySidebar: View {
         List(selection: Binding(get: { selection }, set: { if let new = $0 { selection = new } })) {
             SideHeading(title: "Library", first: true)
             row(.all, "books.vertical", Text("All"))
-            row(.continueReading, "book", Text("Continue Reading"), model.collection.filter(\.inProgress).count + model.readingArticles.count)
+            row(.continueReading, "book", Text("Continue Reading"), model.collection.filter(\.inProgress).count + model.libraryReading.feeds.count)
             row(.saved, "bookmark", Text("Saved"), model.collection.count)
             let kinds = CollectionKindView.all.filter { kind in model.collection.contains { $0.kind == kind } }
             if !kinds.isEmpty {
@@ -757,7 +766,7 @@ private struct BookTile: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if book.progress > 0.01, book.progress < 0.995 {
+                    if book.readingState == .reading {
                         GeometryReader { geo in
                             Rectangle().fill(Color.white.opacity(0.9)).frame(width: geo.size.width * book.progress, height: 3)
                         }
@@ -769,7 +778,7 @@ private struct BookTile: View {
                 }
                 .scaleEffect(hovering ? 1.03 : 1)
                 .animation(.easeOut(duration: 0.15), value: hovering)
-            Text(book.title).font(.caption.weight(.semibold)).lineLimit(2)
+            Text(book.title).font(.caption.weight(.semibold)).foregroundStyle(book.readingState == .read ? Theme.text2 : Theme.text1).lineLimit(2)
             Text(book.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())

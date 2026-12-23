@@ -601,12 +601,8 @@ final class AppModel {
         listsHeldUntil = max(listsHeldUntil, Date().addingTimeInterval(seconds))
     }
 
-    /// Reading changes things in bursts (opening marks read, leaving saves
-    /// the position, the end finishes it); one reload after the switch's
-    /// animation covers them all instead of redrawing every list three times
-    /// while it plays. The reading is done off the main thread, which only
-    /// puts the answers in place: an article opened and at once turned to
-    /// its web page used to stop mid-slide while the library was counted.
+    /// Coalesce bursts of position and reading state changes. Recount the
+    /// library off the main thread once the reader's slide has settled.
     func reloadSoon() {
         // What is listed has changed already; the rest follows shortly.
         itemsCache.removeAll()
@@ -636,16 +632,16 @@ final class AppModel {
         }
     }
 
-    /// `keep` stay in an unread-only list after they are read.
+    /// `keep` stay in a filtered list when their reading state changes.
     ///
     /// The last few answers are kept until something changes (`reload`,
     /// `reloadSoon`): the views that list articles ask again whenever their
     /// body runs, which is several times as a swipe between columns ends,
     /// and each asking is a query and some hundreds of rows across the
     /// bridge.
-    func items(_ filter: ItemFilterView, unreadOnly: Bool = false, keep: [String] = [], limit: UInt32 = 500) -> [ItemView] {
+    func items(_ filter: ItemFilterView, readingState: ReadingState? = nil, keep: [String] = [], limit: UInt32 = 500) -> [ItemView] {
         _ = revision
-        let query = ItemQueryView(filter: filter, unreadOnly: unreadOnly, keep: keep, limit: limit, offset: 0)
+        let query = ItemQueryView(filter: filter, unreadOnly: false, readingState: readingState, keep: keep, limit: limit, offset: 0)
         if let kept = itemsCache[query] { return kept }
         let rows = (try? engine?.items(query: query)) ?? []
         if itemsCache.count >= 8 { itemsCache.removeAll() }
@@ -694,11 +690,21 @@ final class AppModel {
         return entry(containing: item)
     }
 
-    /// How many articles of each subscription are part read: the ones
-    /// Continue Reading lists.
-    var readingArticles: [String: Int] {
-        items(.continueReading).reduce(into: [:]) { counts, item in
-            if item.kind == .feed, let source = item.sourceId { counts[source, default: 0] += 1 }
+    /// Partial articles contribute their actual progress to a subscription.
+    /// A chapter in progress is neither unread nor finished.
+    struct LibraryReading {
+        var feeds: [String: (count: Int, progress: Double)] = [:]
+        var chapters: [String: Int] = [:]
+    }
+
+    var libraryReading: LibraryReading {
+        items(.continueReading, limit: .max).reduce(into: LibraryReading()) { reading, item in
+            if item.kind == .feed, let source = item.sourceId {
+                reading.feeds[source, default: (0, 0)].count += 1
+                reading.feeds[source, default: (0, 0)].progress += item.progress
+            } else if let series = item.seriesId {
+                reading.chapters[series, default: 0] += 1
+            }
         }
     }
 
@@ -930,19 +936,12 @@ final class AppModel {
         }
     }
 
-    func setRead(_ item: ItemView, _ on: Bool) {
-        Task {
-            try? await engine?.setRead(itemId: item.id, read: on)
-            reloadSoon()
-        }
-    }
-
     /// Counts what a list would mark and asks; nothing to mark says so.
     func requestMarkAllRead(_ list: ArticleList) {
         let until = Int64(Date().timeIntervalSince1970 * 1000)
         let count = Int((try? engine?.unreadFeedCount(filter: list.filter, until: until)) ?? 0)
         guard count > 0 else {
-            message = String(localized: "Everything in “\(list.title)” is read.")
+            message = String(localized: "No unread subscription articles in “\(list.title)”.")
             return
         }
         pendingMarkAll = MarkAllRequest(list: list, count: count, until: until)
@@ -958,21 +957,23 @@ final class AppModel {
         reload()
     }
 
-    /// Bumped when an unread-only list should start over (after "Mark All
-    /// as Read"); articles read in the meantime stay listed until then.
+    /// Filtered lists start over after "Mark All as Read".
     var listsReset = 0
 
-    /// Read and done with, by hand, on every device (and FreshRSS): read
-    /// and finished, so out of Continue Reading. Opening an item only marks
-    /// it read (`markOpened`).
-    func markRead(_ itemIDs: [String]) {
-        guard !itemIDs.isEmpty else { return }
+    /// The engine returns complete, immutable item snapshots on reload.
+    /// Avoid recounting the library on every row during a Gallery scroll.
+    @discardableResult
+    func markRead(_ itemIDs: [String], whileScrolling: Bool = false) -> Bool {
+        guard let engine, !itemIDs.isEmpty else { return false }
         do {
-            try engine?.markRead(itemIds: itemIDs)
+            try engine.markRead(itemIds: itemIDs)
         } catch {
             report(error)
+            reloadSoon()
+            return false
         }
-        reload()
+        if whileScrolling { reloadSoon() } else { reload() }
+        return true
     }
 
     /// Batch commands must include chapters beyond the contents list's UI limit.
@@ -986,9 +987,9 @@ final class AppModel {
         markRead(itemIDs(in: entry))
     }
 
-    /// The one command that goes both ways (a key, the reader's button):
-    /// done with, or back to unread once it is.
-    func toggleRead(_ item: ItemView) {
+    /// A shortcut can arrive between a progress report and the list refresh.
+    func toggleRead(_ itemID: String) {
+        guard let item = item(itemID) else { return }
         if item.isDone { markUnread([item.id]) } else { markRead([item.id]) }
     }
 
@@ -998,13 +999,13 @@ final class AppModel {
 
     /// Back to unread and never started, on every device (and FreshRSS).
     func markUnread(_ itemIDs: [String]) {
-        guard !itemIDs.isEmpty else { return }
+        guard let engine, !itemIDs.isEmpty else { return }
         do {
-            try engine?.markUnread(itemIds: itemIDs)
+            try engine.markUnread(itemIds: itemIDs)
+            unreadMark = UnreadMark(items: Set(itemIDs))
         } catch {
             report(error)
         }
-        unreadMark = UnreadMark(items: Set(itemIDs))
         reload()
     }
 
@@ -1022,11 +1023,6 @@ final class AppModel {
         markUnread(itemIDs(in: entry))
     }
 
-    func markOpened(_ id: String) {
-        guard let item = item(id), !item.read else { return }
-        setRead(item, true)
-    }
-
     /// `atEnd`: the end of the text is on screen, which finishes the item.
     /// Lists refresh when that happens, and whenever the position saved has
     /// moved on (the engine saves one every few seconds of reading), so the
@@ -1034,9 +1030,7 @@ final class AppModel {
     func recordProgress(_ itemID: String, hash: String, blockID: String, offset: Int, atEnd: Bool) {
         let before = item(itemID)
         _ = try? engine?.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: blockID, offset: UInt32(max(0, offset)), atEnd: atEnd, force: false)
-        itemsCache.removeAll()
-        guard let before, let now = try? engine?.item(id: itemID) else { return }
-        if now.finished != before.finished || abs(now.progress - before.progress) >= 0.01 { reloadSoon() }
+        refreshProgress(itemID, before: before)
     }
 
     func flushProgress(_ itemID: String, hash: String, blockID: String, offset: Int, atEnd: Bool) {
@@ -1045,9 +1039,14 @@ final class AppModel {
     }
 
     func recordPage(_ itemID: String, page: Int, of count: Int, force: Bool = false) {
+        let before = item(itemID)
         _ = try? engine?.recordPageProgress(itemId: itemID, page: UInt32(max(0, page)), pageCount: UInt32(max(0, count)), force: force)
-        itemsCache.removeAll()
-        if force { reloadSoon() }
+        refreshProgress(itemID, before: before)
+    }
+
+    private func refreshProgress(_ itemID: String, before: ItemView?) {
+        guard let before, let now = item(itemID), before != now else { return }
+        reloadSoon()
     }
 
     func resume(_ itemID: String) -> ResumePointView? {

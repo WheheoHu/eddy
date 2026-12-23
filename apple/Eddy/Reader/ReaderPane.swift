@@ -131,6 +131,8 @@ struct ReaderPane: View {
     @State private var resumeNote: ResumePointView?
     @State private var localResumePosition: ScrollTarget?
     @State private var lastPosition: (hash: String, block: String, offset: Int, atEnd: Bool)?
+    /// A pending scroll report or reflow must not undo Mark as Unread.
+    @State private var progressReset = false
     @State private var cache = ArticleCache()
     /// The item's text has yet to arrive (`ReaderMotion`).
     @State private var arriving = Arriving()
@@ -199,7 +201,9 @@ struct ReaderPane: View {
             localResumePosition = nil
             lastPosition = nil
             lastPage = nil
+            progressReset = true
         }
+        .onChange(of: scrollTarget) { progressReset = false }
         .onChange(of: model.readerCommand) { _, request in
             guard let command = request?.value, command.itemID == itemID else { return }
             model.readerCommand = nil
@@ -322,6 +326,8 @@ struct ReaderPane: View {
             } else if rendererID == RendererRegistry.pdf.id {
                 if let pdfURL {
                     PDFReaderView(url: pdfURL, target: pageTarget ?? resumePage, onPage: { page, count in
+                        guard readerActive, !progressReset || count > 1 else { return }
+                        progressReset = false
                         lastPage = (page, count)
                         model.recordPage(itemID, page: page, of: count)
                     }, focused: focused, onFocus: onFocus, onEscape: escape, appearance: appearance.nsAppearance, palette: palette)
@@ -377,7 +383,10 @@ struct ReaderPane: View {
                     style: style,
                     scrollTarget: scrollTarget,
                     loadImage: { [page = item.url] url, pixels in await model.image(url, page: page, maxPixelSize: pixels) },
+                    // A short feed preview can be replaced by a long article.
+                    reportsProgress: !fetchingFullText && !switchingFullText && !progressReset,
                     onPosition: { block, offset, atEnd in
+                        guard readerActive, !progressReset else { return }
                         // A filter can make even the first reply look like the end of a long thread.
                         let filtered = opOnly || !collapsedComments.isEmpty
                         if filtered && (atEnd || block == document.blocks.last?.id) { return }
@@ -385,7 +394,10 @@ struct ReaderPane: View {
                         model.recordProgress(itemID, hash: document.contentHash, blockID: block, offset: offset, atEnd: atEnd)
                         if translating { model.setTranslationFocus(itemID, blockID: block) }
                     },
-                    onUserScroll: { if resumeNote != nil { resumeNote = nil } },
+                    onUserScroll: {
+                        if progressReset { progressReset = false }
+                        if resumeNote != nil { resumeNote = nil }
+                    },
                     openPicture: { [pictures = article.pictures] in model.showPictures(pictures, at: $0, in: item) },
                     onBookLink: { url in
                         guard let target = model.item(forLink: url) else { return }
@@ -782,7 +794,7 @@ struct ReaderPane: View {
                     .foregroundStyle(item.starred ? Theme.star : Theme.text1)
             }
             .help(item.starred ? "Unstar (S)" : "Star (S)")
-            Button { model.toggleRead(item) } label: {
+            Button { model.toggleRead(item.id) } label: {
                 Label(item.isDone ? "Mark as Unread" : "Mark as Read", systemImage: item.isDone ? "checkmark.circle.fill" : "checkmark.circle")
             }
             .help(item.isDone ? "Mark as unread and start over (⇧⌘U)" : "Mark as read and finished (⇧⌘U)")
@@ -973,6 +985,7 @@ struct ReaderPane: View {
         localResumePosition = nil
         lastPosition = nil
         lastPage = nil
+        progressReset = false
         scrollTarget = nil
         opOnly = false
         collapsedComments = []
@@ -989,7 +1002,6 @@ struct ReaderPane: View {
         }
         await reloadDocument(revision)
         guard !Task.isCancelled, revision == rulesRevision, !needsUpgrade else { return }
-        if item?.kind != .feed || hasText || showingMedia { model.markOpened(itemID) }
         if startAtEnd, rendererID == RendererRegistry.article.id, document?.blocks.isEmpty == false {
             scrollTarget = .end
         } else if let resume = model.resume(itemID) {
@@ -1019,7 +1031,6 @@ struct ReaderPane: View {
         fetchingFullText = false
         guard document?.contentHash == shown, !switchingFullText else { return }
         if let full = result?.document, !full.blocks.isEmpty, full.contentHash != shown {
-            if !hasText { model.markOpened(itemID) }
             document = full
             lastPosition = nil
             loadError = nil
@@ -1124,6 +1135,9 @@ struct ReaderPane: View {
         leaveTranslation()
         webTranslator?.cancel()
         links.forEach { $0.translator.cancel() }
+        // A close can beat SwiftUI's unreadMark callback. Every position
+        // below was already reported, so an unread item has since reset.
+        guard item?.isUnread == false else { return }
         if let lastPosition { model.flushProgress(itemID, hash: lastPosition.hash, blockID: lastPosition.block, offset: lastPosition.offset, atEnd: lastPosition.atEnd) }
         if let lastPage { model.recordPage(itemID, page: lastPage.page, of: lastPage.count, force: true) }
     }
@@ -1204,7 +1218,6 @@ struct ReaderPane: View {
         guard on != showingFullText, !switchingFullText, !fetchingFullText, !loading, !needsUpgrade else { return }
         rulesRevision += 1
         let revision = rulesRevision
-        let wasEmpty = !hasText
         switchingFullText = true
         Task {
             let changed = await model.setFullText(itemID, on)
@@ -1213,7 +1226,6 @@ struct ReaderPane: View {
             switchingFullText = false
             guard changed, hasText else { return }
             lastPosition = nil
-            if wasEmpty { model.markOpened(itemID) }
             await applyRules()
         }
     }

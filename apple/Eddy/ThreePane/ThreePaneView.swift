@@ -26,10 +26,8 @@ struct ThreePaneView: View {
     @State private var listTable = TableHandle()
     /// The collection entry picked in the middle column.
     @State private var entryID: String?
-    /// Articles read while the unread-only list has been on screen. They
-    /// stay listed, so rows don't move under the pointer with each one
-    /// read, until the list starts over: another sidebar selection, the
-    /// filter toggled, or everything marked read.
+    /// Articles opened or marked here stay in the filtered list until
+    /// the next sidebar selection, filter change or bulk mark.
     @State private var readHere: Set<String> = []
     @State private var scrollTarget: ScrollTarget?
     @State private var pageTarget: PageTarget?
@@ -83,9 +81,7 @@ struct ThreePaneView: View {
     }
 
     /// The switch under the article list.
-    enum ListFilter: Hashable { case starred, unread, all }
-
-    private var unreadOnly: Bool { filter == .unread }
+    enum ListFilter: Hashable { case starred, unread, reading, all }
 
     enum Selection: Hashable {
         case smart(Smart), saved, kind(CollectionKindView), folder(String), feed(String), tag(String)
@@ -137,6 +133,7 @@ struct ThreePaneView: View {
         }
         .onChange(of: model.revision) {
             if let entryID, model.entry(entryID) == nil { self.entryID = nil }
+            keepIfListed(model.currentItemID)
         }
         .onChange(of: model.currentItemID) { old, new in
             pageTarget = nil
@@ -152,7 +149,7 @@ struct ThreePaneView: View {
             } else {
                 arrival = nil
             }
-            if let new, holdsRows(new) { readHere.insert(new) }
+            keepIfListed(new)
         }
         .onChange(of: selection) {
             history.reset(model.currentItemID)
@@ -162,7 +159,7 @@ struct ThreePaneView: View {
         .onChange(of: readingScope) { startOver() }
         .onChange(of: model.listsReset) { startOver() }
         .onChange(of: focus) { _, new in if new != nil { readerFocused = false } }
-        .onChange(of: articleList, initial: true) { _, list in model.currentList = list }
+        .onChange(of: bulkList, initial: true) { _, list in model.currentList = list }
         .onDisappear { model.currentList = nil }
         .onChange(of: model.navigation) { _, request in
             guard case let .threePane(destination) = request?.value else { return }
@@ -460,8 +457,7 @@ struct ThreePaneView: View {
                         Label("Mark All as Read", systemImage: "checkmark.circle")
                     }
                     .help("Mark every unread article here as read")
-                    // It marks subscription articles, which aren't listed.
-                    .disabled(selection == .smart(.continueReading) && readingScope == .collection)
+                    .disabled(bulkList == nil)
                 }
                 Button { model.paletteVisible = true } label: { Label("Search", systemImage: "magnifyingglass") }
                     .help("Go to or search (⌘K)")
@@ -475,7 +471,7 @@ struct ThreePaneView: View {
                 )
             } else {
                 ThreePaneArticles(
-                    rows: rows, marksFinished: selection == .smart(.continueReading),
+                    rows: rows, marksFinished: holdsRows, readHere: $readHere,
                     active: focus == .list || (readerFocused && !contentsBeside), reading: readerFocused, table: listTable,
                     focus: $focus, read: read, leave: leaveList, back: backToSidebar
                 )
@@ -487,6 +483,7 @@ struct ThreePaneView: View {
                         options: [
                             .symbol(.starred, "star", help: String(localized: "Starred")),
                             .symbol(.unread, "circle.inset.filled", help: String(localized: "Unread")),
+                            .symbol(.reading, "book", help: String(localized: "Reading")),
                             .symbol(.all, "line.3.horizontal", help: String(localized: "All")),
                         ],
                         segment: 52
@@ -507,7 +504,10 @@ struct ThreePaneView: View {
             let count = model.collection.filter { kinds.contains($0.kind) }.count
             return Text("^[\(count) Item](inflect: true)")
         }
-        return Text("^[\(rows.filter { !$0.read }.count) Unread Item](inflect: true)")
+        if showsReading {
+            return Text("^[\(rows.count(where: \.inProgress)) Item](inflect: true) in Progress")
+        }
+        return Text("^[\(rows.count(where: \.isUnread)) Unread Item](inflect: true)")
     }
 
     /// The lists that are a filter already have no switch under them.
@@ -518,8 +518,7 @@ struct ThreePaneView: View {
         }
     }
 
-    /// The middle column as a list of subscription articles, for "Mark All
-    /// as Read"; nil for the collection.
+    /// The scope selected in the sidebar, before the bottom filter.
     private var articleList: ArticleList? {
         guard let selection else { return nil }
         switch selection {
@@ -541,30 +540,25 @@ struct ThreePaneView: View {
         }
     }
 
-    /// The middle column lists unread articles only.
-    private var showsUnreadOnly: Bool {
-        switch selection {
-        case .smart(.unread): true
-        case .smart(.continueReading), .saved, .kind, nil: false
-        default: unreadOnly && showsFilter
+    private var stateFilter: ReadingState? {
+        if selection == .smart(.unread) { return .unread }
+        guard showsFilter else { return nil }
+        switch filter {
+        case .unread: return .unread
+        case .reading: return .reading
+        case .starred, .all: return nil
         }
     }
 
-    /// Opening an article marks it read; it stays in an unread-only list,
-    /// with the others read here, until the list starts over.
+    private var showsReading: Bool { selection == .smart(.continueReading) || stateFilter == .reading }
+    private var holdsRows: Bool { showsReading || stateFilter == .unread }
+
+    /// Bulk marks only affect unread subscriptions. A Reading list has none.
+    private var bulkList: ArticleList? { showsReading ? nil : articleList }
+
     private var rowsForSelection: [ItemView] {
         if selection == .smart(.continueReading) { return continuing }
-        var kept = readHere
-        if let current = model.currentItemID { kept.insert(current) }
-        let keep = Array(kept)
-        let rows: [ItemView] = switch selection {
-        case .smart(.unread): model.items(.all, unreadOnly: true, keep: keep)
-        case .smart(.starred): model.items(.starred, unreadOnly: unreadOnly, keep: keep)
-        case let .folder(name): model.items(.category(name: name), unreadOnly: unreadOnly, keep: keep)
-        case let .feed(id): model.items(.source(id: id), unreadOnly: unreadOnly, keep: keep)
-        case let .tag(id): model.items(.tag(id: id), unreadOnly: unreadOnly, keep: keep)
-        default: model.items(.all, unreadOnly: unreadOnly, keep: keep)
-        }
+        let rows = model.items(articleList?.filter ?? .all, readingState: stateFilter, keep: readHere.sorted())
         return filter == .starred && showsFilter ? rows.filter(\.starred) : rows
     }
 
@@ -578,12 +572,12 @@ struct ThreePaneView: View {
         return new + known
     }
 
-    /// Opening `id` keeps its row where it is: in an unread-only list, and
-    /// in Continue Reading for the rows it lists (not a chapter reached
-    /// from one of them).
-    private func holdsRows(_ id: String) -> Bool {
-        if selection == .smart(.continueReading) { return continuing.contains { $0.id == id } }
-        return showsUnreadOnly
+    /// An open article from another filter or a chapter reached via the
+    /// contents must not bypass the new filter.
+    private func keepIfListed(_ id: String?) {
+        if holdsRows, let id, !readHere.contains(id), rowsForSelection.contains(where: { $0.id == id }) {
+            readHere.insert(id)
+        }
     }
 
     /// The middle column's list starts over: rows kept in place are let go.
@@ -592,6 +586,7 @@ struct ThreePaneView: View {
         continueOrder = selection == .smart(.continueReading)
             ? Dictionary(uniqueKeysWithValues: model.items(.continueReading).enumerated().map { ($1.id, $0) })
             : [:]
+        keepIfListed(model.currentItemID)
     }
 
     /// The list `old` and `new` are both in, to tell which side `new`
@@ -955,8 +950,9 @@ private struct ThreePaneSidebar: View, Equatable {
 private struct ThreePaneArticles: View, Equatable {
     @Environment(AppModel.self) private var model
     let rows: [ItemView]
-    /// Finished articles show a check: Continue Reading keeps them listed.
+    /// Finished articles show a check while a filter keeps them listed.
     let marksFinished: Bool
+    @Binding var readHere: Set<String>
     /// The keys are with the articles, in this column or in the one being
     /// read: its row carries the mark.
     let active: Bool
@@ -986,11 +982,8 @@ private struct ThreePaneArticles: View, Equatable {
         .contextMenu(forSelectionType: String.self) { ids in
             if let id = ids.first, let item = rows.first(where: { $0.id == id }) {
                 Button(item.starred ? "Unstar" : "Star") { model.setStarred(item, !item.starred) }
-                if !item.isDone {
-                    Button("Mark as Read") { model.markRead([item.id]) }
-                }
-                if item.hasBeenRead {
-                    Button("Mark as Unread") { model.markUnread([item.id]) }
+                ItemReadActions(itemID: item.id, state: item.readingState) {
+                    if marksFinished { readHere.insert(item.id) }
                 }
                 ArticleSubscriptionMenu(item: item)
                 if model.canExport(item.id, fromReader: false) {
@@ -1035,7 +1028,7 @@ private struct ThreePaneArticles: View, Equatable {
             Button("Next") { move(rows, 1) }.keyboardShortcut("j", modifiers: [])
             Button("Previous") { move(rows, -1) }.keyboardShortcut("k", modifiers: [])
             Button("Star") { if let item = current(rows) { model.setStarred(item, !item.starred) } }.keyboardShortcut("s", modifiers: [])
-            Button("Read") { if let item = current(rows) { model.toggleRead(item) } }.keyboardShortcut("m", modifiers: [])
+            Button("Read") { if let item = current(rows) { model.toggleRead(item.id) } }.keyboardShortcut("m", modifiers: [])
         }
         .disabled(model.overlayVisible)
         .opacity(0)

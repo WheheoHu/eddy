@@ -515,7 +515,6 @@ struct MediaStage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: entry.id) {
-            if request?.isArticleAlbum != true { model.markOpened(entry.item.id) }
             guard request?.selection == nil else { return }
             playback.page = 0
             playback.playing = true
