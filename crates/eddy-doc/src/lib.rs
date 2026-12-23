@@ -9,7 +9,7 @@ mod math;
 mod svg;
 mod typo;
 
-pub use convert::{ConvertOptions, LAZY_IMAGE_ATTRS, html_to_document};
+pub use convert::{ConvertOptions, LAZY_IMAGE_ATTRS, html_to_document, inline_image_marker};
 pub use guess::guess_language;
 pub use highlight::{highlight, highlight_languages, knows_language};
 pub use locate::{locator_at, progression_at, remap_locator};
@@ -24,7 +24,7 @@ use eddy_model::{BlockKind, Document, runs_plain_text};
 /// Version of the document model produced by this crate. Bump it whenever the
 /// conversion output changes so stored documents are regenerated from their
 /// raw source.
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// A unit of text sent for translation, keyed so results map back to blocks.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

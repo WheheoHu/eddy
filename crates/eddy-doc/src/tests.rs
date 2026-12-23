@@ -284,6 +284,106 @@ fn delayed_images_replace_only_missing_or_placeholder_sources() {
 }
 
 #[test]
+fn wordpress_feed_emojis_stay_in_paragraphs_with_or_without_styles() {
+    let src = "https://s.w.org/images/core/emoji/15.0.3/svg/1f602.svg";
+    for attrs in [
+        r#"class="wp-smiley" style="height: 1em; max-height: 1em;""#,
+        "",
+    ] {
+        let img = format!(r#"<img src="{src}" alt="😂" {attrs} />"#);
+        let d = doc(&format!("<p>小众软件{img}推荐</p><p>{img}</p>"));
+        assert_eq!(kinds(&d), ["paragraph", "paragraph"]);
+        for (block, index, count) in [(&d.blocks[0], 1, 3), (&d.blocks[1], 0, 1)] {
+            let BlockKind::Paragraph { runs } = &block.kind else {
+                panic!()
+            };
+            assert_eq!(runs.len(), count);
+            assert_eq!(runs[index].image.as_deref(), Some(src));
+            assert_eq!(runs[index].text, "😂");
+        }
+    }
+}
+
+#[test]
+fn emoji_urls_and_short_emoji_alt_text_work_independently() {
+    for src in [
+        "https://s.w.org/images/core/emoji/15.0.3/svg/1f602.svg",
+        "/wp-includes/images/smilies/icon_smile.gif",
+        "/emojis/fire.png",
+        "/Twemoji/assets/72x72/1f602.png",
+        "https://twemoji.maxcdn.com/v/latest/svg/1f602.svg",
+        "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/1f602.svg",
+    ] {
+        let d = doc(&format!(r#"<p><img src="{src}"></p>"#));
+        assert_eq!(kinds(&d), ["paragraph"], "{src}");
+    }
+    for alt in ["👍", "😂🎉", "❤️", "👩🏽‍💻", "🏳️‍🌈👍🏻", "🇨🇳🇺🇸"]
+    {
+        let d = doc(&format!(r#"<p><img src="/x" alt="{alt}" width="96"></p>"#));
+        assert_eq!(kinds(&d), ["paragraph"], "{alt}");
+    }
+}
+
+#[test]
+fn small_icons_need_surrounding_text() {
+    for attrs in [
+        r#"width="48" height="48""#,
+        r#"width="36px""#,
+        r#"height="24""#,
+        r#"width="48" style="height: 24px""#,
+        r#"style="height: 1.2em !important""#,
+        r#"style="max-height: 36px""#,
+    ] {
+        let d = doc(&format!(
+            r#"
+            <p>Click<img src="/icon" {attrs}></p>
+            <p><a href="/link"><img src="/icon" {attrs}></a> <strong>Read more</strong></p>
+        "#
+        ));
+        assert_eq!(kinds(&d), ["paragraph", "paragraph"], "{attrs}");
+        let BlockKind::Paragraph { runs } = &d.blocks[1].kind else {
+            panic!()
+        };
+        assert_eq!(runs[0].image.as_deref(), Some("https://example.com/icon"));
+        assert_eq!(runs[0].link.as_deref(), Some("https://example.com/link"));
+    }
+    let d = doc(r#"
+        <p><img src="/diagram" width="24" height="24"> </p>
+        <p><img src="/chart" style="height: 24px"></p>
+        <figure><img src="/legend" width="32">Key<figcaption>Legend</figcaption></figure>
+        <p>Next paragraph</p>
+    "#);
+    assert_eq!(
+        kinds(&d),
+        ["image", "image", "image", "paragraph", "paragraph"]
+    );
+    assert_eq!(d.blocks[2].plain_text(), "Legend");
+}
+
+#[test]
+fn ordinary_photos_and_large_images_remain_blocks() {
+    for attrs in [
+        "",
+        r#"alt="图1""#,
+        r#"alt="A""#,
+        r#"alt="12""#,
+        r#"alt="图😂""#,
+        r#"alt="😂😂😂""#,
+        r#"alt="😂" width="800""#,
+        r#"alt="🎉" height="97""#,
+        r#"width="49" height="16""#,
+        r#"width="100%" height="16""#,
+        r#"height="37""#,
+        r#"style="line-height: 1em; height: 160px""#,
+    ] {
+        let d = doc(&format!(
+            r#"<p>Before<img src="/photo.jpg?from=/emoji/" {attrs}>after</p>"#
+        ));
+        assert_eq!(kinds(&d), ["paragraph", "image", "paragraph"], "{attrs}");
+    }
+}
+
+#[test]
 fn images_figures_tables_and_media() {
     let d = doc(r#"
         <figure><img data-src="/a.png" src="data:image/gif;base64,R0" alt="A" width="640"><figcaption>Caption <em>here</em></figcaption></figure>
