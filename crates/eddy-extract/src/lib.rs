@@ -108,6 +108,7 @@ pub fn extract(html: &str, url: &str, rule: Option<&SiteRule>) -> Result<Extract
     );
     match readability.and_then(|mut r| {
         preserve_lazy_images(&r);
+        preserve_inline_images(&r);
         r.parse()
     }) {
         Ok(article) => {
@@ -193,6 +194,18 @@ fn preserve_lazy_images(reader: &dom_smoothie::Readability) {
             .find(|url| !url.trim().is_empty())
         {
             img.set_attr("data-src", src.trim());
+        }
+    }
+}
+
+/// Readability removes classes and styles, but retains data attributes.
+fn preserve_inline_images(reader: &dom_smoothie::Readability) {
+    for img in reader.doc.select("img[class], img[style]").nodes() {
+        if let Some(marker) = eddy_doc::inline_image_marker(
+            img.attr("class").as_deref().unwrap_or(""),
+            img.attr("style").as_deref().unwrap_or(""),
+        ) {
+            img.set_attr(marker, "1");
         }
     }
 }
