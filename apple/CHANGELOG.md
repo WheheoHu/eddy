@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Comfort reading appearance is now available on Mac as well as iPhone and iPad, and automatically switches to a dimmed warm-paper palette (without switching to a dark background) when the app is in Dark Mode.
+- Click or tap article and table images on Mac, iPhone and iPad to view them fullscreen with zoom, pan, multi-image switching, captions and animated GIF playback. Press Esc on Mac or iPad keyboards, or swipe down on iPhone and iPad, to close.
+- Explicit Unread, Reading and Read states on Mac, iPhone and iPad: adds a Reading filter alongside Starred, Unread and All, keeps opened unread articles unread until you scroll or finish single-screen items, and sets progress to 100% when marked Read.
+- On iPhone Duo in half-fold portrait, pulling past the top or bottom of an article on the trackpad shows the same glass pull indicator with haptic feedback to switch to the previous or next article.
+
 - Read side by side on iPhone Duo, switch to a focused article, or browse a book's chapters alongside the text. Reader controls sit below the status icons in the same side bar, leaving the full reading width available.
 - On an unfolded iPhone Duo in landscape, swipe right from a focused article to show the list. Swipe right again on the list to fill the screen with the sidebar and list. Swipe left to close one pane at a time.
 - Drag the iPhone Duo divider to preview a new list width with both panes blurred. Release to reflow the text, or drag past the minimum width and release for full-screen reading. Reopening the list restores its previous width.
@@ -80,6 +85,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- On iPhone Duo in half-fold portrait, the reading progress scrubber moves to a vertical bar on the right side of the trackpad filling top to bottom without numeric labels, with a compact completion indicator below it (hold to Mark as Read). Entering or leaving half-fold portrait now transitions smoothly behind a Gaussian blur veil.
+- On an unfolded iPhone Duo in portrait, the article list controls and title and the reader's top controls sit on the same top row to the left of the status icons instead of occupying a separate row below them.
+- On a folded iPhone Duo, reader side-rail icons stay expanded while scrolling just as they do when unfolded.
+- On Mac, the Video2Book sidebar status badge only appears when jobs are active, failed, or newly finished and unviewed; on iPhone and iPad, finished video jobs no longer show a progress bar and can be dismissed.
+
 - The mobile list title stays large as you scroll, with the sidebar button at the top left. On iOS and iPadOS 26 or later, rows fade beneath the title using the system scroll edge effect.
 - List headings and article titles now use lighter weights and slightly smaller type on iPhone and iPad. Article titles and excerpts share up to three lines.
 - In the mobile reader’s Typography settings, the selected Chinese font name stays on one line.
@@ -145,6 +155,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On Mac, already-completed Video2Book jobs no longer pop up completion notices on app launch or when reconnecting to the sync server.
+- On Mac, iPhone and iPad, the "Continued from another device" banner now dismisses automatically after 6 seconds or as soon as you scroll, while keeping "Back to This Device’s Position" available in the reader menu.
+- On iPhone and iPad, multi-image article scrolling is smoother with bounded image decoding, reduced layout invalidation and throttled scroll reporting, and small standalone images/emojis no longer stretch to full column width.
+- On iPhone Duo, returning from the reader to the article list on the cover display is no longer sluggish, and middle-pane buttons in unfolded side-by-side mode stay inside visible bounds across pane widths and orientations.
 - On Mac, iPhone and iPad, translations no longer repeat the original paragraph on a separate line. This also applies to saved translations.
 
 - Unfolding iPhone Duo into landscape with the sidebar open shows it alongside the article list at the saved width. Folding again keeps the list on the cover display, even when an article is open behind it.

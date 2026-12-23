@@ -13,6 +13,7 @@ Sync protocol 5 requires an updated server and all paired native apps. Open each
 - Filter items by Unread, Reading or Read. The CLI supports `eddy items --reading` and `--status unread|reading|read`, and includes `reading_state` in item and progress JSON.
 - Continue Reading includes every in-progress item, even near the beginning or end. Unread counts and Mark All Read exclude items in progress. FreshRSS keeps those items unread until completion.
 - Reaching the end, including a single-page PDF, or marking an item read sets progress to 100%. Revisiting the item keeps it complete and saves your position. Marking it unread clears the position.
+- Web reader: adds the Comfort reading appearance (matching the light warm-paper palette and switching to a dimmed warm-paper palette when the browser is in dark mode), a Reading filter alongside Starred, Unread and All, and a fullscreen zoomable multi-image viewer for article and table images (mouse wheel/pinch zoom, pan, captions, Esc to close on desktop, swipe down to close on touch devices).
 
 - Use a paired server to translate and summarize matching saved articles without configuring a model on every device. Shared requests reuse the same job and completed results. Turning off result sync keeps new server results private until another device requests them.
 - In the web reader, click Translate to start, stop, continue or return to the original. Right-click or hold to choose a layout. Each browser remembers the layout and which articles you translated.
@@ -75,6 +76,8 @@ Sync protocol 5 requires an updated server and all paired native apps. Open each
 
 ### Fixed
 
+- Feed and web emoji/smiley images (such as WordPress and Twemoji icons whose classes are stripped during extraction) stay inline with text instead of rendering as full-width block figures. Document schema advances to 19 so cached articles regenerate automatically from their raw pages.
+- In the web reader, the "Continued from another device" banner now dismisses automatically after 6 seconds or as soon as you scroll, while keeping Go Back available in the reader's More menu.
 - Translations now retry when the model repeats the original paragraph alongside its translation. Eddy also hides separate copies of the source in previously saved translations, even offline.
 - In the web reader, bilingual mode shows unchanged paragraphs, captions and table cells only once.
 
