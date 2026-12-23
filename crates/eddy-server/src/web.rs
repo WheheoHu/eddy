@@ -9,7 +9,6 @@
 //! `/api/ws` socket.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -481,7 +480,7 @@ fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError>
             base_url: a.base_url,
             username: a.username,
         }),
-        refreshing: s.refreshing.load(Ordering::SeqCst),
+        refreshing: s.is_refreshing(),
         feeds: overview.feeds,
         articles: overview.articles,
         loading_history: overview.loading_history,

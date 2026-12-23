@@ -620,17 +620,19 @@ async fn freshrss_is_set_up_refreshed_and_watched_from_the_page() {
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     for _ in 0..100 {
         state = browser.state().await;
-        if state["freshrss"]["articles"] == 4 {
+        if state["freshrss"]["articles"] == 4 && state["freshrss"]["refreshing"] == false {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(state["freshrss"]["articles"], 4);
+    assert_eq!(state["freshrss"]["refreshing"], false);
 
     // A failing FreshRSS (it now answers 404 to everything) shows up as
     // the last error.
     fresh.reset().await;
-    browser.send(reqwest::Method::POST, "refresh", None).await;
+    let res = browser.send(reqwest::Method::POST, "refresh", None).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
     for _ in 0..100 {
         state = browser.state().await;
         if state["freshrss"]["last_error"].is_string() && state["freshrss"]["refreshing"] == false {

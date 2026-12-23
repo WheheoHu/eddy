@@ -62,8 +62,9 @@ pub struct AppState {
     pub revoked: broadcast::Sender<String>,
     pub data_dir: PathBuf,
     pub started_at: i64,
-    /// A FreshRSS refresh is running.
-    pub refreshing: std::sync::atomic::AtomicBool,
+    /// Held while a FreshRSS refresh is running; single source of truth for
+    /// both `is_refreshing()` and preventing overlapping admin refreshes.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Seconds between scheduled refreshes; 0 until the poller starts.
     pub refresh_interval: std::sync::atomic::AtomicU64,
     pub admin: Option<admin::Admin>,
@@ -156,7 +157,7 @@ impl AppState {
             revoked,
             data_dir: cfg.data_dir.clone(),
             started_at: eddy_model::now_ms(),
-            refreshing: std::sync::atomic::AtomicBool::new(false),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_interval: std::sync::atomic::AtomicU64::new(0),
             admin: cfg
                 .admin_password
@@ -206,29 +207,60 @@ impl AppState {
         let _ = self.video_events.send(());
     }
 
+    /// Whether a FreshRSS refresh is currently running.
+    pub fn is_refreshing(&self) -> bool {
+        self.refresh_lock.try_lock().is_err()
+    }
+
     /// Pulls FreshRSS now; announces new ops to listening devices. Older
     /// history then keeps loading in the background, announced page by page.
     pub async fn refresh(self: &Arc<Self>) -> Result<(), String> {
         if self.engine.server_account().is_none() {
             return Ok(());
         }
+        let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
+        self.refresh_with_lock(lock).await
+    }
+
+    /// Starts a background refresh when none is already running, holding
+    /// `refresh_lock` before returning so `is_refreshing()` is true at once.
+    pub(crate) fn spawn_refresh(self: &Arc<Self>) -> bool {
+        if self.engine.server_account().is_none() {
+            return false;
+        }
+        let Ok(lock) = Arc::clone(&self.refresh_lock).try_lock_owned() else {
+            return false;
+        };
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = state.refresh_with_lock(lock).await {
+                tracing::warn!("refresh from the admin page failed: {e}");
+            }
+        });
+        true
+    }
+
+    async fn refresh_with_lock(
+        self: &Arc<Self>,
+        lock: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        if self.engine.server_account().is_none() {
+            return Ok(());
+        }
         let before = self.engine.server_cursor().unwrap_or(0);
-        self.refreshing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let result = self
             .engine
             .refresh()
             .await
             .map(|_| ())
             .map_err(|e| e.to_string());
-        self.refreshing
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         if self.engine.server_cursor().unwrap_or(0) > before {
             self.announce();
         }
         if result.is_ok() {
             self.backfill_in_background();
         }
+        drop(lock);
         result
     }
 
