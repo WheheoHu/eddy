@@ -97,6 +97,7 @@ final class MobileModel {
     }
     private(set) var refreshing = false
     var message: String?
+    var retryPairingURL: String?
 
     @ObservationIgnored private var ticket = 0
     @ObservationIgnored private var pending: Task<Void, Never>?

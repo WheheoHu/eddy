@@ -45,6 +45,7 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the Eddy server or FreshRSS account you choose on your network.
+        INFOPLIST_KEY_NSCameraUsageDescription: Scan an Eddy Server pairing QR code to connect your library.
   EddyMobileTests:
     type: bundle.unit-test
     platform: iOS

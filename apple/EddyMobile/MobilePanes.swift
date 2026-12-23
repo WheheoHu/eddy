@@ -184,6 +184,8 @@ struct MobilePanes: View {
             }
         }
         .dismissReadConfirmationOnOutsideTap()
+        .modifier(MobilePairingPresentation(enabled: action == nil && browser == nil && translationRules == nil
+                                            && galleryBrowser.opened == nil && !showImport && store.message == nil))
         .onChange(of: filter) { readHere.removeAll(); cancelMarkAll() }
         .onChange(of: scope) { readHere.removeAll(); cancelMarkAll() }
         .onChange(of: surfaceMode) { cancelMarkAll(); focus = false; chapters = false; drag.distance = 0 }

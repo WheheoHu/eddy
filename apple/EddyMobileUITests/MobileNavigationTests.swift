@@ -1019,6 +1019,82 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertFalse(app.buttons["Reader.progress"].firstMatch.exists)
     }
 
+    private func pastePairingLink(_ link: String, in app: XCUIApplication) {
+        XCTAssertTrue(app.staticTexts["Camera Unavailable"].waitForExistence(timeout: 5))
+        let paste = app.buttons["QRScanner.paste"]
+        XCTAssertTrue(paste.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        paste.tap()
+        let field = app.textFields["QRScanner.linkField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(link)
+        let submit = app.buttons["QRScanner.submit"]
+        XCTAssertTrue(submit.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        submit.tap()
+    }
+
+    func testQRScannerPasteAndConfirmServer() {
+        let app = launchSettings()
+        open("Servers & Libraries", in: app)
+        let add = app.buttons["Servers.scanAdd"]
+        let pair = app.buttons["Servers.scanPair"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertEqual(add.label, "Scan QR to Add Server")
+        XCTAssertTrue(pair.waitForExistence(timeout: 5))
+        XCTAssertEqual(pair.label, "Scan QR Code")
+        pair.tap()
+        pastePairingLink("eddy://pair?url=https%3A%2F%2Feddy.example.com&code=TEST", in: app)
+        let confirmation = app.alerts["Pair with eddy.example.com?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirmation.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "https://eddy.example.com")).firstMatch.exists)
+        XCTAssertTrue(confirmation.buttons["Pair This Library"].exists)
+        XCTAssertTrue(confirmation.buttons["Add as New Library"].exists)
+        confirmation.buttons["Cancel"].tap()
+        XCTAssertTrue(pair.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    #if compiler(>=6.4) && targetEnvironment(simulator)
+    func testDuoUnfoldedQRScannerRetryThisLibrary() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        let app = launchSettings()
+        open("Servers & Libraries", in: app)
+        app.buttons["Servers.scanAdd"].tap()
+        XCTAssertTrue(app.buttons["QRScanner.paste"].waitForExistence(timeout: 5))
+        hinge.angle = .pi
+        device.orientation = .landscapeLeft
+        pastePairingLink("eddy://pair?url=http%3A%2F%2F127.0.0.1%3A1&code=EXPIRED", in: app)
+        let confirmation = app.alerts["Pair with 127.0.0.1:1?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.buttons["Pair This Library"].tap()
+        let result = app.alerts["Server Pairing"]
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        result.buttons["OK"].tap()
+        XCTAssertEqual(app.textFields["Server URL"].value as? String, "http://127.0.0.1:1")
+    }
+    #endif
+
+    func testOpenPairingLinkOnLaunchAndRollback() throws {
+        startOnPhoneDisplay()
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.open(try XCTUnwrap(URL(string: "eddy://pair?url=http%3A%2F%2F127.0.0.1%3A1&code=EXPIRED")))
+        let confirmation = app.alerts["Pair with 127.0.0.1:1?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 10))
+        confirmation.buttons["Add as New Library"].tap()
+        let result = app.alerts["Server Pairing"]
+        XCTAssertTrue(result.waitForExistence(timeout: 15))
+        XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Couldn’t pair")).firstMatch.exists)
+        result.buttons["OK"].tap()
+        XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 5))
+    }
+
     func testProfileSwitchFromSettingsAndSidebar() {
         startOnPhoneDisplay()
         continueAfterFailure = false
