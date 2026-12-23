@@ -1,3 +1,4 @@
+import EddyKit
 import SwiftUI
 
 /// A settings page: sections with a bold heading over rows ruled off from
@@ -175,20 +176,14 @@ struct SettingsPicker<Value: Hashable, Content: View>: View {
     }
 }
 
-/// The language an AI feature writes in: Chinese or English for now. What
-/// is kept is the name the model is told, as before, so a language typed in
-/// when this was a text field stays listed and chosen until another is.
+/// The picker token never reaches the model. Keep partial input here until
+/// the field commits, so typing a language does not sync each keystroke.
 struct SettingsLanguage: View {
     let title: LocalizedStringKey
     @Binding var language: String
-    /// What choosing none means, on pages where a language may be left to
-    /// another setting.
     var unset: LocalizedStringKey?
-
-    private static let offered: [(name: String, label: LocalizedStringKey)] = [
-        ("简体中文", "Chinese (Simplified)"),
-        ("English", "English"),
-    ]
+    @State private var custom: String?
+    @FocusState private var editing: Bool
 
     init(_ title: LocalizedStringKey, language: Binding<String>, unset: LocalizedStringKey? = nil) {
         self.title = title
@@ -196,14 +191,45 @@ struct SettingsLanguage: View {
         self.unset = unset
     }
 
+    private var selection: Binding<String> {
+        Binding(get: {
+            if custom != nil { return AiLanguagePreset.otherValue }
+            if unset != nil && language.isEmpty { return "" }
+            return AiLanguagePreset.pickerValue(for: language)
+        }, set: { choice in
+            if choice == AiLanguagePreset.otherValue {
+                custom = ""
+            } else {
+                custom = nil
+                language = choice
+            }
+        })
+    }
+
     var body: some View {
-        SettingsPicker(title, selection: $language) {
-            if let unset { Text(unset).tag("") }
-            ForEach(Self.offered, id: \.name) { Text($0.label).tag($0.name) }
-            if !language.isEmpty || unset == nil, !Self.offered.contains(where: { $0.name == language }) {
-                Text(verbatim: language).tag(language)
+        VStack(spacing: 10) {
+            SettingsPicker(title, selection: selection) {
+                if let unset { Text(unset).tag("") }
+                ForEach(AiLanguagePreset.common, id: \.self) { Text(verbatim: $0).tag($0) }
+                Text("Other…").tag(AiLanguagePreset.otherValue)
+            }
+            if selection.wrappedValue == AiLanguagePreset.otherValue {
+                SettingsField("Custom language", text: Binding(
+                    get: { custom ?? language }, set: { custom = $0 }
+                ), prompt: Text("Language name"))
+                .focused($editing)
+                .onSubmit(commit)
+                .onChange(of: editing) { if !editing { commit() } }
             }
         }
+        .onDisappear(perform: commit)
+    }
+
+    private func commit() {
+        guard let value = custom?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        custom = nil
+        guard !value.isEmpty, value != AiLanguagePreset.otherValue, value != language else { return }
+        language = value
     }
 }
 

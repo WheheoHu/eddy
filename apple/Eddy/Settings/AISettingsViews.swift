@@ -66,7 +66,10 @@ private struct AISettingsDraft {
     var language = "English"
     var glossary = ""
     var sync = true
-    var dailyLimit = 100
+    var localEnabled = false
+    var dailyLimitEnabled = false
+    var dailyLimitValue = 100
+    var dailyLimit: UInt32? { dailyLimitEnabled ? UInt32(dailyLimitValue) : nil }
     var rules: [AIRuleDraft] = []
 
     init() {}
@@ -77,7 +80,11 @@ private struct AISettingsDraft {
         language = translation ? settings.targetLanguage : settings.summaryLanguage
         glossary = settings.glossary
         sync = translation ? settings.syncTranslations : settings.syncSummaries
-        dailyLimit = Int(translation ? settings.translationDailyLimit : settings.summaryDailyLimit)
+        localEnabled = translation ? settings.localTranslationEnabled : settings.localSummaryEnabled
+        if let limit = translation ? settings.translationDailyLimit : settings.summaryDailyLimit {
+            dailyLimitEnabled = true
+            dailyLimitValue = Int(limit)
+        }
         rules = settings.rules.filter { ($0.action == .translate) == translation }.map(AIRuleDraft.init)
     }
 
@@ -93,15 +100,17 @@ private struct AISettingsDraft {
             }
         }
         return AiSettingsView(
-            translationProvider: translation ? provider : current.translationProvider,
+            translationProvider: translation && localEnabled ? provider : current.translationProvider,
+            localTranslationEnabled: translation && localEnabled != original.localTranslationEnabled ? localEnabled : current.localTranslationEnabled,
             targetLanguage: translation && language != original.targetLanguage ? language : current.targetLanguage,
             glossary: translation && glossary != original.glossary ? glossary : current.glossary,
             syncTranslations: translation && sync != original.syncTranslations ? sync : current.syncTranslations,
-            translationDailyLimit: translation && dailyLimit != original.translationDailyLimit ? UInt32(dailyLimit) : current.translationDailyLimit,
-            summaryProvider: translation ? current.summaryProvider : provider,
+            translationDailyLimit: translation && dailyLimit != original.translationDailyLimit ? dailyLimit : current.translationDailyLimit,
+            summaryProvider: !translation && localEnabled ? provider : current.summaryProvider,
+            localSummaryEnabled: !translation && localEnabled != original.localSummaryEnabled ? localEnabled : current.localSummaryEnabled,
             summaryLanguage: !translation && language != original.summaryLanguage ? language : current.summaryLanguage,
             syncSummaries: !translation && sync != original.syncSummaries ? sync : current.syncSummaries,
-            summaryDailyLimit: !translation && dailyLimit != original.summaryDailyLimit ? UInt32(dailyLimit) : current.summaryDailyLimit,
+            summaryDailyLimit: !translation && dailyLimit != original.summaryDailyLimit ? dailyLimit : current.summaryDailyLimit,
             rules: updatedRules
         )
     }
@@ -120,6 +129,10 @@ private extension AiSettingsSnapshotView {
 struct AISettingsPage: View {
     @Environment(AppModel.self) private var model
     let role: AiRoleView
+    @AppStorage("reader.translationMode") private var layout: ReadingMode = .bilingual
+    @State private var loadedGeneration: Int?
+    @State private var serverFirst = false
+    @State private var usageToday: UInt32 = 0
     @State private var baseline: AiSettingsSnapshotView?
     @State private var draft = AISettingsDraft()
     @State private var key = ""
@@ -131,6 +144,7 @@ struct AISettingsPage: View {
 
     private enum Field: Hashable { case baseURL, model, key, glossary }
 
+    private var paired: Bool { model.status?.mode == .server }
     private var translation: Bool { role == .translation }
     private var hasSavedKey: Bool { baseline?.hasKey(role) == true }
     private var newKey: String? {
@@ -145,10 +159,11 @@ struct AISettingsPage: View {
 
     var body: some View {
         Form {
-            if let engine = model.engine { Section { ExecutionPreferences(engine: engine, role: role) } }
-            providerSection
             if translation {
                 Section {
+                    SettingsChoice("Translation layout", selection: $layout, options: [
+                        (.bilingual, "Bilingual"), (.translation, "Translation only"),
+                    ])
                     languageField
                     SettingsField("Glossary", text: $draft.glossary, prompt: Text("term = translation, one per line"), lines: 2...4, width: 320)
                         .focused($focus, equals: .glossary)
@@ -181,16 +196,23 @@ struct AISettingsPage: View {
                         .foregroundStyle(Theme.text2)
                 }
             }
+            providerSection
             Section {
-                SettingsStepper("Automatic requests per day", value: $draft.dailyLimit, in: 0...2000, step: 25)
-                    .onChange(of: draft.dailyLimit) { save() }
+                Toggle("Daily limit for automatic work", isOn: $draft.dailyLimitEnabled)
+                    .onChange(of: draft.dailyLimitEnabled) { save() }
+                if draft.dailyLimitEnabled {
+                    SettingsStepper("Requests per day", value: $draft.dailyLimitValue, in: 0...2000, step: 25)
+                        .onChange(of: draft.dailyLimitValue) { save() }
+                    LabeledContent("Used today", value: "\(usageToday) / \(draft.dailyLimitValue)")
+                        .onAppear(perform: refreshUsage)
+                        .onChange(of: model.revision) { refreshUsage() }
+                }
             } header: {
-                Text("Automatic Work")
+                Text("Daily Limit")
             } footer: {
                 Text(translation
-                     ? "This limit applies only to automatic translation."
-                     : "This limit applies only to automatic summaries and tagging.")
-                    .foregroundStyle(Theme.text2)
+                     ? "Set 0 to pause automatic translations on this Mac. Manual requests still count and can exceed the limit."
+                     : "Summaries and tagging share this limit on this Mac. Set 0 to pause automatic work. Manual requests can exceed the limit.")
             }
             if !note.isEmpty { Text(note).foregroundStyle(Theme.text2).font(.callout) }
         }
@@ -210,48 +232,77 @@ struct AISettingsPage: View {
 
     private var providerSection: some View {
         Section {
-            aiProtocolPicker($draft.provider.proto) { save() }
-            let gemini = draft.provider.proto == .gemini
-            SettingsField("API URL", text: $draft.provider.baseURL, prompt: Text(gemini ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1"), width: 320)
-                .focused($focus, equals: .baseURL)
-            SettingsField("Model", text: $draft.provider.modelID, prompt: Text(gemini ? (translation ? "gemini-2.5-flash" : "gemini-2.5-pro") : (translation ? "gpt-4.1-mini" : "gpt-4.1")))
-                .focused($focus, equals: .model)
-            HStack {
-                SettingsField("API key", text: $key, prompt: hasSavedKey ? Text("Saved in keychain") : nil, secure: true)
-                    .focused($focus, equals: .key)
-                if hasSavedKey {
-                    Button("Remove Key", role: .destructive) { key = ""; save(.clear) }
+            Toggle("Enable Local Provider", isOn: $draft.localEnabled)
+                .onChange(of: draft.localEnabled) {
+                    if !draft.localEnabled { key = ""; testNote = "" }
+                    save()
                 }
-            }
-            if draft.provider.value == nil, !draft.provider.empty || newKey != nil {
-                Text("Enter an HTTP or HTTPS API URL and a model, or clear both to disable this provider.")
-                    .foregroundStyle(Theme.danger)
-            } else if let baseline, needsConsent(baseline) {
-                if let origin = draft.provider.origin {
-                    Text("The API address has changed. Enter a new key, remove the saved key, or allow \(origin.address) to use it.")
-                        .foregroundStyle(Theme.danger)
-                    Button("Save and Reuse Key for This Address") { save(.reuseForNewOrigin) }
-                } else {
-                    Text("Remove the saved key to disable this provider.").foregroundStyle(Theme.danger)
+            if draft.localEnabled {
+                if paired {
+                    SettingsChoice("Prefer", selection: Binding(get: { serverFirst }, set: { enabled in
+                        guard let engine = model.engine else { return }
+                        do {
+                            try engine.setServerFirst(role: role, enabled: enabled)
+                            serverFirst = enabled
+                        } catch { flash("Couldn’t save the preferred provider.", fade: false) }
+                    }), options: [(false, "Local"), (true, "Server")])
                 }
-            }
-            SettingsStepper("Concurrent requests", value: $draft.provider.concurrency, in: 1...Int(model.engine?.maxAiConcurrency() ?? 8))
-                .onChange(of: draft.provider.concurrency) { save() }
-            HStack {
-                Button("Test") { Task { await test() } }
-                    .disabled(testing || draft.provider.value == nil || (newKey == nil && !hasSavedKey) || baseline.map(needsConsent) == true)
-                    .help("Send one test request per concurrent request. Your provider may charge for these requests.")
-                if testing { ProgressView().controlSize(.small) }
-                Text(testNote).foregroundStyle(Theme.text2).textSelection(.enabled)
+                providerFields
             }
         } header: {
-            Text("Provider")
+            Text("Local Provider")
         } footer: {
-            Text(translation
-                 ? "Supports OpenAI-compatible Chat Completions (/v1) and Gemini native (/v1beta) endpoints. The API key stays in this Mac’s keychain and is never synced."
-                 : "Used for summaries, automatic tagging and Video stages left blank. The API key stays in this Mac’s keychain and is never synced.")
-                .foregroundStyle(Theme.text2)
+            if !draft.localEnabled {
+                Text(paired
+                     ? "Using your Eddy Server for saved articles. Turn on Local Provider to run models on this Mac or translate live web pages."
+                     : "Turn on Local Provider to configure a model on this Mac, or pair an Eddy Server in Accounts & Servers.")
+            } else {
+                Text(translation
+                     ? "Supports OpenAI-compatible Chat Completions (/v1) and Gemini native (/v1beta) endpoints. The API key stays in this Mac’s keychain and is never synced."
+                     : "Used for summaries, automatic tagging and Video stages left blank. The API key stays in this Mac’s keychain and is never synced.")
+            }
         }
+    }
+
+    @ViewBuilder private var providerFields: some View {
+        aiProtocolPicker($draft.provider.proto) { save() }
+        let gemini = draft.provider.proto == .gemini
+        SettingsField("API URL", text: $draft.provider.baseURL, prompt: Text(gemini ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1"), width: 320)
+            .focused($focus, equals: .baseURL)
+        SettingsField("Model", text: $draft.provider.modelID, prompt: Text(gemini ? (translation ? "gemini-2.5-flash" : "gemini-2.5-pro") : (translation ? "gpt-4.1-mini" : "gpt-4.1")))
+            .focused($focus, equals: .model)
+        HStack {
+            SettingsField("API key", text: $key, prompt: hasSavedKey ? Text("Saved in keychain") : nil, secure: true)
+                .focused($focus, equals: .key)
+            if hasSavedKey {
+                Button("Remove Key", role: .destructive) { key = ""; save(.clear) }
+            }
+        }
+        if draft.provider.value == nil, !draft.provider.empty || newKey != nil {
+            Text("Enter an HTTP or HTTPS API URL and a model, or clear both to disable this provider.")
+                .foregroundStyle(Theme.danger)
+        } else if let baseline, needsConsent(baseline) {
+            if let origin = draft.provider.origin {
+                Text("The API address has changed. Enter a new key, remove the saved key, or allow \(origin.address) to use it.")
+                    .foregroundStyle(Theme.danger)
+                Button("Save and Reuse Key for This Address") { save(.reuseForNewOrigin) }
+            } else {
+                Text("Remove the saved key to disable this provider.").foregroundStyle(Theme.danger)
+            }
+        }
+        SettingsStepper("Concurrent requests", value: $draft.provider.concurrency, in: 1...Int(model.engine?.maxAiConcurrency() ?? 8))
+            .onChange(of: draft.provider.concurrency) { save() }
+        HStack {
+            Button("Test") { Task { await test() } }
+                .disabled(testing || draft.provider.value == nil || (newKey == nil && !hasSavedKey) || baseline.map(needsConsent) == true)
+                .help("Send one test request per concurrent request. Your provider may charge for these requests.")
+            if testing { ProgressView().controlSize(.small) }
+            Text(testNote).foregroundStyle(Theme.text2).textSelection(.enabled)
+        }
+    }
+
+    private func refreshUsage() {
+        usageToday = (try? model.engine?.aiRoleUsageToday(role: role)) ?? 0
     }
 
     @ViewBuilder
@@ -276,6 +327,8 @@ struct AISettingsPage: View {
         guard let engine = model.engine else { return }
         do {
             let snapshot = try engine.aiSettingsSnapshot()
+            loadedGeneration = model.profileGeneration
+            serverFirst = engine.serverFirst(role: role)
             baseline = snapshot
             draft = AISettingsDraft(snapshot.settings, role: role)
         } catch {
@@ -284,7 +337,7 @@ struct AISettingsPage: View {
     }
 
     private func save(_ choice: AiKeyActionView = .keep) {
-        guard let baseline, let engine = model.engine else { return }
+        guard loadedGeneration == model.profileGeneration, let baseline, let engine = model.engine else { return }
         guard !draft.rules.contains(where: { $0.value == nil }) else {
             flash("Enter a whole number of characters, or 0 for any length.", fade: false)
             return
@@ -297,10 +350,10 @@ struct AISettingsPage: View {
             // Keep the URL and credential together, including when a blur
             // saves an unrelated field while the user is still editing.
             let incomplete = !draft.provider.empty && draft.provider.value == nil
-            let pending = incomplete || (choice == .keep && (needsConsent(baseline) || needsConsent(latest)))
-            var action = choice
+            let pending = draft.localEnabled && (incomplete || (choice == .keep && (needsConsent(baseline) || needsConsent(latest))))
+            var action = draft.localEnabled ? choice : .keep
             if pending, action != .clear { action = .keep }
-            if !pending, let newKey { action = .set(key: newKey) }
+            if draft.localEnabled, !pending, let newKey { action = .set(key: newKey) }
             if action != .keep && action != .clear {
                 guard let provider, ProviderOrigin(provider.baseUrl) == draft.provider.origin,
                       current.origin == original.origin else {
@@ -324,7 +377,7 @@ struct AISettingsPage: View {
             // in that case so a subsequent edit back is still recognized.
             self.baseline = saved
             var refreshed = AISettingsDraft(saved.settings, role: role)
-            if (pending && draft.provider != original) || (draft.provider.empty && provider == nil) {
+            if draft.localEnabled, (pending && draft.provider != original) || (draft.provider.empty && provider == nil) {
                 refreshed.provider = draft.provider
             }
             if refreshed.rules.map(\.rule) == draft.rules.compactMap(\.value) { refreshed.rules = draft.rules }
@@ -346,7 +399,8 @@ struct AISettingsPage: View {
     }
 
     private func test() async {
-        guard let engine = model.engine, let baseline, let provider = draft.provider.value,
+        guard draft.localEnabled, loadedGeneration == model.profileGeneration,
+              let engine = model.engine, let baseline, let provider = draft.provider.value,
               !needsConsent(baseline), !testing else { return }
         testing = true
         testNote = ""
@@ -477,7 +531,7 @@ struct SubscriptionTranslationRules: View {
                 $0.action == .translate && !belongsToFeed($0) && $0.scope.matches(sourceID: feed.id, category: feed.category)
             }
             if model.status?.mode == .server { return }
-            if settings.translationProvider == nil || !snapshot.hasTranslationKey {
+            if !settings.localTranslationEnabled || settings.translationProvider == nil || !snapshot.hasTranslationKey {
                 warning = String(localized: "Set up a provider and API key in Settings → Translation to run these rules.")
             } else if settings.translationDailyLimit == 0 {
                 warning = String(localized: "Automatic translation is paused. Increase the daily limit in Settings → Translation.")
@@ -500,10 +554,12 @@ struct SubscriptionTranslationRules: View {
                 return
             }
             let updated = AiSettingsView(
-                translationProvider: current.translationProvider, targetLanguage: current.targetLanguage,
+                translationProvider: current.translationProvider, localTranslationEnabled: current.localTranslationEnabled,
+                targetLanguage: current.targetLanguage,
                 glossary: current.glossary, syncTranslations: current.syncTranslations,
                 translationDailyLimit: current.translationDailyLimit, summaryProvider: current.summaryProvider,
-                summaryLanguage: current.summaryLanguage, syncSummaries: current.syncSummaries,
+                localSummaryEnabled: current.localSummaryEnabled, summaryLanguage: current.summaryLanguage,
+                syncSummaries: current.syncSummaries,
                 summaryDailyLimit: current.summaryDailyLimit,
                 rules: current.rules.replacing(.translate, for: feed.id, with: replacements)
             )

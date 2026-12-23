@@ -60,6 +60,7 @@ struct ReaderPane: View {
     @State private var resumePage: PageTarget?
     @State private var lastPage: (page: Int, count: Int)?
     @State private var readerActive = false
+    @State private var readerGeneration: Int?
     @State private var loading = true
     @State private var loadError: String?
     @State private var needsUpgrade = false
@@ -156,7 +157,7 @@ struct ReaderPane: View {
     @AppStorage(ReaderFonts.cjkKey) private var cjkFont = ReaderFonts.systemSans
     @AppStorage(ReaderFonts.spacingKey) private var cjkLatinSpacing = true
     @AppStorage(ReaderFonts.justifyKey) private var justify = false
-    @AppStorage("reader.width") private var width = 700.0
+    @AppStorage(ReaderPageMargin.storageKey) private var pageMargin: ReaderPageMargin = .defaultPreset
     @AppStorage("reader.lineHeight") private var lineHeight = 1.45
     @AppStorage("reader.appearance") private var appearance: ReaderAppearance = .app
     @AppStorage("viewer.muted") private var muted = true
@@ -164,7 +165,7 @@ struct ReaderPane: View {
     @Environment(\.openURL) private var openURL
 
     private var style: ReaderStyle {
-        ReaderStyle(fontSize: fontSize, fonts: ReaderFonts(latin: latinFont, cjk: cjkFont, spacing: cjkLatinSpacing), justify: justify, lineHeight: lineHeight, maxWidth: width)
+        ReaderStyle(fontSize: fontSize, fonts: ReaderFonts(latin: latinFont, cjk: cjkFont, spacing: cjkLatinSpacing), justify: justify, lineHeight: lineHeight, pageMargin: pageMargin)
     }
 
     /// The content's own scheme; the toolbar keeps the app's.
@@ -189,6 +190,7 @@ struct ReaderPane: View {
         }
         .task(id: itemID) {
             guard !Task.isCancelled else { return }
+            readerGeneration = model.profileGeneration
             readerActive = true
             await load()
         }
@@ -329,7 +331,7 @@ struct ReaderPane: View {
             } else if rendererID == RendererRegistry.pdf.id {
                 if let pdfURL {
                     PDFReaderView(url: pdfURL, target: pageTarget ?? resumePage, onPage: { page, count in
-                        guard readerActive, !progressReset || count > 1 else { return }
+                        guard readerActive, readerGeneration == model.profileGeneration, !progressReset || count > 1 else { return }
                         progressReset = false
                         lastPage = (page, count)
                         model.recordPage(itemID, page: page, of: count)
@@ -389,7 +391,7 @@ struct ReaderPane: View {
                     // A short feed preview can be replaced by a long article.
                     reportsProgress: !fetchingFullText && !switchingFullText && !progressReset,
                     onPosition: { block, offset, atEnd in
-                        guard readerActive, !progressReset else { return }
+                        guard readerActive, readerGeneration == model.profileGeneration, !progressReset else { return }
                         // A filter can make even the first reply look like the end of a long thread.
                         let filtered = opOnly || !collapsedComments.isEmpty
                         if filtered && (atEnd || block == document.blocks.last?.id) { return }
@@ -954,7 +956,7 @@ struct ReaderPane: View {
     private var typography: some View {
         Form {
             Slider(value: $fontSize, in: 13...26, step: 1) { Text("Size") }
-            Slider(value: $width, in: 520...900, step: 20) { Text("Line Width") }
+            SettingsChoice("Page margin", selection: $pageMargin, options: ReaderPageMargin.choices)
             Slider(value: $lineHeight, in: 1.2...1.9, step: 0.05) { Text("Line Spacing") }
             ReaderFontPicker(title: "Latin Font", selection: $latinFont, families: ReaderFonts.latinFamilies)
             ReaderFontPicker(title: "Chinese Font", selection: $cjkFont, families: ReaderFonts.cjkFamilies)
@@ -967,7 +969,7 @@ struct ReaderPane: View {
             }
         }
         .padding()
-        .frame(width: 420)
+        .frame(width: 490)
     }
 
     private func load() async {
@@ -1087,7 +1089,7 @@ struct ReaderPane: View {
     /// Invalidate callbacks even when the old pane is still fading out.
     private func leaveTranslation() {
         translationGeneration += 1
-        if translating { model.engine?.leaveTranslation(itemId: itemID) }
+        if translating, readerGeneration == model.profileGeneration { model.engine?.leaveTranslation(itemId: itemID) }
         translationRun?.cancel()
         translationRun = nil
         translating = false
@@ -1141,6 +1143,7 @@ struct ReaderPane: View {
         readerActive = false
         rulesRevision += 1
         leaveTranslation()
+        guard readerGeneration == model.profileGeneration else { return }
         webTranslator?.cancel()
         links.forEach { $0.translator.cancel() }
         // A close can beat SwiftUI's unreadMark callback. Every position
@@ -1352,7 +1355,7 @@ struct ReaderPane: View {
         pendingServer = nil
         translationRun = Task {
             await previous?.value
-            guard !Task.isCancelled, generation == translationGeneration else { return }
+            guard !Task.isCancelled, readerGeneration == model.profileGeneration, generation == translationGeneration else { return }
             if force {
                 translations = [:]
                 pendingTranslations = [:]

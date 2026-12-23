@@ -325,7 +325,18 @@ extension RuleScopeView {
 @Observable
 @MainActor
 final class AppModel {
-    let engine: EddyEngine?
+    let profileStore: EddyProfileStore
+    private(set) var engine: EddyEngine?
+    private(set) var activeProfile: EddyProfile
+    private(set) var profiles: [EddyProfile]
+    private(set) var profileGeneration = 0
+    private(set) var changingProfile = false
+    var profileError: String?
+    var addingProfile = false
+    private var startup: Task<Void, Never>?
+    private var controlStartup: Task<Void, Never>?
+    private var historyTask: Task<Void, Never>?
+
     var status: StatusView?
     var sources: [SourceView] = []
     var stats: [String: SourceStatsView] = [:]
@@ -454,8 +465,12 @@ final class AppModel {
     var serverSchemaMismatch: ServerSchemaMismatch?
     var showingVideoJobs = false
     var showingVideoHistory = false
-    private var videoHistory = VideoJobHistory.load() {
-        didSet { if oldValue != videoHistory { videoHistory.save() } }
+    private var videoHistory = VideoJobHistory() {
+        didSet {
+            if oldValue != videoHistory {
+                videoHistory.save(service: profileStore.keychainService(for: activeProfile))
+            }
+        }
     }
     private var activeVideoIDs: Set<String> = []
     private var videoJobsSeeded = false
@@ -477,37 +492,254 @@ final class AppModel {
     private var refreshTimer: Timer?
     private var loadingHistory = false
 
-    init() {
+    init(store: EddyProfileStore = .shared) {
+        profileStore = store
+        activeProfile = store.activeProfile
+        profiles = store.profiles
+        observeActivation()
         do {
-            let engine = try EddyCore.openDefault()
-            try engine.setWebRenderer(renderer: WebViewRenderer())
-            self.engine = engine
+            let (profile, engine) = try EddyCore.openActive(store: store)
+            try attach(engine, to: profile)
         } catch {
-            engine = nil
             openError = error.localizedDescription
         }
+    }
+
+    // MARK: Libraries
+
+    private func attach(_ engine: EddyEngine, to profile: EddyProfile) throws {
+        try engine.setWebRenderer(renderer: WebViewRenderer())
+        activeProfile = profile
+        profiles = profileStore.profiles
+        self.engine = engine
+        openError = nil
+        videoHistory = .load(service: profileStore.keychainService(for: profile))
         reload()
-        guard let engine else { return }
+
+        // Listener callbacks may already be enqueued when a library closes.
+        let generation = profileGeneration
         engine.setVideoJobListener(listener: VideoJobBridge { [weak self] in
+            guard self?.profileGeneration == generation else { return }
             self?.scheduleVideoJobsRefresh()
         })
-        // Changes that arrive from the server while the app is open.
         engine.setSyncListener(listener: SyncBridge(change: { [weak self] in
+            guard self?.profileGeneration == generation else { return }
             self?.reloadSoon()
         }, progress: { [weak self] in
+            guard self?.profileGeneration == generation else { return }
             self?.syncProgressed()
         }))
         spoolWatcher = SpoolWatcher(path: engine.spoolDir()) { [weak self] in
-            Task { @MainActor in await self?.importCaptures() }
+            Task { @MainActor in
+                guard self?.profileGeneration == generation else { return }
+                await self?.importCaptures()
+            }
         }
-        Task {
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard self?.profileGeneration == generation else { return }
+                await self?.refresh(quiet: true)
+            }
+        }
+        startup = Task {
+            guard !Task.isCancelled else { return }
             await importCaptures()
+            guard !Task.isCancelled else { return }
             await refreshVideoJobs(initial: true)
+            guard !Task.isCancelled else { return }
             await refreshServerCapability()
         }
-        // The command line (`eddy`) works on this data by asking the app.
-        Task { _ = try? await engine.startControlServer() }
-        observeActivation()
+        controlStartup = Task {
+            guard !Task.isCancelled else { return }
+            _ = try? await engine.startControlServer()
+        }
+        if NSApp?.isActive == true { becameActive() }
+    }
+
+    private func detach() async {
+        // A pending startup must finish before its socket can be removed.
+        controlStartup?.cancel()
+        await controlStartup?.value
+        controlStartup = nil
+        profileGeneration += 1
+        startup?.cancel()
+        startup = nil
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        spoolWatcher = nil // Cancels the directory source on deinit.
+        pendingReload?.cancel()
+        pendingReload = nil
+        reloadTicket += 1
+        historyTask?.cancel()
+        historyTask = nil
+        captureImport?.cancel()
+        captureImport = nil
+        videoJobsRefreshTask?.cancel()
+        videoJobsRefreshTask = nil
+        videoJobsGeneration += 1
+        engine?.setSyncListener(listener: nil)
+        engine?.setVideoJobListener(listener: nil)
+        engine?.stopLiveSync()
+        if let currentItemID { engine?.leaveTranslation(itemId: currentItemID) }
+        for key in translatingPages { engine?.cancelTranslation(itemId: key) }
+        translatingPages.removeAll()
+        cancelActiveExport()
+        activeExport = nil
+        engine?.stopControlServer()
+        engine = nil
+
+        imageCache.removeAllObjects()
+        leadImages.removeAll()
+        itemsCache.removeAll()
+        feedIconsLoading.values.forEach { $0.cancel() }
+        feedIconsLoading.removeAll()
+        feedIcons.removeAll()
+        media = GalleryMedia(model: self)
+        galleryScrolling = false
+        listsHeldUntil = .distantPast
+        aiSnapshot = nil
+        fullTextRulesSourceID = nil
+        translationRulesSourceID = nil
+        status = nil
+        sources = []
+        stats = [:]
+        series = []
+        collection = []
+        tags = []
+        galleryFolders = []
+        continueReadingCount = 0
+        busy = false
+        historyAdded = 0
+        loadingHistory = false
+        notice = nil
+        addingProfile = false
+        currentItemID = nil
+        viewedItemID = nil
+        currentList = nil
+        threePaneSelection = .smart(.all)
+        UserDefaults.standard.removeObject(forKey: LibraryFilter.key)
+        UserDefaults.standard.removeObject(forKey: "gallery.scope")
+        sidebarPulled = false
+        unreadMark = nil
+        navigation = nil
+        readerCommand = nil
+        revealed = nil
+        revealedItem = nil
+        paletteVisible = false
+        mediaRequest = nil
+        pendingDeletion = nil
+        pendingMarkAll = nil
+        pendingSeries = nil
+        pendingUnsubscribe = nil
+        translationRuleSource = nil
+        addingFeed = nil
+        savingURL = false
+        importing = false
+        videoConversions = []
+        pendingVideoConvert = nil
+        showingVideoJobs = false
+        showingVideoHistory = false
+        videoJobs = []
+        videoJobsSeeded = false
+        activeVideoIDs = []
+        videoSeedPending = true
+        refreshAfterSeed = false
+        serverVideoCapable = false
+        serverVideoStatus = nil
+        serverAdminURL = nil
+        serverSchemaMismatch = nil
+    }
+
+    func switchProfile(to id: String) async {
+        guard !changingProfile, id != activeProfile.id, !profileStore.isSingleDirectoryOverride else { return }
+        do {
+            try await activate(id)
+        } catch {
+            profileError = error.localizedDescription
+            report(error)
+        }
+    }
+
+    private func activate(_ id: String) async throws {
+        changingProfile = true
+        profileError = nil
+        defer { changingProfile = false }
+        let previous = activeProfile.id
+        await detach()
+        do {
+            let selected = try profileStore.selectProfile(id: id)
+            try attach(EddyCore.open(profile: selected, store: profileStore), to: selected)
+        } catch {
+            // Keep the last usable library selected if the new one cannot open.
+            do {
+                let restored = try profileStore.selectProfile(id: previous)
+                try attach(EddyCore.open(profile: restored, store: profileStore), to: restored)
+            } catch {
+                activeProfile = profileStore.activeProfile
+                openError = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    func addAndSwitchProfile(name: String?) async throws {
+        guard !changingProfile else { return }
+        let added = try profileStore.addProfile(name: name)
+        profiles = profileStore.profiles
+        try await activate(added.id)
+    }
+
+    func renameProfile(id: String, name: String) throws {
+        guard !changingProfile, !profileStore.isSingleDirectoryOverride else { return }
+        let renamed = try profileStore.renameProfile(id: id, name: name)
+        if id == activeProfile.id { activeProfile = renamed }
+        profiles = profileStore.profiles
+    }
+
+    func removeInactiveProfile(id: String) throws {
+        guard !changingProfile, id != activeProfile.id, let profile = profileStore.profile(id: id) else { return }
+        let selected = try profileStore.removeProfile(id: id)
+        VideoJobHistory.clear(service: profileStore.keychainService(for: profile))
+        profiles = profileStore.profiles
+        // Removing the legacy directory can select the first remaining library.
+        if selected.id != activeProfile.id { try profileStore.selectProfile(id: activeProfile.id) }
+    }
+
+    func removeOrEraseActiveProfile(discardUnsent: Bool) async throws -> SignOutView {
+        guard !changingProfile else { throw EddyProfileError.profileNotFound(activeProfile.id) }
+        changingProfile = true
+        profileError = nil
+        defer { changingProfile = false }
+        guard let outcome = try await engine?.signOutAndErase(discardUnsent: discardUnsent) else {
+            throw EddyProfileError.profileNotFound(activeProfile.id)
+        }
+        guard outcome.erased else { return outcome }
+
+        await detach()
+        VideoJobHistory.clear(service: profileStore.keychainService(for: activeProfile))
+        if profileStore.isSingleDirectoryOverride {
+            AppReset.restart()
+            return outcome
+        }
+        if profiles.count == 1 { await AppReset.eraseAppData() }
+        do {
+            activeProfile = try profileStore.removeProfile(id: activeProfile.id)
+            profiles = profileStore.profiles
+            try attach(EddyCore.open(profile: activeProfile, store: profileStore), to: activeProfile)
+        } catch {
+            openError = error.localizedDescription
+            profileError = openError
+            throw error
+        }
+        return outcome
+    }
+
+    func syncServerMetadata(_ serverURL: String?) {
+        guard !profileStore.isSingleDirectoryOverride,
+              let updated = profileStore.syncServerMetadata(id: activeProfile.id, serverURL: serverURL),
+              updated != activeProfile else { return }
+        activeProfile = updated
+        profiles = profileStore.profiles
     }
 
     // MARK: Lists
@@ -578,6 +810,9 @@ final class AppModel {
     private func show(_ overview: Overview) {
         checkReadingRules(overview)
         if status != overview.status { status = overview.status }
+        if let mode = status?.mode, mode != .server, activeProfile.serverHost != nil {
+            syncServerMetadata(nil)
+        }
         if sources != overview.sources { sources = overview.sources }
         if stats != overview.stats { stats = overview.stats }
         if series != overview.series { series = overview.series }
@@ -610,6 +845,7 @@ final class AppModel {
         pendingReload = Task {
             try? await Task.sleep(for: .milliseconds(350))
             await listsAtRest()
+            guard !Task.isCancelled else { return }
             pendingReload = nil
             guard let engine else { return }
             reloadTicket += 1
@@ -628,6 +864,7 @@ final class AppModel {
     /// article's text and its web page.
     private func listsAtRest() async {
         while EdgeGestureTracker.anyActive || galleryScrolling || Date() < listsHeldUntil {
+            guard !Task.isCancelled else { return }
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -720,6 +957,7 @@ final class AppModel {
     func search(_ query: String) async -> [SearchResultView] {
         guard let engine, !query.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
         let found = (try? await engine.searchAll(query: query, limit: 80)) ?? []
+        guard engine === self.engine else { return [] }
         // The search may have found the server gone (or back).
         status = try? engine.status()
         return found
@@ -769,10 +1007,12 @@ final class AppModel {
 
     func leadImage(_ id: String) async -> String? {
         if let cached = leadImages[id] { return cached }
+        let generation = profileGeneration
         let src = await document(id)?.blocks.lazy.compactMap { block -> String? in
             if case let .image(src, _, _, _, _) = block.kind { return src }
             return nil
         }.first
+        guard generation == profileGeneration else { return nil }
         leadImages[id] = src
         return src
     }
@@ -787,8 +1027,10 @@ final class AppModel {
     func image(_ url: String, page: String? = nil, maxPixelSize: Int = AppModel.readerPixels) async -> NSImage? {
         let key = (maxPixelSize == Self.readerPixels ? url : "\(maxPixelSize):\(url)") as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
+        let generation = profileGeneration
         guard let bytes = await imageData(url, page: page)?.bytes, !Task.isCancelled else { return nil }
         guard let image = await Task.detached(priority: .userInitiated, operation: { Self.decoded(bytes, maxPixelSize: maxPixelSize) }).value else { return nil }
+        guard generation == profileGeneration else { return nil }
         let pixels = image.representations.first.map { $0.pixelsWide * $0.pixelsHigh } ?? 0
         imageCache.setObject(image, forKey: key, cost: pixels * 4)
         return image
@@ -838,6 +1080,7 @@ final class AppModel {
         }
         feedIconsLoading[sourceID] = loading
         let image = await loading.value
+        guard engine === self.engine else { return nil }
         feedIconsLoading[sourceID] = nil
         feedIcons[sourceID] = .some(image)
         return image
@@ -930,7 +1173,7 @@ final class AppModel {
     // MARK: Actions
 
     func setStarred(_ item: ItemView, _ on: Bool) {
-        Task {
+        Task { [engine] in
             try? await engine?.setStarred(itemId: item.id, starred: on)
             reloadSoon()
         }
@@ -1068,10 +1311,12 @@ final class AppModel {
     func pdfCover(_ itemID: String) async -> NSImage? {
         let key = "pdf:\(itemID)" as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
+        let generation = profileGeneration
         guard let url = await contentFile(itemID) else { return nil }
         let image = await Task.detached {
             PDFDocument(url: url)?.page(at: 0)?.thumbnail(of: CGSize(width: 300, height: 450), for: .cropBox)
         }.value
+        guard generation == profileGeneration else { return nil }
         if let image { imageCache.setObject(image, forKey: key) }
         return image
     }
@@ -1090,17 +1335,20 @@ final class AppModel {
         }
         guard !documents.isEmpty else { return }
         busy = true
-        defer { busy = false }
+        defer { if engine === self.engine { busy = false } }
         var imported: [ImportResultView] = []
         for url in documents {
+            guard engine === self.engine else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 imported.append(try await engine.importFile(path: url.path))
             } catch {
+                guard engine === self.engine else { return }
                 report(error, about: url.lastPathComponent)
             }
         }
+        guard engine === self.engine else { return }
         reload()
         guard let last = imported.last else { return }
         if imported.count > 1 {
@@ -1123,9 +1371,11 @@ final class AppModel {
         let reading = self.entry(containing: selected)?.id == entry.id
         do {
             try await engine.deleteEntry(id: entry.id)
+            guard engine === self.engine else { return }
             if reading, currentItemID == selected { currentItemID = nil }
             message = "Deleted “\(entry.title)”"
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
         reload()
@@ -1137,9 +1387,10 @@ final class AppModel {
     func refresh(quiet: Bool = false) async {
         guard let engine, !busy else { return }
         busy = true
-        defer { busy = false }
+        defer { if engine === self.engine { busy = false } }
         do {
             let s = try await engine.refresh()
+            guard engine === self.engine else { return }
             if s.offline {
                 if s.newItems > 0 {
                     message = "\(s.newItems) new articles from FreshRSS. The sync server is offline."
@@ -1155,12 +1406,15 @@ final class AppModel {
                 Task { await refreshServerCapability() }
             }
         } catch EddyError.Offline {
+            guard engine === self.engine else { return }
             if !quiet {
                 message = "The sync server is offline. Everything on this Mac still works and syncs when it is back."
             }
         } catch EddyError.NotConfigured {
+            guard engine === self.engine else { return }
             message = "Connect FreshRSS or a sync server in Settings to load subscriptions."
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
         leadImages.removeAll()
@@ -1173,13 +1427,16 @@ final class AppModel {
     private func loadHistory() {
         guard let engine, !loadingHistory else { return }
         loadingHistory = true
-        Task { [self] in
+        let generation = profileGeneration
+        historyTask = Task { [self] in
+            guard !Task.isCancelled else { return }
             let listener = HistoryProgress { [weak self] added in
-                guard let self, loadingHistory else { return }
+                guard let self, generation == profileGeneration, loadingHistory else { return }
                 historyAdded = added
                 reloadSoon()
             }
             _ = try? await engine.backfillHistory(listener: listener)
+            guard engine === self.engine else { return }
             loadingHistory = false
             historyAdded = 0
         }
@@ -1188,15 +1445,17 @@ final class AppModel {
     func save(url: String) async {
         guard let engine, !url.isEmpty else { return }
         busy = true
-        defer { busy = false }
+        defer { if engine === self.engine { busy = false } }
         do {
             let item = try await engine.saveUrl(url: url)
+            guard engine === self.engine else { return }
             notice = Notice(text: String(localized: "Saved “\(item.title)”"), kind: .saved(itemID: item.id))
             reload()
             if let proposal = try? engine.detectSeriesIn(itemId: item.id), proposal.chapters.count >= 4 {
                 pendingSeries = proposal
             }
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
     }
@@ -1207,6 +1466,7 @@ final class AppModel {
     func addFeed(url: String, folder: String?) async throws {
         guard let engine else { throw EddyError.NotConfigured(message: "") }
         let added = try await engine.addFeed(url: url, folder: folder)
+        guard engine === self.engine else { return }
         reload()
         notice = Notice(text: String(localized: "Subscribed to “\(added.title)”"), kind: .subscribed(sourceID: added.sourceId))
         Task { await refresh(quiet: true) }
@@ -1224,12 +1484,15 @@ final class AppModel {
         let reading = selected.flatMap { item($0) }.map { $0.kind == .feed && $0.sourceId == feed.id } ?? false
         do {
             try await engine.removeFeed(sourceId: feed.id)
+            guard engine === self.engine else { return }
             if reading, currentItemID == selected { currentItemID = nil }
             if threePaneSelection == .feed(feed.id) { chose(.smart(.all)) }
             message = String(localized: "Unsubscribed from “\(feed.title)”")
         } catch EddyError.Offline {
+            guard engine === self.engine else { return }
             notice = Notice(text: String(localized: "The sync server is offline, and it is the one that unsubscribes. Try again when it is back."), kind: .error)
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
         reload()
@@ -1265,12 +1528,14 @@ final class AppModel {
     func convertToSeries(_ entry: CollectionEntryView) async {
         guard let engine, let url = entry.url else { return }
         busy = true
-        defer { busy = false }
+        defer { if engine === self.engine { busy = false } }
         var proposal = try? engine.detectSeriesIn(itemId: entry.id)
         if proposal == nil {
             do {
                 proposal = try await engine.detectSeriesAt(url: url)
+                guard engine === self.engine else { return }
             } catch {
+                guard engine === self.engine else { return }
                 report(error)
                 return
             }
@@ -1288,7 +1553,9 @@ final class AppModel {
     /// fetched only the first time, and the choice stays with the article.
     func setFullText(_ id: String, _ on: Bool) async -> Bool {
         do {
-            _ = try await engine?.setFullText(itemId: id, on: on)
+            guard let engine else { return false }
+            _ = try await engine.setFullText(itemId: id, on: on)
+            guard engine === self.engine else { return false }
             leadImages[id] = nil
             reload()
             return true
@@ -1301,7 +1568,7 @@ final class AppModel {
     /// Applies the full-text and AI rules to an item being opened: the full
     /// text they fetched, and what they ask to show.
     func applyRules(_ id: String, shown: String?) async -> RulesOnOpenView? {
-        guard let applied = try? await engine?.applyReaderRules(itemId: id, shown: shown) else { return nil }
+        guard let engine, let applied = try? await engine.applyReaderRules(itemId: id, shown: shown), engine === self.engine else { return nil }
         if applied.document != nil {
             leadImages[id] = nil
             reloadSoon()
@@ -1318,10 +1585,12 @@ final class AppModel {
     /// One import at a time: the spool watcher and a "Show" from the
     /// browser can both ask, and two at once would save a page twice.
     func importCaptures() async {
+        guard let engine else { return }
         let previous = captureImport
         let run = Task {
             await previous?.value
-            if let n = try? await engine?.importCaptures(), n > 0 {
+            guard !Task.isCancelled, engine === self.engine else { return }
+            if let n = try? await engine.importCaptures(), n > 0, engine === self.engine {
                 message = n == 1 ? "Imported 1 page from the browser" : "Imported \(n) pages from the browser"
                 reload()
             }
@@ -1358,7 +1627,9 @@ final class AppModel {
         }
         guard link.host() == "show", let page = value("url") else { return }
         AppDelegate.comeForward()
+        let generation = profileGeneration
         await importCaptures()
+        guard generation == profileGeneration else { return }
         if let id = (try? engine?.savedItemForUrl(url: page)) ?? nil {
             reveal(itemID: id)
         } else {
@@ -1433,6 +1704,7 @@ final class AppModel {
         let newRules = matching(next, newFeed)
         guard !oldRules.isEmpty || !newRules.isEmpty else { return }
         if oldRules != newRules || previous.translationProvider != next.translationProvider ||
+            previous.localTranslationEnabled != next.localTranslationEnabled ||
             previous.translationDailyLimit != next.translationDailyLimit || old?.hasTranslationKey != aiSnapshot?.hasTranslationKey {
             translationRulesSourceID = sourceID
             translationRulesVersion += 1
@@ -1555,12 +1827,12 @@ final class AppModel {
     }
 
     var translationConfigured: Bool {
-        aiSnapshot?.hasTranslationKey == true && aiSnapshot?.settings.translationProvider != nil
+        aiSnapshot?.settings.localTranslationEnabled == true && aiSnapshot?.hasTranslationKey == true && aiSnapshot?.settings.translationProvider != nil
     }
 
     /// Live pages never go through the server, even when paired.
     var localSummaryConfigured: Bool {
-        aiSnapshot?.hasSummaryKey == true && aiSnapshot?.settings.summaryProvider != nil
+        aiSnapshot?.settings.localSummaryEnabled == true && aiSnapshot?.hasSummaryKey == true && aiSnapshot?.settings.summaryProvider != nil
     }
 
     var summaryConfigured: Bool {
@@ -1586,10 +1858,14 @@ final class AppModel {
         engine?.cancelTranslation(itemId: id)
     }
 
+    @ObservationIgnored private var translatingPages: Set<String> = []
+
     /// Translates text that isn't stored content (a web page's paragraphs);
     /// nothing is kept. `key` is for `cancelTranslation`.
     func translateText(_ key: String, _ segments: [SegmentView], onBatch: @escaping @MainActor ([String: String]) -> Void) async throws -> [String: String] {
         guard let engine else { return [:] }
+        translatingPages.insert(key)
+        defer { if engine === self.engine { translatingPages.remove(key) } }
         return try await engine.translateText(key: key, segments: segments, listener: BatchListener(onBatch))
     }
 
@@ -1620,16 +1896,15 @@ final class AppModel {
         center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.engine?.stopControlServer() }
         }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh(quiet: true) }
-        }
     }
 
     private func becameActive() {
         guard let engine, let status else { return }
         if status.mode == .server {
             Task {
+                guard engine === self.engine else { return }
                 await engine.startLiveSync()
+                guard engine === self.engine else { engine.stopLiveSync(); return }
                 await refreshServerCapability()
             }
         }
@@ -1656,6 +1931,7 @@ final class AppModel {
 
     func updateServerSchema(from server: ServerStatusView?) {
         serverSchemaMismatch = ServerSchemaMismatch(server: server)
+        if let server { syncServerMetadata(server.url) }
     }
 
     func refreshServerCapability() async {
@@ -1667,6 +1943,7 @@ final class AppModel {
             return
         }
         let srvStatus = try? await engine.serverStatus()
+        guard engine === self.engine, status?.mode == .server else { return }
         updateServerSchema(from: srvStatus)
         if let base = srvStatus?.url.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
             let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
@@ -1674,7 +1951,9 @@ final class AppModel {
         } else {
             serverAdminURL = nil
         }
-        if let videoStatus = (try? await engine.serverVideoStatus()) ?? nil {
+        let videoStatus = try? await engine.serverVideoStatus()
+        guard engine === self.engine, status?.mode == .server else { return }
+        if let videoStatus {
             serverVideoStatus = videoStatus
             serverVideoCapable = videoStatus.capable
         } else {
@@ -1687,6 +1966,7 @@ final class AppModel {
         guard videoJobsRefreshTask == nil else { return }
         videoJobsRefreshTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             videoJobsRefreshTask = nil
             await refreshVideoJobs(initial: false)
         }
@@ -1731,6 +2011,7 @@ final class AppModel {
         guard let done = finished.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         if finished.contains(where: { $0.target == .server }) {
             _ = try? await engine.refresh()
+            guard engine === self.engine else { return }
         }
         reload()
         if let itemID = done.resultItemId {
@@ -1744,9 +2025,12 @@ final class AppModel {
         guard let engine else { return }
         do {
             _ = try await engine.startVideoJob(request: request)
+            guard engine === self.engine else { return }
             await refreshVideoJobs(initial: false)
+            guard engine === self.engine else { return }
             showingVideoJobs = true
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
     }
@@ -1755,9 +2039,11 @@ final class AppModel {
         guard let engine else { return }
         do {
             _ = try await engine.retryVideoJob(id: job.id, target: job.target, fromStage: stage)
+            guard engine === self.engine else { return }
             videoHistory.forget(job.id)
             await refreshVideoJobs(initial: false)
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
     }
@@ -1766,8 +2052,10 @@ final class AppModel {
         guard let engine else { return }
         do {
             _ = try await engine.cancelVideoJob(id: job.id, target: job.target)
+            guard engine === self.engine else { return }
             await refreshVideoJobs(initial: false)
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
     }
@@ -1776,10 +2064,12 @@ final class AppModel {
         guard let engine else { return }
         do {
             try await engine.dismissVideoJob(id: job.id, target: job.target)
+            guard engine === self.engine else { return }
             activeVideoIDs.remove(job.id)
             videoHistory.forget(job.id)
             await refreshVideoJobs(initial: false)
         } catch {
+            guard engine === self.engine else { return }
             report(error)
         }
     }
