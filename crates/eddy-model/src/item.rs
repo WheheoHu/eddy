@@ -137,6 +137,49 @@ pub struct Source {
     pub gallery: bool,
 }
 
+/// The user-visible state. FreshRSS only has a read bit, true for Read alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingState {
+    #[default]
+    Unread,
+    Reading,
+    Read,
+}
+
+impl ReadingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Reading => "reading",
+            Self::Read => "read",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "unread" => Some(Self::Unread),
+            "reading" => Some(Self::Reading),
+            "read" => Some(Self::Read),
+            _ => None,
+        }
+    }
+
+    pub fn from_upstream(read: bool) -> Self {
+        if read { Self::Read } else { Self::Unread }
+    }
+
+    /// A locator can arrive on a later sync page, or point inside an
+    /// already completed article. Keep item progress in its state's range.
+    pub fn progress(self, position: f64) -> f64 {
+        match self {
+            Self::Unread => 0.0,
+            Self::Reading => position.clamp(f64::EPSILON, 1.0_f64.next_down()),
+            Self::Read => 1.0,
+        }
+    }
+}
+
 /// Snapshot of an item's metadata. Mutable reading state lives in its own
 /// fields and is changed through operations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +194,8 @@ pub struct Item {
     pub author: Option<String>,
     pub published_at: i64,
     pub added_at: i64,
+    #[serde(default)] // Historical Item/create ops predate protocol 5.
+    pub reading_state: ReadingState,
     pub read: bool,
     pub starred: bool,
     pub series_id: Option<String>,

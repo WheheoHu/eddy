@@ -80,6 +80,7 @@ impl Inner {
             .items(&ItemQuery {
                 filter: ItemFilter::Saved,
                 unread_only: false,
+                reading_state: None,
                 keep: Vec::new(),
                 limit: 100_000,
                 offset: 0,
@@ -242,6 +243,7 @@ impl Engine {
         let rows = inner.store.items(&ItemQuery {
             filter: inner.gallery_filter(scope)?,
             unread_only,
+            reading_state: None,
             keep: Vec::new(),
             limit,
             offset,
@@ -269,6 +271,7 @@ impl Engine {
         Ok(inner.store.count_items(&ItemQuery {
             filter: inner.gallery_filter(scope)?,
             unread_only,
+            reading_state: None,
             keep: Vec::new(),
             limit: 0,
             offset: 0,

@@ -478,8 +478,8 @@ async fn switching_to_a_new_server_compacts_history_and_skips_plain_freshrss_bod
         .unwrap();
 
     // Right after pairing (before syncing), verify the pending queue stayed compact:
-    // - 15 progress updates collapsed into 1 op
-    // - The 2 plain FreshRSS items' 8 remote body ops (4 each) are NOT queued for re-upload
+    // - 15 progress updates collapsed into a locator and one state op
+    // - Only the completed plain FreshRSS article can skip its body
     // - Total pending is far smaller than raw history + all 3 feed bodies
     let pending_before = a.status().unwrap().pending_uploads;
     assert!(
@@ -501,6 +501,8 @@ async fn switching_to_a_new_server_compacts_history_and_skips_plain_freshrss_bod
     assert_eq!(b.items(&ItemQuery::default()).unwrap().len(), 4);
     let b_new = find(&b, "New post");
     assert!(b_new.item.read && b_new.item.finished);
+    assert_eq!(b_new.item.progress, 1.0);
+    assert_eq!(b_new.item.reading_state, eddy_core::ReadingState::Read);
     assert!(find(&b, "Old post").item.starred);
     assert!(!find(&b, "Unread elsewhere").item.read);
     let b_note = find(&b, "Switch note");
@@ -677,4 +679,106 @@ async fn stale_doc_schema_epub_upgrades_from_server_and_falls_back_offline() {
         matches!(err, eddy_core::EngineError::UpgradeRequired(_)),
         "expected UpgradeRequired for unreadable future schema, got {err:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_survives_freshrss_refresh_and_bulk_marks_until_completion() {
+    use eddy_core::ReadingState::{Read, Reading, Unread};
+
+    let (fresh, upstream) = stateful_freshrss().await;
+    let root = tempfile::tempdir().unwrap();
+    let a = client(&root.path().join("a"));
+    a.configure_freshrss(&fresh.uri(), "me", "pw")
+        .await
+        .unwrap();
+    a.refresh().await.unwrap();
+    let post = find(&a, "New post").item;
+    let id = &post.id;
+    let block = &a.document(id).await.unwrap().unwrap().document.blocks[0].id;
+    let item = || a.item(id).unwrap().unwrap().item;
+    let filter = ItemFilter::Source(post.source_id.clone().unwrap());
+    let unread = || {
+        a.item_count(&ItemQuery {
+            filter: filter.clone(),
+            unread_only: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    assert_eq!(unread(), 2);
+
+    a.record_progress(id, block, 0, false, false).unwrap();
+    assert_eq!(item().reading_state, Unread);
+    a.record_progress(id, block, 1, false, false).unwrap();
+    a.refresh().await.unwrap();
+    let started = item();
+    assert_eq!(started.reading_state, Reading);
+    assert!(
+        !started.read && !started.finished && started.progress > 0.0 && started.progress < 0.05
+    );
+    assert!(upstream.lock().unwrap().unread.contains(&2));
+    assert_eq!(unread(), 1);
+    assert_eq!(
+        a.sources()
+            .unwrap()
+            .iter()
+            .find(|s| Some(&s.source.id) == post.source_id.as_ref())
+            .unwrap()
+            .unread,
+        1
+    );
+    assert_eq!(
+        a.source_overview()
+            .unwrap()
+            .iter()
+            .find(|s| Some(&s.source_id) == post.source_id.as_ref())
+            .unwrap()
+            .unread,
+        1
+    );
+    assert_eq!(a.unread_feed_count(&filter, i64::MAX).unwrap(), 1);
+    assert_eq!(a.mark_all_read(&filter, i64::MAX).unwrap(), 1);
+    assert_eq!(unread(), 0);
+    assert_eq!(item().reading_state, Reading);
+    assert_eq!(find(&a, "Unread elsewhere").item.progress, 1.0);
+    a.refresh().await.unwrap();
+
+    // FreshRSS itself marks the in-progress item read, then unread.
+    upstream.lock().unwrap().unread.remove(&2);
+    a.refresh().await.unwrap();
+    assert_eq!(item().reading_state, Read);
+    assert_eq!(item().progress, 1.0);
+    assert_eq!(a.resume_point(id).unwrap().unwrap().offset, 1);
+    upstream.lock().unwrap().unread.insert(2);
+    a.refresh().await.unwrap();
+    assert_eq!(item().reading_state, Unread);
+    assert_eq!((item().progress, item().last_read_at), (0.0, None));
+    assert!(a.resume_point(id).unwrap().is_none());
+
+    // Pair and exercise automatic completion and review on another device.
+    let server = TestServer::start(&root.path().join("server")).await;
+    a.connect_server(&server.url, &server.code(), "A")
+        .await
+        .unwrap();
+    let b = client(&root.path().join("b"));
+    b.connect_server(&server.url, &server.code(), "B")
+        .await
+        .unwrap();
+    b.document(id).await.unwrap().unwrap();
+    b.record_progress(id, block, 0, true, false).unwrap();
+    b.refresh().await.unwrap();
+    assert!(eventually(|| !upstream.lock().unwrap().unread.contains(&2)).await);
+    b.record_progress(id, block, 2, false, true).unwrap();
+    b.refresh().await.unwrap();
+    a.refresh().await.unwrap();
+    assert_eq!(item().reading_state, Read);
+    assert!(item().read && item().finished && item().progress == 1.0);
+    assert_eq!(a.resume_point(id).unwrap().unwrap().offset, 2);
+    a.set_read(id, false).await.unwrap();
+    a.refresh().await.unwrap();
+    b.refresh().await.unwrap();
+    assert_eq!(b.item(id).unwrap().unwrap().item.reading_state, Unread);
+    assert!(b.resume_point(id).unwrap().is_none());
+    assert!(eventually(|| upstream.lock().unwrap().unread.contains(&2)).await);
+    server.stop().await;
 }

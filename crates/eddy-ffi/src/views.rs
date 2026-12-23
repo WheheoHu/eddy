@@ -262,6 +262,15 @@ pub enum ItemKindView {
     Chapter,
 }
 
+pub use eddy_model::ReadingState;
+
+#[uniffi::remote(Enum)]
+enum ReadingState {
+    Unread,
+    Reading,
+    Read,
+}
+
 /// How to present an item: the reflowed reader, or a PDF view.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentFormatView {
@@ -289,6 +298,7 @@ pub struct ItemView {
     pub source_id: Option<String>,
     pub source_title: Option<String>,
     pub published_at: i64,
+    pub reading_state: ReadingState,
     pub read: bool,
     pub starred: bool,
     pub progress: f64,
@@ -320,6 +330,7 @@ impl From<ItemRow> for ItemView {
             source_id: i.source_id,
             source_title: r.source_title,
             published_at: i.published_at,
+            reading_state: i.reading_state,
             read: i.read,
             starred: i.starred,
             progress: i.progress,
@@ -380,6 +391,8 @@ impl From<ItemFilterView> for eddy_core::ItemFilter {
 pub struct ItemQueryView {
     pub filter: ItemFilterView,
     pub unread_only: bool,
+    #[uniffi(default = None)]
+    pub reading_state: Option<ReadingState>,
     /// Listed by `unread_only` even when read: the article being read and
     /// the ones read since the list was last reset.
     pub keep: Vec<String>,
@@ -392,6 +405,7 @@ impl From<ItemQueryView> for eddy_core::ItemQuery {
         eddy_core::ItemQuery {
             filter: q.filter.into(),
             unread_only: q.unread_only,
+            reading_state: q.reading_state,
             keep: q.keep,
             limit: q.limit,
             offset: q.offset,

@@ -31,6 +31,7 @@ pub struct ItemDto {
     pub chapter_index: Option<u32>,
     pub published_at: i64,
     pub added_at: i64,
+    pub reading_state: eddy_model::ReadingState,
     pub read: bool,
     pub starred: bool,
     pub finished: bool,
@@ -69,6 +70,7 @@ impl From<&ItemRow> for ItemDto {
             chapter_index: item.chapter_index,
             published_at: item.published_at,
             added_at: item.added_at,
+            reading_state: item.reading_state,
             read: item.read,
             starred: item.starred,
             finished: item.finished,
@@ -213,6 +215,7 @@ pub struct SearchHits {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProgressDto {
+    pub reading_state: eddy_model::ReadingState,
     pub id: String,
     /// 0 to 1.
     pub progress: f64,
@@ -236,6 +239,7 @@ impl ProgressDto {
             _ => r.page.map(|p| p + 1),
         });
         ProgressDto {
+            reading_state: row.item.reading_state,
             id: row.item.id.clone(),
             progress: row.item.progress,
             finished: row.item.finished,

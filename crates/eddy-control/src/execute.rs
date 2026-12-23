@@ -45,12 +45,14 @@ pub async fn execute(engine: &Engine, request: Request, progress: ProgressFn) ->
         Request::ItemsList {
             scope,
             unread,
+            reading_state,
             limit,
             offset,
         } => {
             let query = ItemQuery {
                 filter: filter(engine, &scope)?,
                 unread_only: unread,
+                reading_state,
                 keep: Vec::new(),
                 limit,
                 offset,
@@ -80,11 +82,7 @@ pub async fn execute(engine: &Engine, request: Request, progress: ProgressFn) ->
                 item(engine, id)?;
             }
             match mark {
-                Mark::Opened => {
-                    for id in &ids {
-                        engine.set_read(id, true).await?;
-                    }
-                }
+                Mark::Opened => {}
                 Mark::Read => engine.mark_read(&ids)?,
                 Mark::Unread => engine.mark_unread(&ids)?,
                 Mark::Star | Mark::Unstar => {

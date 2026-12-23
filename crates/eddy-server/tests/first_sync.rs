@@ -112,7 +112,7 @@ async fn pages_say_how_much_the_server_has_and_travel_compressed() {
         .unwrap();
     let head = server.state.engine.server_cursor().unwrap();
 
-    let token = SyncClient::new(&server.url, None)
+    let paired = SyncClient::new(&server.url, None)
         .unwrap()
         .pair(&PairRequest {
             code: server.code(),
@@ -120,8 +120,9 @@ async fn pages_say_how_much_the_server_has_and_travel_compressed() {
             device_name: "raw".into(),
         })
         .await
-        .unwrap()
-        .token;
+        .unwrap();
+    assert_eq!((paired.info.protocol, paired.info.min_protocol), (5, 5));
+    let token = paired.token;
     let page = SyncClient::new(&server.url, Some(token.clone()))
         .unwrap()
         .pull(0, 10)

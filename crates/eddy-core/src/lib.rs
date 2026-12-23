@@ -48,6 +48,7 @@ pub use eddy_doc::{
 pub use eddy_extract::{ChapterLink, SeriesProposal};
 pub use eddy_fetch::WebRenderer;
 pub use eddy_media::{MediaItem, MediaSet, MediaStatus, MediaType, is_media_url};
+pub use eddy_model::ReadingState;
 pub use eddy_sync::{
     RemoteVideoProbe, RemoteVideoStageStatus, RemoteVideoStatus, RemoteVideoToolchain,
 };

@@ -533,6 +533,7 @@ impl Inner {
             author: None,
             published_at: now,
             added_at: now,
+            reading_state: eddy_model::ReadingState::Unread,
             read: false,
             starred: false,
             series_id: None,
@@ -562,6 +563,7 @@ impl Inner {
         let saved = self.store.items(&ItemQuery {
             filter: ItemFilter::Saved,
             unread_only: false,
+            reading_state: None,
             keep: Vec::new(),
             limit: 10_000,
             offset: 0,

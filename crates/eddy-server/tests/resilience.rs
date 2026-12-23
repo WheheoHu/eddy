@@ -399,7 +399,7 @@ async fn incompatible_versions_are_told_to_update() {
         .unwrap();
     assert_eq!(health.status(), 200);
     // A client from before the protocol header, or an older protocol.
-    for old in [None, Some("1"), Some("2"), Some("3")] {
+    for old in [None, Some("1"), Some("2"), Some("3"), Some("4")] {
         let mut req = http.get(format!("{}/v1/info", server.url));
         if let Some(v) = old {
             req = req.header(PROTOCOL_HEADER, v);

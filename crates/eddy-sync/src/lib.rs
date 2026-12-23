@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 /// too. A peer on 2 still syncs, and goes on listing them.
 ///
 /// 4: device AI providers and coordinated upgrades.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: explicit three-state reading, including reset and completion.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Oldest protocol this build still talks to, as a server (clients below it
 /// get 426) and as a client (servers below it are refused).
-pub const MIN_PROTOCOL: u32 = 4;
+pub const MIN_PROTOCOL: u32 = 5;
 
 /// Request header carrying the client's protocol version.
 pub const PROTOCOL_HEADER: &str = "x-eddy-protocol";

@@ -56,8 +56,12 @@ async fn signing_out_sends_what_is_left_leaves_the_server_and_erases() {
     let device = a.device_id();
     // Something that is not Eddy's sits in the same directory.
     std::fs::write(dir_a.path().join("notes.txt"), "mine").unwrap();
-    // A change made just before leaving, not uploaded yet.
+    // Changes made just before leaving, not uploaded yet.
     a.create_tag("Last minute").unwrap();
+    let id = find(&a, "New post").item.id;
+    let doc = a.document(&id).await.unwrap().unwrap().document;
+    a.record_progress(&id, &doc.blocks[0].id, 2, false, true)
+        .unwrap();
 
     assert_eq!(a.sign_out_and_erase(false).await.unwrap(), SignOut::Erased);
     assert!(erase_is_pending(dir_a.path()));
@@ -67,6 +71,11 @@ async fn signing_out_sends_what_is_left_leaves_the_server_and_erases() {
     // The change reached the server, which no longer knows the device.
     b.refresh().await.unwrap();
     assert!(b.tags().unwrap().iter().any(|t| t.name == "Last minute"));
+    assert_eq!(
+        b.item(&id).unwrap().unwrap().item.reading_state,
+        eddy_core::ReadingState::Reading
+    );
+    assert_eq!(b.resume_point(&id).unwrap().unwrap().offset, 2);
     let devices = server.state.store.devices().unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].name, "B");
@@ -92,6 +101,10 @@ async fn signing_out_sends_what_is_left_leaves_the_server_and_erases() {
         .await
         .unwrap();
     assert!(count(&again) > 0);
+    assert_eq!(
+        again.item(&id).unwrap().unwrap().item.reading_state,
+        eddy_core::ReadingState::Reading
+    );
     assert!(
         again
             .tags()

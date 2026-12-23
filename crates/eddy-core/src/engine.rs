@@ -625,8 +625,13 @@ impl Engine {
         Ok(None)
     }
 
+    /// Manual action only. Renderers report opening through record_progress.
     pub async fn set_read(&self, item_id: &str, read: bool) -> Result<()> {
-        self.set_item_flag(item_id, fields::READ, read).await
+        if read {
+            self.mark_read(&[item_id.to_owned()])
+        } else {
+            self.mark_unread(&[item_id.to_owned()])
+        }
     }
 
     /// How many articles `mark_all_read` with the same arguments would mark.
@@ -640,35 +645,22 @@ impl Engine {
 
     /// Marks read the unread subscription articles a list holds that arrived
     /// by `until` (ms): not the ones that come in while the user decides,
-    /// nor saved pages. Reading progress is left alone. Returns how many.
+    /// nor saved pages or in-progress articles. Returns how many.
     pub fn mark_all_read(&self, filter: &ItemFilter, until: i64) -> Result<u32> {
         let inner = &self.inner;
         let ids = inner.store.unread_feed_ids(&Self::list(filter), until)?;
-        let mut upstream = false;
-        for id in &ids {
-            let pending = inner
-                .store
-                .item(id)?
-                .is_some_and(|r| r.item.upstream_id.is_some());
-            upstream |= pending;
-            inner.record(
-                Entity::Item,
-                id,
-                fields::READ,
-                serde_json::Value::Bool(true),
-                pending,
-            )?;
-        }
-        if upstream {
-            inner.push_in_background();
-        }
-        Ok(ids.len() as u32)
+        self.mark_items(
+            &ids,
+            eddy_model::ReadingState::Read,
+            eddy_store::ReadingGuard::UnreadOnly,
+        )
     }
 
     fn list(filter: &ItemFilter) -> ItemQuery {
         ItemQuery {
             filter: filter.clone(),
             unread_only: true,
+            reading_state: None,
             keep: Vec::new(),
             limit: u32::MAX,
             offset: 0,
@@ -676,29 +668,20 @@ impl Engine {
     }
 
     pub async fn set_starred(&self, item_id: &str, starred: bool) -> Result<()> {
-        self.set_item_flag(item_id, fields::STARRED, starred).await
-    }
-
-    async fn set_item_flag(&self, item_id: &str, field: &str, value: bool) -> Result<()> {
         let row = self
             .inner
             .store
             .item(item_id)?
             .ok_or(EngineError::NotFound)?;
-        let current = if field == fields::READ {
-            row.item.read
-        } else {
-            row.item.starred
-        };
-        if current == value {
+        if row.item.starred == starred {
             return Ok(());
         }
         let upstream_pending = row.item.upstream_id.is_some();
         self.inner.record(
             Entity::Item,
             item_id,
-            field,
-            serde_json::Value::Bool(value),
+            fields::STARRED,
+            serde_json::Value::Bool(starred),
             upstream_pending,
         )?;
         self.inner.push_in_background();
@@ -763,7 +746,7 @@ impl Inner {
             Err(e @ EngineError::Unauthorized) => Some(SyncBlock::Revoked {
                 message: e.to_string(),
             }),
-            // Protocol 4 uses the same HTTP 426 for the administrative hold
+            // The server uses the same HTTP 426 for the administrative hold
             // and an incompatible protocol. Only the former waits for peers.
             Err(EngineError::UpgradeRequired(message))
                 if message.starts_with("Waiting for all paired devices to upgrade")
@@ -955,8 +938,13 @@ impl Inner {
         if upstream.kind() == "hub" {
             return self.schedule_push();
         }
+        // Synchronous renderer callbacks can arrive outside Tokio. The
+        // durable pending flag will be picked up by the next refresh.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let inner = self.clone();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             if let Err(e) = upstream.push(&inner).await {
                 inner
                     .platform

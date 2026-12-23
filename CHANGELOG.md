@@ -6,9 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Sync protocol 4 requires an updated server and all paired native apps. Open each updated app once to resume syncing. In the server admin page, remove retired devices or identify old browser sessions. Local changes stay queued while you wait. Refresh existing Web and PWA tabs.
+Sync protocol 5 requires an updated server and all paired native apps. Open each updated app once to resume syncing. In the server admin page, remove retired devices or identify old browser sessions. Local changes stay queued while you wait. Refresh existing Web and PWA tabs.
 
 ### Added
+
+- Filter items by Unread, Reading or Read. The CLI supports `eddy items --reading` and `--status unread|reading|read`, and includes `reading_state` in item and progress JSON.
+- Continue Reading includes every in-progress item, even near the beginning or end. Unread counts and Mark All Read exclude items in progress. FreshRSS keeps those items unread until completion.
+- Reaching the end, including a single-page PDF, or marking an item read sets progress to 100%. Revisiting the item keeps it complete and saves your position. Marking it unread clears the position.
 
 - Use a paired server to translate and summarize matching saved articles without configuring a model on every device. Shared requests reuse the same job and completed results. Turning off result sync keeps new server results private until another device requests them.
 - In the web reader, click Translate to start, stop, continue or return to the original. Right-click or hold to choose a layout. Each browser remembers the layout and which articles you translated.

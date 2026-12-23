@@ -1,6 +1,6 @@
 use eddy_model::{
-    ContentFormat, ContentOrigin, ContentVersion, FullTextMode, Item, ItemKind, Locator, Series,
-    Source, SourceKind, now_ms,
+    ContentFormat, ContentOrigin, ContentVersion, FullTextMode, Item, ItemKind, Locator,
+    ReadingState, Series, Source, SourceKind, now_ms,
 };
 use rusqlite::{OptionalExtension, Row, params, params_from_iter, types::Value};
 
@@ -34,7 +34,9 @@ pub enum ItemFilter {
 pub struct ItemQuery {
     pub filter: ItemFilter,
     pub unread_only: bool,
-    /// Listed by `unread_only` even when read: the article being read, and
+    /// Explicit status takes precedence over the legacy unread_only flag.
+    pub reading_state: Option<ReadingState>,
+    /// Retained across state changes: the article being read, and
     /// the ones read since the list was last reset, so rows stay in place.
     /// Continue Reading lists them too, even once they are read to the end.
     pub keep: Vec<String>,
@@ -47,6 +49,7 @@ impl Default for ItemQuery {
         ItemQuery {
             filter: ItemFilter::All,
             unread_only: false,
+            reading_state: None,
             keep: Vec::new(),
             limit: 200,
             offset: 0,
@@ -65,7 +68,7 @@ pub struct ItemRow {
 const ITEM_COLUMNS: &str =
     "i.id, i.source_id, i.account_id, i.upstream_id, i.kind, i.url, i.title, i.author,
     i.published_at, i.added_at, i.read, i.starred, i.series_id, i.chapter_index, i.current_version,
-    i.excerpt, i.lang, i.text_len, i.progress, i.finished, i.last_read_at, s.title, cv.raw_mime, i.chapter_level";
+    i.excerpt, i.lang, i.text_len, i.progress, i.finished, i.last_read_at, s.title, cv.raw_mime, i.chapter_level, i.reading_state";
 
 const ITEM_JOINS: &str = "items i LEFT JOIN sources s ON s.id=i.source_id
     LEFT JOIN content_versions cv ON cv.hash=i.current_version";
@@ -86,6 +89,8 @@ fn item_row(r: &Row) -> rusqlite::Result<ItemRow> {
             author: r.get(7)?,
             published_at: r.get(8)?,
             added_at: r.get(9)?,
+            reading_state: ReadingState::parse(&r.get::<_, String>(24)?)
+                .ok_or(rusqlite::Error::InvalidQuery)?,
             read: r.get(10)?,
             starred: r.get(11)?,
             series_id: r.get(12)?,
@@ -242,7 +247,7 @@ impl Store {
     pub fn source_overview(&self) -> Result<Vec<(String, u32, u32, Option<i64>, Option<i64>)>> {
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT s.id, COUNT(i.id), COALESCE(SUM(CASE WHEN i.read=0 THEN 1 ELSE 0 END),0),
+                "SELECT s.id, COUNT(i.id), COALESCE(SUM(CASE WHEN i.reading_state='unread' THEN 1 ELSE 0 END),0),
                         MAX(i.published_at), MAX(i.last_read_at)
                  FROM sources s LEFT JOIN items i ON i.source_id=s.id AND i.deleted=0 AND i.kind!='chapter'
                  GROUP BY s.id",
@@ -256,7 +261,7 @@ impl Store {
     pub fn unread_counts(&self) -> Result<Vec<(String, u32)>> {
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT source_id, COUNT(*) FROM items WHERE read=0 AND deleted=0 AND kind!='chapter' AND source_id IS NOT NULL GROUP BY source_id",
+                "SELECT source_id, COUNT(*) FROM items WHERE reading_state='unread' AND deleted=0 AND kind!='chapter' AND source_id IS NOT NULL GROUP BY source_id",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -343,7 +348,8 @@ impl Store {
     }
 
     /// Unread subscription articles a query lists that arrived by `until`
-    /// (ms), whatever its limit: what "mark all as read" marks.
+    /// (ms), whatever its limit. Match the sidebar badge and confirmation:
+    /// bulk marking leaves articles in Reading untouched.
     pub fn unread_feed_ids(&self, q: &ItemQuery, until: i64) -> Result<Vec<String>> {
         let Some(Conditions {
             mut clauses,
@@ -353,7 +359,7 @@ impl Store {
         else {
             return Ok(Vec::new());
         };
-        clauses.push("i.kind='feed' AND i.read=0 AND i.added_at<=?".into());
+        clauses.push("i.kind='feed' AND i.reading_state='unread' AND i.added_at<=?".into());
         values.push(Value::Integer(until));
         let sql = format!(
             "SELECT i.id FROM {ITEM_JOINS} WHERE {}",
@@ -384,7 +390,7 @@ fn conditions(q: &ItemQuery) -> Option<Conditions> {
         ItemFilter::Starred => clauses.push("i.starred=1".into()),
         ItemFilter::Saved => clauses.push("i.kind='saved'".into()),
         ItemFilter::ContinueReading => {
-            let started = "i.progress>=0.05 AND i.progress<0.95 AND i.finished=0";
+            let started = "i.reading_state='reading'";
             if q.keep.is_empty() {
                 clauses.push(started.into());
             } else {
@@ -455,12 +461,16 @@ fn conditions(q: &ItemQuery) -> Option<Conditions> {
             );
         }
     }
-    if q.unread_only {
+    if let Some(state) = q
+        .reading_state
+        .or(q.unread_only.then_some(ReadingState::Unread))
+    {
+        values.push(Value::Text(state.as_str().into()));
         if q.keep.is_empty() {
-            clauses.push("i.read=0".into());
+            clauses.push("i.reading_state=?".into());
         } else {
             clauses.push(format!(
-                "(i.read=0 OR i.id IN ({}))",
+                "(i.reading_state=? OR i.id IN ({}))",
                 vec!["?"; q.keep.len()].join(",")
             ));
             values.extend(q.keep.iter().map(|k| Value::Text(k.clone())));
@@ -503,44 +513,25 @@ impl Store {
     /// local change to that field is still waiting to be pushed: a change made
     /// while a refresh was in flight must win over the stale copy.
     pub fn set_state_from_upstream(&self, item_id: &str, field: &str, value: bool) -> Result<bool> {
-        let column = match field {
-            eddy_model::fields::READ => "read",
-            eddy_model::fields::STARRED => "starred",
-            _ => return Ok(false),
-        };
         self.with(|c| {
-            let pending: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ops WHERE entity='item' AND entity_id=? AND field=? AND upstream_pending=1)",
-                params![item_id, field],
-                |r| r.get(0),
-            )?;
-            if pending {
+            if !upstream_differs(c, item_id, field, value)? {
                 return Ok(false);
             }
-            let n = c.execute(&format!("UPDATE items SET {column}=? WHERE id=? AND {column}!=?"), params![value, item_id, value])?;
-            Ok(n > 0)
+            if field == eddy_model::fields::STARRED {
+                c.execute(
+                    "UPDATE items SET starred=? WHERE id=?",
+                    params![value, item_id],
+                )?;
+            } else {
+                crate::ops::set_reading_state(c, item_id, ReadingState::from_upstream(value))?;
+            }
+            Ok(true)
         })
     }
 
-    /// Whether upstream state for a field differs from ours with no local
-    /// change waiting to be pushed (servers turn such changes into ops).
+    /// Whether upstream state differs with no local change pending.
     pub fn upstream_state_differs(&self, item_id: &str, field: &str, value: bool) -> Result<bool> {
-        let column = match field {
-            eddy_model::fields::READ => "read",
-            eddy_model::fields::STARRED => "starred",
-            _ => return Ok(false),
-        };
-        self.with(|c| {
-            let differs: bool = c.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND {column}!=?2)
-                     AND NOT EXISTS(SELECT 1 FROM ops WHERE entity='item' AND entity_id=?1 AND field=?3 AND upstream_pending=1)"
-                ),
-                params![item_id, value, field],
-                |r| r.get(0),
-            )?;
-            Ok(differs)
-        })
+        self.with(|c| upstream_differs(c, item_id, field, value))
     }
 
     pub fn set_current_version(
@@ -952,18 +943,43 @@ impl Store {
     }
 }
 
+/// Both legacy READ and protocol 5 reading_state map to the same FreshRSS
+/// flag. An upstream UNREAD matches both unstarted and in-progress items.
+pub(crate) fn upstream_differs(
+    c: &rusqlite::Connection,
+    id: &str,
+    field: &str,
+    value: bool,
+) -> Result<bool> {
+    use eddy_model::fields;
+    let (column, pending) = match field {
+        fields::READ | fields::READING_STATE => ("read", "field IN ('read','reading_state')"),
+        fields::STARRED => ("starred", "field='starred'"),
+        _ => return Ok(false),
+    };
+    Ok(c.prepare_cached(&format!(
+        "SELECT 1 FROM items WHERE id=?1 AND {column}!=?2
+         AND NOT EXISTS(SELECT 1 FROM ops WHERE entity='item' AND entity_id=?1
+                        AND {pending} AND upstream_pending=1)"
+    ))?
+    .exists(params![id, value])?)
+}
+
 pub(crate) fn insert_item(c: &rusqlite::Connection, item: &Item) -> rusqlite::Result<usize> {
+    let state = item.reading_state;
+    let read = state == ReadingState::Read;
+    let last_read = item.last_read_at.filter(|_| state != ReadingState::Unread);
     c.prepare_cached(
         "INSERT OR IGNORE INTO items(id,source_id,account_id,upstream_id,kind,url,title,author,published_at,added_at,
-            read,starred,series_id,chapter_index,current_version,excerpt,lang,text_len,progress,finished,last_read_at,chapter_level)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            read,starred,series_id,chapter_index,current_version,excerpt,lang,text_len,progress,finished,last_read_at,chapter_level,reading_state)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(
         params![
             item.id, item.source_id, item.account_id, item.upstream_id, item.kind.as_str(), item.url, item.title,
-            item.author, item.published_at, item.added_at, item.read, item.starred, item.series_id, item.chapter_index,
-            item.current_version, item.excerpt, item.lang, item.text_len, item.progress, item.finished, item.last_read_at,
-            item.chapter_level
+            item.author, item.published_at, item.added_at, read, item.starred, item.series_id, item.chapter_index,
+            item.current_version, item.excerpt, item.lang, item.text_len, state.progress(item.progress), read, last_read,
+            item.chapter_level, state.as_str()
         ],
     )
 }

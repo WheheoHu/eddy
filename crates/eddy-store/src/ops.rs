@@ -1,4 +1,4 @@
-use eddy_model::{Entity, Hlc, Item, Locator, Op, fields};
+use eddy_model::{Entity, Hlc, Item, Locator, Op, ReadingState, fields};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -35,9 +35,20 @@ pub struct BatchApplied {
     pub cursor: i64,
 }
 
-/// Remote feed-body ops for FreshRSS articles the user has not interacted with:
-/// on a server switch the new server pulls these straight from FreshRSS instead
-/// of having the client re-upload hundreds of thousands of historical entries.
+/// Recheck the assumptions behind a reading change under the write lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingGuard<'a> {
+    Manual,
+    UnreadOnly,
+    FreshRss,
+    Renderer {
+        version: &'a str,
+        state: ReadingState,
+    },
+}
+
+/// On a server switch, skip bodies of completed FreshRSS articles the
+/// server can recover upstream. Retain unread, in-progress and saved content.
 const SKIPPABLE_REMOTE_FEED_BODY: &str = "
     origin = 'remote'
     AND (
@@ -48,7 +59,7 @@ const SKIPPABLE_REMOTE_FEED_BODY: &str = "
             AND NOT (
               i.deleted = 0 AND (
                 i.starred = 1
-                OR (i.progress > 0 AND i.finished = 0)
+                OR i.reading_state IN ('unread','reading')
                 OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
                 OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
                 OR EXISTS (SELECT 1 FROM content_versions cv WHERE cv.item_id = i.id AND cv.origin <> 'feed')
@@ -66,7 +77,7 @@ const SKIPPABLE_REMOTE_FEED_BODY: &str = "
             AND NOT (
               i.deleted = 0 AND (
                 i.starred = 1
-                OR (i.progress > 0 AND i.finished = 0)
+                OR i.reading_state IN ('unread','reading')
                 OR EXISTS (SELECT 1 FROM annotations a WHERE a.item_id = i.id AND a.deleted = 0)
                 OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.state IN ('manual', 'auto'))
                 OR EXISTS (SELECT 1 FROM content_versions cv2 WHERE cv2.item_id = i.id AND cv2.origin <> 'feed')
@@ -89,25 +100,45 @@ impl Store {
         })
     }
 
-    /// Check the version under the same write lock as both operations. A
-    /// version switch must never slip between saving a locator and finishing.
-    pub fn record_local_progress(
+    /// The two fields compact independently, but local writes commit together.
+    pub fn record_local_reading(
         &self,
-        hash: &str,
-        progress: &Op,
-        finish: Option<&Op>,
+        guard: ReadingGuard<'_>,
+        progress: Option<&Op>,
+        state: Option<&Op>,
+        upstream_pending: bool,
     ) -> Result<bool> {
+        let Some(change) = state.or(progress) else {
+            return Ok(false);
+        };
+        let id = &change.entity_id;
         self.with(|c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let id = &progress.entity_id;
-            if !tx.prepare("SELECT 1 FROM items WHERE id=? AND current_version=?")?.exists(params![id,hash])? {
+            let allowed = match guard {
+                ReadingGuard::Manual => true,
+                ReadingGuard::UnreadOnly => tx.prepare_cached(
+                    "SELECT 1 FROM items WHERE id=? AND reading_state='unread'"
+                )?.exists([id])?,
+                ReadingGuard::Renderer { version, state } => tx.prepare_cached(
+                    "SELECT 1 FROM items WHERE id=? AND current_version=? AND reading_state=?"
+                )?.exists(params![id, version, state.as_str()])?,
+                ReadingGuard::FreshRss => crate::items::upstream_differs(
+                    &tx, id, fields::READING_STATE, change.value == "read",
+                )?,
+            };
+            if !allowed {
                 return Ok(false);
             }
-            apply(&tx, progress, OpOrigin::Local, false, None)?;
-            tx.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![format!("local_progress:{id}"), serde_json::to_string(&progress.value)?])?;
-            if let Some(op) = finish {
-                apply(&tx, op, OpOrigin::Local, false, None)?;
+            if let Some(op) = progress {
+                if !apply(&tx, op, OpOrigin::Local, false, None)? {
+                    return Ok(false);
+                }
+                tx.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![format!("local_progress:{id}"), serde_json::to_string(&op.value)?])?;
+            }
+            if let Some(op) = state
+                && !apply(&tx, op, OpOrigin::Local, upstream_pending, None)? {
+                return Ok(false);
             }
             tx.commit()?;
             Ok(true)
@@ -148,7 +179,10 @@ impl Store {
             let mut out = BatchApplied::default();
             for op in ops {
                 let upstream_pending = op.entity == Entity::Item
-                    && (op.field == fields::READ || op.field == fields::STARRED)
+                    && matches!(
+                        op.field.as_str(),
+                        fields::READING_STATE | fields::READ | fields::STARRED
+                    )
                     && tx
                         .prepare_cached(
                             "SELECT 1 FROM items WHERE id=? AND upstream_id IS NOT NULL",
@@ -369,7 +403,7 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "UPDATE ops SET upstream_pending=1
-                 WHERE uploaded=0 AND origin='local' AND entity='item' AND field IN ('read','starred')
+                 WHERE uploaded=0 AND origin='local' AND entity='item' AND field IN ('reading_state','read','starred')
                    AND entity_id IN (SELECT id FROM items WHERE upstream_id IS NOT NULL)
                    AND hlc=(SELECT hlc FROM field_clock f WHERE f.entity=ops.entity
                             AND f.entity_id=ops.entity_id AND f.field=ops.field)",
@@ -507,6 +541,14 @@ fn apply(
     {
         return Ok(false);
     }
+    // An orphaned legacy op may arrive after protocol 5 state. Never
+    // queue its independent read bit for FreshRSS over the new state.
+    if op.entity == Entity::Item
+        && matches!(op.field.as_str(), fields::READ | fields::FINISHED)
+        && has_reading_state(tx, &op.entity_id)?
+    {
+        return Ok(false);
+    }
     // Pull can immediately echo an older upload. Its log entry still
     // advances the clock, but must not replace a newer pending generation.
     let pending_artifact = origin == OpOrigin::Remote
@@ -514,9 +556,6 @@ fn apply(
         && tx
             .prepare_cached("SELECT 1 FROM ai_artifacts WHERE key=? AND sync=1 AND uploaded=0")?
             .exists([&op.entity_id])?;
-    if !pending_artifact {
-        effect(tx, op)?;
-    }
     // Compact in place: only the winning change per (entity, entity_id, field)
     // stays in the log. On the server the new row gets a strictly higher `seq`,
     // so incremental pulls never miss the latest value.
@@ -549,6 +588,10 @@ fn apply(
         op.field,
         op.hlc.to_string()
     ])?;
+    // A rejected effect rolls the log and field clock back with it.
+    if !pending_artifact {
+        effect(tx, op)?;
+    }
     Ok(true)
 }
 
@@ -603,7 +646,8 @@ pub(crate) fn reapply_existing_item_ops(
         if mark_upstream
             && device.is_some()
             && op.entity == Entity::Item
-            && ((op.field == fields::READ && op.value.as_bool() == Some(!item.read))
+            && ((op.field == fields::READING_STATE && (op.value == "read") != item.read)
+                || (op.field == fields::READ && op.value.as_bool() == Some(!item.read))
                 || (op.field == fields::STARRED && op.value.as_bool() == Some(!item.starred)))
         {
             tx.prepare_cached("UPDATE ops SET upstream_pending=1 WHERE op_id=?")?
@@ -624,31 +668,67 @@ fn str_value(v: &Value) -> Result<&str> {
         .ok_or_else(|| StoreError::Invalid("expected string".into()))
 }
 
+fn has_reading_state(tx: &Connection, id: &str) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT 1 FROM field_clock WHERE entity='item' AND entity_id=? AND field='reading_state'",
+    )?
+    .exists([id])
+}
+
+/// Project the winning state and position together. The raw locator lives
+/// separately so marking an item read never loses the review position.
+pub(crate) fn set_reading_state(tx: &Connection, id: &str, state: ReadingState) -> Result<()> {
+    let position: Option<(f64, i64)> = tx
+        .prepare_cached(
+            "SELECT progression, updated_at FROM progress WHERE item_id=?
+                         AND json_extract(locator,'$.position.block_id') IS NOT ''",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let read = state == ReadingState::Read;
+    let progress = state.progress(position.map_or(0.0, |p| p.0));
+    let last_read = position
+        .filter(|_| state != ReadingState::Unread)
+        .map(|p| p.1);
+    tx.prepare_cached(
+        "UPDATE items SET reading_state=?1, read=?2, finished=?2, progress=?3, last_read_at=?4 WHERE id=?5"
+    )?.execute(params![state.as_str(),read,progress,last_read,id])?;
+    Ok(())
+}
+
 fn effect(tx: &Connection, op: &Op) -> Result<()> {
     let id = op.entity_id.as_str();
     let v = &op.value;
     match (op.entity, op.field.as_str()) {
         (Entity::Item, fields::CREATE) => {
-            let item: Item = serde_json::from_value(v.clone())?;
+            let mut item: Item = serde_json::from_value(v.clone())?;
+            // Old CREATE snapshots remain in the compacted log indefinitely.
+            if v.get(fields::READING_STATE).is_none() {
+                item.reading_state = if item.finished || (item.read && item.progress == 0.0) {
+                    ReadingState::Read
+                } else if item.progress > 0.0 {
+                    ReadingState::Reading
+                } else {
+                    ReadingState::Unread
+                };
+            }
             if crate::items::insert_item(tx, &item)? > 0 {
                 reapply_existing_item_ops(tx, &item, false)?;
             }
         }
-        (Entity::Item, fields::READ) => {
-            tx.execute(
-                "UPDATE items SET read=? WHERE id=?",
-                params![bool_value(v)?, id],
-            )?;
+        (Entity::Item, fields::READING_STATE) => {
+            set_reading_state(tx, id, serde_json::from_value(v.clone())?)?;
+        }
+        (Entity::Item, fields::READ | fields::FINISHED) => {
+            // Legacy operations can precede their CREATE during an upgrade.
+            let read = bool_value(v)?;
+            if !has_reading_state(tx, id)? {
+                set_reading_state(tx, id, ReadingState::from_upstream(read))?;
+            }
         }
         (Entity::Item, fields::STARRED) => {
             tx.execute(
                 "UPDATE items SET starred=? WHERE id=?",
-                params![bool_value(v)?, id],
-            )?;
-        }
-        (Entity::Item, fields::FINISHED) => {
-            tx.execute(
-                "UPDATE items SET finished=? WHERE id=?",
                 params![bool_value(v)?, id],
             )?;
         }
@@ -685,12 +765,26 @@ fn effect(tx: &Connection, op: &Op) -> Result<()> {
                    updated_at=excluded.updated_at, device=excluded.device",
                 params![id, serde_json::to_string(&locator)?, locator.progression, op.hlc.wall_ms as i64, op.hlc.node],
             )?;
-            // Never started: no progress and never read.
-            let last_read = (!locator.is_not_started()).then_some(op.hlc.wall_ms as i64);
-            tx.execute(
-                "UPDATE items SET progress=?, last_read_at=? WHERE id=?",
-                params![locator.progression, last_read, id],
-            )?;
+            // The position and the state have independent clocks. In
+            // particular a review scroll must never undo a completed read.
+            // With no state op yet (legacy or split sync page), derive the
+            // initial state from the position unless already complete.
+            let current: Option<String> = tx
+                .prepare_cached("SELECT reading_state FROM items WHERE id=?")?
+                .query_row([id], |r| r.get(0))
+                .optional()?;
+            if let Some(mut state) = current.as_deref().and_then(ReadingState::parse) {
+                if state != ReadingState::Read && !has_reading_state(tx, id)? {
+                    state = if locator.progression >= 1.0 {
+                        ReadingState::Read
+                    } else if locator.progression > 0.0 {
+                        ReadingState::Reading
+                    } else {
+                        ReadingState::Unread
+                    };
+                }
+                set_reading_state(tx, id, state)?;
+            }
         }
         (Entity::Annotation, fields::CREATE) => {
             tx.execute(
