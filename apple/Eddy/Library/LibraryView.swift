@@ -232,7 +232,7 @@ struct LibraryView: View {
 
     private var shelf: some View {
         LeadingColumn(
-            dock: dock, beside: $showSidebar, width: PaneTier.sidebarWidth, gesturesEnabled: !model.overlayVisible,
+            dock: dock, beside: $showSidebar, width: PaneTier.sidebarWidth, gesturesEnabled: !model.overlayVisible && model.mediaRequest == nil,
             onShown: { shown in if !shown, focus == .sidebar { focus = .list } }
         ) {
             SidebarColumn(dock: dock, beside: $showSidebar) {

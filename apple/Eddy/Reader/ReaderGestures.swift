@@ -315,6 +315,9 @@ final class EdgeGestureTracker {
 final class GestureContainer: NSView {
     let content: NSView
     let tracker = EdgeGestureTracker()
+    var gapColor = NSColor.underPageBackgroundColor {
+        didSet { if gapColor != oldValue { needsDisplay = true } }
+    }
     private let indicator = NSHostingView(rootView: EdgeIndicator(gesture: nil))
     private var offset = CGPoint.zero
 
@@ -370,7 +373,7 @@ final class GestureContainer: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.underPageBackgroundColor.setFill()
+        gapColor.setFill()
         dirtyRect.fill()
     }
 

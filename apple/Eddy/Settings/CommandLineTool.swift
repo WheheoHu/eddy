@@ -109,10 +109,10 @@ struct CommandLineSection: View {
             LabeledContent("eddy") { StatusValue(text: status, good: state == .installed) }
             HStack {
                 if let install {
-                    Button(install) { run(CommandLineTool.install, done: String(localized: "Open a new Terminal window and type eddy.")) }
+                    Button(install) { run({ try CommandLineTool.install() }, done: String(localized: "Open a new Terminal window and type eddy.")) }
                 }
                 if removable {
-                    Button("Remove") { run(CommandLineTool.remove, done: "") }
+                    Button("Remove") { run({ try CommandLineTool.remove() }, done: "") }
                 }
                 if !note.isEmpty { Text(note).foregroundStyle(Theme.text2) }
             }
