@@ -33,6 +33,12 @@ import {
   touchReaderEdges,
 } from "../assets/web/layout.mjs";
 import {
+  AI_LANGUAGE_OTHER,
+  AI_LANGUAGE_PRESETS,
+  PAGE_MARGIN_META,
+  PAGE_MARGIN_PRESETS,
+  aiLanguageSelection,
+  aiRuleScopes,
   itemReadingState,
   pdfPosition,
   pdfTextPosition,
@@ -40,10 +46,12 @@ import {
   lightboxSwipe,
   lightboxTransform,
   newArticleCount,
+  normalizePageMargin,
   orderedCollection,
   readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
+  resolveAiLanguage,
 } from "../assets/web/reading.mjs";
 import { renderMathToHtml } from "../assets/web/math.mjs";
 import {
@@ -836,7 +844,7 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
 
 // 10. Offline helpers, queue coalescing, state restore, series follow & offline search
 {
-  assertEq(isNetworkError({httpStatus: 503}), true, "a pending upgrade preserves writes");
+  assertEq(isNetworkError({httpStatus: 503}), true, "a stale tab preserves writes");
   assertEq(translationAction(true, "translation", false), "stop", "stop an active translation");
   assertEq(translationAction(false, "translation", false), "translate", "continue a partial translation");
   assertEq(translationAction(false, "original", true), "translate", "show a cached translation");
@@ -1061,6 +1069,70 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const offline = await import("../assets/web/offline.mjs");
   const { LiveSocket, streamItemTranslation } = await import("../assets/web/api.mjs");
   const { externalUrl } = await import("../assets/web/doc-render.mjs");
+
+  test("page margins specify the narrow and wide padding and readable measure", () => {
+    assert.deepEqual(PAGE_MARGIN_PRESETS, ["compact", "standard", "wide", "extraWide"]);
+    assert.deepEqual(PAGE_MARGIN_META, {
+      compact: { label: "Compact", narrowPadding: 12, wideMinPadding: 20, maxWidth: 900 },
+      standard: { label: "Standard", narrowPadding: 20, wideMinPadding: 28, maxWidth: 760 },
+      wide: { label: "Wide", narrowPadding: 32, wideMinPadding: 40, maxWidth: 660 },
+      extraWide: { label: "Extra Wide", narrowPadding: 44, wideMinPadding: 56, maxWidth: 560 },
+    });
+  });
+
+  test("page margins migrate legacy slider values only if no valid preset exists", () => {
+    for (const preset of PAGE_MARGIN_PRESETS) assert.equal(normalizePageMargin(preset, 540), preset);
+    for (const width of [null, undefined, NaN, Infinity, "880"]) {
+      assert.equal(normalizePageMargin("invalid", width), "standard");
+    }
+    for (const [start, end, expected] of [
+      [540, 609, "extraWide"], [610, 709, "wide"], [710, 829, "standard"], [830, 880, "compact"],
+    ]) {
+      for (let width = start; width <= end; width++) assert.equal(normalizePageMargin(null, width), expected);
+    }
+  });
+
+  test("server languages round-trip presets and custom text without sending the Other marker", () => {
+    assert.equal(AI_LANGUAGE_OTHER, "__other__");
+    assert.deepEqual(AI_LANGUAGE_PRESETS, ["简体中文", "繁體中文", "English", "日本語", "한국어", "Français", "Deutsch", "Español"]);
+    for (const language of AI_LANGUAGE_PRESETS) {
+      assert.deepEqual(aiLanguageSelection(language), { select: language, custom: "" });
+      assert.equal(resolveAiLanguage(language, "ignored"), language);
+    }
+    assert.deepEqual(aiLanguageSelection("  Português "), { select: AI_LANGUAGE_OTHER, custom: "Português" });
+    assert.deepEqual(aiLanguageSelection(""), { select: "简体中文", custom: "" });
+    assert.equal(resolveAiLanguage(AI_LANGUAGE_OTHER, "  Português "), "Português");
+    assert.equal(resolveAiLanguage(AI_LANGUAGE_OTHER, " ", "Deutsch"), "Deutsch");
+    assert.equal(resolveAiLanguage(AI_LANGUAGE_OTHER, ""), "简体中文");
+    assert.equal(resolveAiLanguage(AI_LANGUAGE_OTHER, " __other__ ", AI_LANGUAGE_OTHER), "简体中文");
+  });
+
+  test("rule scopes combine loaded folders and subscriptions and retain missing scopes", () => {
+    const feeds = [{ id: "f/1", title: "Article <1>", folder: "Tech" }, { id: "2", title: "Art", folder: "Art" }];
+    const folders = [{ name: "Tech" }, { name: "Other" }];
+    const scopes = aiRuleScopes(feeds, folders, { type: "all" });
+    assert.deepEqual(scopes.map(choice => choice.scope), [
+      { type: "all" }, { type: "category", name: "Tech" }, { type: "category", name: "Other" },
+      { type: "category", name: "Art" }, { type: "source", id: "f/1" }, { type: "source", id: "2" },
+    ]);
+    for (const scope of [{ type: "source", id: "deleted" }, { type: "category", name: "Saved: \"A\"" }]) {
+      assert.deepEqual(aiRuleScopes([], [], scope)[1].scope, scope);
+    }
+  });
+
+  test("only a stale-tab 503 offers refresh and 426 keeps its incompatibility message", async t => {
+    const { rpc } = await import("../assets/web/api.mjs");
+    const previous = globalThis.window;
+    globalThis.window = new EventTarget();
+    t.after(() => { globalThis.window = previous; });
+    let prompts = 0;
+    window.addEventListener("eddy:stale-tab", () => prompts++);
+    for (const [status, error] of [[426, "Update this client."], [503, "Offline"], [503, "Upgrade pending. Refresh Eddy."]]) {
+      t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status }));
+      await assert.rejects(rpc("feeds"), { httpStatus: status, message: error });
+      assert.equal(prompts, error.startsWith("Upgrade pending") ? 1 : 0);
+    }
+  });
 
   // Minimal IDB double. Transactions serialize, read cloned values, allow
   // callbacks to issue more requests, and publish writes only on commit.
@@ -1358,7 +1430,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, checkInitialProgress, recordProgress, readingMenuItems, markCollectionEntry, refreshUpdatedApp, setRemoteResume, showResumeBanner, dismissResumeBanner };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, saveAiModal, applyPrefs, checkInitialProgress, recordProgress, readingMenuItems, markCollectionEntry, refreshUpdatedApp, setRemoteResume, showResumeBanner, dismissResumeBanner };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
@@ -1382,6 +1454,59 @@ if (typeof process !== "undefined" && process.versions?.node) {
   element("p").dataset.blockId = "p";
   const session = { device_id: "browser", server_id: "server" };
   const { state } = app;
+
+  test("applying a margin updates both padding variables and the article width", t => {
+    const previous = state.prefs.pageMargin;
+    const css = new Map();
+    element("reader-pane").style.setProperty = () => {};
+    element("reader-col").style.setProperty = (key, value) => css.set(key, value);
+    t.after(() => {
+      state.prefs.pageMargin = previous;
+      app.applyPrefs();
+    });
+    for (const name of PAGE_MARGIN_PRESETS) {
+      state.prefs.pageMargin = name;
+      app.applyPrefs();
+      const meta = PAGE_MARGIN_META[name];
+      assert.equal(css.get("--reader-width"), meta.maxWidth + "px");
+      assert.equal(css.get("--reader-pad-narrow"), meta.narrowPadding + "px");
+      assert.equal(css.get("--reader-pad-wide"), meta.wideMinPadding + "px");
+      assert.equal(localStorage.getItem("eddy.web.pageMargin"), name);
+    }
+  });
+
+  test("AI save submits both roles and explicit nullable caps without local-only fields", async t => {
+    const original = state.aiTab;
+    t.after(() => { state.aiTab = original; });
+    const posts = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      posts.push([url, options.method, JSON.parse(options.body)]);
+      return Response.json({ error: "Keep draft open" }, { status: 400 });
+    });
+    state.aiTab = "ai";
+    app.populateAiForm({
+      settings: {
+        target_language: "Norsk", summary_language: "Deutsch",
+        local_translation_enabled: true, local_summary_enabled: false,
+        translation_daily_limit: 0, summary_daily_limit: null, rules: [],
+      },
+      translation_usage_today: 7, summary_usage_today: 5,
+    });
+    assert.equal(element("ai-tr-usage").textContent, "Used today: 7 / 0");
+    assert.equal(element("ai-tr-limit-fields").hidden, false);
+    assert.equal(element("ai-sum-limit-fields").hidden, true);
+    assert.equal(element("ai-sum-limit").value, "100");
+    assert.equal(element("ai-tr-custom").hidden, false);
+    assert.equal(element("ai-sum-custom").hidden, true);
+    element("ai-tr-limit").valueAsNumber = 0;
+    await app.saveAiModal({ preventDefault() {} });
+    assert.deepEqual(posts, [["/api/ai/settings", "POST", {
+      translation_provider: null, target_language: "Norsk", glossary: "", sync_translations: true,
+      summary_provider: null, summary_language: "Deutsch", sync_summaries: true,
+      translation_key: null, summary_key: null, share_translation_key: false,
+      translation_daily_limit: 0, summary_daily_limit: null, rules: [],
+    }]]);
+  });
 
   test("matching AI endpoints never imply sharing keys or concurrency", () => {
     const provider = { protocol: "open_ai", base_url: "https://example.org", model: "model" };
