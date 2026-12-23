@@ -2,8 +2,8 @@ import EddyKit
 import SwiftUI
 
 struct MobileVideoJobs: View {
-    let engine: EddyEngine
-    let status: StatusView?
+    @Environment(MobileModel.self) private var store
+    private var status: StatusView? { store.status }
     let submitted: VideoJobView?
     let newVideo: () -> Void
     let settings: () -> Void
@@ -92,6 +92,7 @@ struct MobileVideoJobs: View {
 
     private func dismiss(_ finished: [VideoJobView]) {
         request.run("Dismissing…", failure: "Couldn’t dismiss this job. Refresh to check its status.") {
+            guard let engine = store.engine else { throw CancellationError() }
             for job in finished {
                 try await engine.dismissVideoJob(id: job.id, target: job.target)
                 loaded = jobs.filter { $0.id != job.id }
@@ -119,6 +120,7 @@ struct MobileVideoJobs: View {
 
     private func refresh() {
         request.run("Loading jobs…", failure: "Couldn’t load video jobs. Check your server connection.") {
+            guard let engine = store.engine else { throw CancellationError() }
             let latest = try await engine.videoJobs().filter { $0.target == .server }
             // The engine falls back to local jobs when the server is unreachable.
             if latest.isEmpty, try !engine.status().serverOnline {
@@ -131,6 +133,7 @@ struct MobileVideoJobs: View {
 
     private func update(_ job: VideoJobView, retry: Bool) {
         request.run(retry ? "Retrying…" : "Canceling…", failure: "Couldn’t update this job. Refresh to check its status.") {
+            guard let engine = store.engine else { throw CancellationError() }
             let result: VideoJobView
             if retry {
                 result = try await engine.retryVideoJob(id: job.id, target: .server, fromStage: .resume)
@@ -143,6 +146,7 @@ struct MobileVideoJobs: View {
 
     private func openBook(_ job: VideoJobView) {
         request.run("Opening book…", failure: "Couldn’t open the book. Try syncing your library.") {
+            guard let engine = store.engine else { throw CancellationError() }
             if let id = job.resultItemId, try engine.item(id: id) != nil {
                 open(id)
             } else if let series = job.resultSeriesId,

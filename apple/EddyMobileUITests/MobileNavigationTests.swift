@@ -1002,23 +1002,59 @@ final class MobileNavigationTests: XCTestCase {
         else if !settings.exists { app.buttons["Sidebar"].firstMatch.tap() }
         XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
         settings.tap()
-        let server = app.buttons["Eddy Server"].firstMatch
+        let server = app.buttons["Servers & Libraries"].firstMatch
         if !server.waitForExistence(timeout: 2) || !server.isHittable { app.swipeUp() }
         server.tap()
-        let erase = app.buttons["Sign Out and Erase Data…"].firstMatch
+        let erase = app.buttons["Sign Out and Erase Library…"].firstMatch
         XCTAssertTrue(erase.waitForExistence(timeout: 5))
         if !erase.isHittable { app.swipeUp() }
         erase.tap()
         let confirm = app.buttons["Sign Out and Erase"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
-        XCTAssertTrue(erase.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        XCTAssertFalse(erase.exists)
+        XCTAssertFalse(app.buttons["Try Again"].exists)
         XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
         XCTAssertFalse(app.buttons["Reader.progress"].firstMatch.exists)
     }
 
-    func testReaderSettingsAndSeparateAIProviders() {
+    func testProfileSwitchFromSettingsAndSidebar() {
+        startOnPhoneDisplay()
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launch()
+        func sidebar() {
+            XCTAssertTrue(app.buttons["Add"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            if app.frame.width < 700 { app.swipeRight() }
+            else if !app.buttons["Settings"].firstMatch.exists { app.buttons["Sidebar"].firstMatch.tap() }
+            XCTAssertTrue(app.buttons["Settings"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        sidebar()
+        app.buttons["Settings"].firstMatch.tap()
+        app.buttons["Servers & Libraries"].firstMatch.tap()
+        app.buttons["Add Server / Library"].firstMatch.tap()
+        sidebar()
+        let menu = app.buttons["Switch Library"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        XCTAssertTrue((menu.value as? String)?.contains("New Library") == true)
+        menu.tap()
+        app.buttons["Default"].firstMatch.tap()
+        sidebar()
+        XCTAssertTrue((menu.value as? String)?.contains("Default") == true)
+        app.buttons["Settings"].firstMatch.tap()
+        app.buttons["Servers & Libraries"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["New Library"].firstMatch.waitForExistence(timeout: 5))
+        capture("W2B-Servers")
+        app.buttons["New Library"].firstMatch.press(forDuration: 0.7)
+        app.buttons["Delete"].firstMatch.tap()
+        app.buttons["Delete Library"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["New Library"].firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Default"].firstMatch.exists)
+    }
+
+    private func launchSettings() -> XCUIApplication {
         startOnPhoneDisplay()
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -1038,33 +1074,138 @@ final class MobileNavigationTests: XCTestCase {
             XCTAssertGreaterThan(settings.frame.midY, app.frame.height * 0.75)
         }
         settings.tap()
-        func open(_ name: String) {
-            let entry = app.buttons[name].firstMatch
-            if !entry.waitForExistence(timeout: 2) || !entry.isHittable { app.swipeUp() }
-            XCTAssertTrue(entry.waitForExistence(timeout: 5))
-            entry.tap()
-            XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
-        }
+        return app
+    }
 
-        func back() {
-            // Duo moves the standard Back item into the vertical bar.
-            let back = app.navigationBars.buttons.firstMatch
-            if back.exists { back.tap() }
-            else {
-                app.buttons["Back"].firstMatch.tap()
-            }
+    private func open(_ name: String, in app: XCUIApplication) {
+        let entry = app.buttons[name].firstMatch
+        if !entry.waitForExistence(timeout: 2) || !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
+    }
+
+    private func back(_ app: XCUIApplication) {
+        // Duo moves the standard Back item into the vertical bar.
+        let back = app.navigationBars.buttons.firstMatch
+        if back.exists { back.tap() }
+        else {
+            app.buttons["Back"].firstMatch.tap()
+        }
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+    }
+
+    func testReaderSettingsAndSeparateAIProviders() {
+        let app = launchSettings()
+        open("Full-Text Rules", in: app)
+        app.buttons["Add Rule"].tap()
+        XCTAssertTrue(app.navigationBars["Add Rule"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
+        back(app)
+        open("Translation", in: app)
+        XCTAssertTrue(app.switches["Enable Local Provider"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["API URL"].exists)
+        capture("W2B-Translation-Off")
+        app.swipeUp()
+        XCTAssertEqual(app.switches["Daily Limit"].firstMatch.value as? String, "0")
+        capture("W2B-Translation-Limit-Off")
+        app.buttons["Add Rule"].tap()
+        let minimum = app.textFields["Rule.minimum"]
+        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
+        XCTAssertEqual(minimum.value as? String, "2000")
+        app.switches["Foreign Only"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+        app.buttons["Rule.save"].tap()
+        XCTAssertTrue(minimum.waitForNonExistence(timeout: 5))
+        back(app)
+        open("Translation", in: app)
+        let rule = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Foreign only'")).firstMatch
+        XCTAssertTrue(rule.waitForExistence(timeout: 5))
+        rule.tap()
+        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["Foreign Only"].firstMatch.value as? String, "1")
+        app.buttons["Cancel"].tap()
+        back(app)
+
+        for role in ["Translation", "Summaries"] {
+            open(role, in: app)
+            let enable = app.switches["Enable Local Provider"].firstMatch
+            if !enable.exists || !enable.isHittable || enable.frame.maxY > app.frame.maxY - 110 { app.swipeUp() }
+            XCTAssertEqual(enable.value as? String, "0")
+            enable.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+            XCTAssertEqual(enable.value as? String, "1")
+            app.swipeUp()
+            XCTAssertTrue(app.textFields["API URL"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.textFields["Model ID"].exists)
+            XCTAssertTrue(app.secureTextFields["API Key"].exists)
+            XCTAssertFalse(app.buttons["Test Provider"].isEnabled)
+            if role == "Translation" { capture("W2B-Translation-On") }
+            let limit = app.switches["Daily Limit"].firstMatch
+            if !limit.exists || !limit.isHittable { app.swipeUp() }
+            limit.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+            app.swipeUp()
+            XCTAssertTrue(app.staticTexts["Used today: 0"].firstMatch.waitForExistence(timeout: 4))
+            app.buttons["Save"].tap()
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         }
+    }
 
+    #if compiler(>=6.4) && targetEnvironment(simulator)
+    func testDuoUnfoldedSettingsAndLanguageMenu() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        let app = launchSettings()
+        hinge.angle = .pi
+        device.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["Servers & Libraries"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        capture("W2B-Unfolded-Settings")
+        open("Translation", in: app)
+        XCTAssertEqual(app.switches["Daily Limit"].firstMatch.value as? String, "0")
+        capture("W2B-Unfolded-Translation")
+        let language = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Translate Into'")).firstMatch
+        XCTAssertTrue(language.waitForExistence(timeout: 5))
+        language.tap()
+        let other = app.buttons["Other…"].firstMatch
+        XCTAssertTrue(other.waitForExistence(timeout: 5))
+        capture("W2B-Languages")
+        for option in ["简体中文", "繁體中文", "English", "日本語", "한국어", "Français", "Deutsch", "Español"] {
+            XCTAssertTrue(app.buttons[option].firstMatch.exists)
+        }
+        other.tap()
+        XCTAssertTrue(app.textFields["Custom language"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Save"].firstMatch.isEnabled)
+    }
+    #endif
+
+    func testAppearanceTypographyAndAccounts() {
+        let app = launchSettings()
+        XCTAssertTrue(app.buttons["Servers & Libraries"].waitForExistence(timeout: 5))
+        capture("W2B-Settings")
+        XCTAssertFalse(app.buttons["Translation Rules"].exists)
         for (page, automatic) in [("App Appearance", "System"), ("Reader Appearance", "Auto")] {
-            open(page)
+            open(page, in: app)
             XCTAssertTrue(app.buttons[automatic].exists)
             XCTAssertTrue(app.buttons["Light"].exists)
             XCTAssertTrue(app.buttons["Dark"].exists)
             XCTAssertEqual(app.buttons["Comfort"].exists, page == "Reader Appearance")
-            back()
+            back(app)
         }
-        open("Typography")
+        open("Typography", in: app)
+        XCTAssertTrue(app.staticTexts["Page Margin"].waitForExistence(timeout: 5))
+        let presets = ["Compact", "Standard", "Wide", "Extra Wide"]
+        let selected = presets.first { app.buttons[$0].firstMatch.isSelected } ?? "Standard"
+        for preset in presets {
+            let button = app.buttons[preset].firstMatch
+            XCTAssertTrue(button.isHittable)
+            button.tap()
+            XCTAssertTrue(button.isSelected)
+        }
+        capture("W2B-Typography")
+        app.buttons[selected].firstMatch.tap()
         XCTAssertTrue(app.sliders["Text size"].waitForExistence(timeout: 5))
         let family = app.buttons["Typography.chinese"]
         XCTAssertTrue(family.isHittable)
@@ -1078,48 +1219,17 @@ final class MobileNavigationTests: XCTestCase {
             app.buttons[original].tap()
             XCTAssertEqual(family.value as? String, original)
         }
-        back()
+        back(app)
 
-        open("Full Text Rules")
-        app.buttons["Add Rule"].tap()
-        XCTAssertTrue(app.navigationBars["Add Rule"].waitForExistence(timeout: 5))
-        app.buttons["Cancel"].tap()
-        back()
-        open("Translation Rules")
-        app.buttons["Add Rule"].tap()
-        let minimum = app.textFields["Rule.minimum"]
-        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
-        XCTAssertEqual(minimum.value as? String, "2000")
-        app.switches["Foreign Only"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
-        app.buttons["Save"].tap()
-        XCTAssertTrue(minimum.waitForNonExistence(timeout: 5))
-        back()
-        open("Translation Rules")
-        let rule = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Foreign only'")).firstMatch
-        XCTAssertTrue(rule.waitForExistence(timeout: 5))
-        rule.tap()
-        XCTAssertTrue(minimum.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.switches["Foreign Only"].firstMatch.value as? String, "1")
-        app.buttons["Cancel"].tap()
-        back()
-
-        for (role, field) in [("Translation", "Translate into"), ("Summaries", "Summarize in")] {
-            open(role)
-            XCTAssertTrue(app.textFields["API URL"].waitForExistence(timeout: 5))
-            XCTAssertTrue(app.textFields["Model ID"].exists)
-            XCTAssertTrue(app.secureTextFields["API key"].exists)
-            XCTAssertTrue(app.staticTexts[field].exists)
-            XCTAssertFalse(app.buttons["Test"].isEnabled)
-            // Saving in Settings pops the provider editor and keeps Settings open.
-            app.buttons["Save"].tap()
-            XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        }
-        open("Eddy Server")
-        XCTAssertTrue(app.secureTextFields["Pairing code"].waitForExistence(timeout: 5))
-        back()
-        open("FreshRSS")
+        open("Servers & Libraries", in: app)
+        XCTAssertTrue(app.secureTextFields["Pairing Code"].waitForExistence(timeout: 5))
+        back(app)
+        open("FreshRSS", in: app)
         XCTAssertTrue(app.secureTextFields["API password"].waitForExistence(timeout: 5))
-        back()
+        back(app)
+        app.swipeUp()
+        XCTAssertTrue(app.buttons["Clear Cache"].waitForExistence(timeout: 4))
+        capture("W2B-Storage")
         app.buttons["Close"].tap()
     }
 }

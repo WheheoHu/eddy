@@ -16,17 +16,23 @@ final class MobileFeedIcons {
         images.totalCostLimit = 8 * 1024 * 1024
     }
 
+    func cancelAll() {
+        for task in pending.values { task.cancel() }
+        pending.removeAll()
+        engine = nil
+    }
+
     func cached(_ id: String) -> MobileSiteIcon? {
         images.object(forKey: id as NSString)
     }
 
     func icon(for id: String) async -> MobileSiteIcon? {
-        guard let engine else { return nil }
+        guard engine != nil else { return nil }
         if let image = cached(id) { return image }
         if missing.contains(id) { return nil }
         if let loading = pending[id] { return await loading.value }
-        let loading = Task<MobileSiteIcon?, Never> { [engine] in
-            guard let data = try? await engine.feedIcon(sourceId: id) else { return nil }
+        let loading = Task<MobileSiteIcon?, Never> { [weak engine] in
+            guard !Task.isCancelled, let data = try? await engine?.feedIcon(sourceId: id), !Task.isCancelled else { return nil }
             let bitmap = await MobileImageCache.decode(data.bytes, pixels: 128)
             // Some SVG icons are only readable by UIKit.
             guard let image = bitmap ?? (data.mime == "image/svg+xml" ? UIImage(data: data.bytes) : nil) else { return nil }
@@ -34,6 +40,7 @@ final class MobileFeedIcons {
         }
         pending[id] = loading
         let icon = await loading.value
+        guard engine != nil else { return nil }
         pending[id] = nil
         if let icon {
             let pixels = icon.image.cgImage

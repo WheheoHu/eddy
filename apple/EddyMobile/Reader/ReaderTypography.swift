@@ -81,6 +81,7 @@ struct ReaderTypography: Equatable {
     var tracking: CGFloat = 0
     var paragraphSpacing: CGFloat = 0.8
     var mixedSpacing = true
+    var margin: ReaderPageMargin = .defaultPreset
 
     func font(size: CGFloat, bold: Bool = false) -> UIFont {
         let base = UIFont.systemFont(ofSize: size, weight: bold ? .bold : weight.system)

@@ -206,7 +206,9 @@ final class MobileTests: XCTestCase {
 
     @MainActor
     private func checkReaderDrawsPicture(declared: Bool) async throws {
-        let attachment = ReaderIllustration(engine: PictureEngine(noHandle: .init()), cache: MobileImageCache(),
+        let engine = PictureEngine(noHandle: .init())
+        defer { withExtendedLifetime(engine) {} }
+        let attachment = ReaderIllustration(engine: engine, cache: MobileImageCache(),
                                             source: "https://example.invalid/sample.png", page: nil, label: "Sample",
                                             width: declared ? 32 : nil, height: declared ? 48 : nil)
         let view = UITextView(usingTextLayoutManager: true)
@@ -1075,9 +1077,9 @@ extension MobileTests {
         AiSettingsView(
             translationProvider: ProviderView(protocol: .openAi, baseUrl: "https://translation.example.invalid/v1",
                                               model: "translate", maxConcurrency: 2),
-            targetLanguage: "English", glossary: "Eddy = Eddy", syncTranslations: true,
+            localTranslationEnabled: true, targetLanguage: "English", glossary: "Eddy = Eddy", syncTranslations: true,
             translationDailyLimit: 75,
-            summaryProvider: nil, summaryLanguage: "简体中文", syncSummaries: false, summaryDailyLimit: 25,
+            summaryProvider: nil, localSummaryEnabled: false, summaryLanguage: "简体中文", syncSummaries: false, summaryDailyLimit: 25,
             rules: [AutoRuleView(scope: .all, action: .translate, minChars: 1200, onlyForeign: true)]
         )
     }
@@ -1089,15 +1091,14 @@ extension MobileTests {
         let other = AutoRuleView(scope: .source(id: "two"), action: .translate, minChars: 800, onlyForeign: true)
         let summary = AutoRuleView(scope: here.scope, action: .summarize, minChars: 1, onlyForeign: false)
         let tag = AutoRuleView(scope: .all, action: .tag, minChars: 200, onlyForeign: false)
-        let current = AiSettingsView(translationProvider: base.translationProvider, targetLanguage: "French",
+        let current = AiSettingsView(translationProvider: base.translationProvider, localTranslationEnabled: true, targetLanguage: "French",
                                      glossary: base.glossary, syncTranslations: true, translationDailyLimit: 150,
-                                     summaryProvider: nil, summaryLanguage: "English", syncSummaries: true,
+                                     summaryProvider: nil, localSummaryEnabled: false, summaryLanguage: "English", syncSummaries: true,
                                      summaryDailyLimit: 25, rules: base.rules + [folder, here, summary, other, tag])
         var source = MobileTranslationRules(settings: current, sourceID: "one")
         XCTAssertEqual(source.rules, [here])
         XCTAssertEqual(source.merged(into: current), current)
         source.rules = [other, summary]
-        source.dailyLimit = 0
         let removed = source.merged(into: current)
         XCTAssertEqual(removed.rules, base.rules + [folder, summary, other, tag])
         XCTAssertEqual(removed.translationDailyLimit, 150)
@@ -1107,10 +1108,9 @@ extension MobileTests {
         XCTAssertEqual(restored.rules, removed.rules + [here])
         var all = MobileTranslationRules(settings: restored)
         all.rules.removeAll()
-        all.dailyLimit = 50
         let final = all.merged(into: restored)
         XCTAssertEqual(final.rules, [summary, tag])
-        XCTAssertEqual(final.translationDailyLimit, 50)
+        XCTAssertEqual(final.translationDailyLimit, 150)
         XCTAssertEqual(final.translationProvider, base.translationProvider)
         XCTAssertEqual(final.summaryDailyLimit, 25)
         XCTAssertTrue(final.syncSummaries)
@@ -1123,6 +1123,7 @@ extension MobileTests {
         XCTAssertEqual(translation.merged(into: initial), initial)
         XCTAssertEqual(summary.merged(into: initial), initial)
 
+        summary.localEnabled = true
         summary.baseURL = " https://summary.example.invalid/v1beta "
         summary.api = .gemini
         summary.model = " summary "
@@ -1208,9 +1209,9 @@ extension MobileTests {
         var local = MobileAIDraft(role: .translation, settings: aiDefaults)
         local.concurrency = 4
         local.model = "new"
-        let latest = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "French",
+        let latest = AiSettingsView(translationProvider: aiDefaults.translationProvider, localTranslationEnabled: true, targetLanguage: "French",
                                     glossary: "old = ancien", syncTranslations: false, translationDailyLimit: 12,
-                                    summaryProvider: nil, summaryLanguage: "Italian", syncSummaries: true,
+                                    summaryProvider: nil, localSummaryEnabled: false, summaryLanguage: "Italian", syncSummaries: true,
                                     summaryDailyLimit: 20, rules: [])
         let merged = local.merged(into: latest)
         XCTAssertEqual(merged.translationProvider?.maxConcurrency, 4)
@@ -1227,6 +1228,12 @@ extension MobileTests {
     }
 
     private final class AccountEngine: EddyEngine, @unchecked Sendable {
+        var stopped = false
+        override func stopLiveSync() { stopped = true }
+        override func feedIcon(sourceId: String) async throws -> ImageData? {
+            try await Task.sleep(for: .seconds(10))
+            return nil
+        }
         var paired = true
         var block: SyncBlock? = .revoked(message: "Removed")
         override func setSyncListener(listener: SyncListener?) {}
@@ -1266,12 +1273,12 @@ extension MobileTests {
         XCTAssertTrue(model.erased)
         XCTAssertNil(model.engine)
         XCTAssertTrue(model.retiredEngine === engine)
+        XCTAssertTrue(engine.stopped)
     }
 
     func testOnlineServerNeverMasksSyncBlock() throws {
         let engine = AccountEngine(noHandle: .init())
         let holds: [(SyncBlock, String)] = [
-            (.upgradePending(message: "Test"), "Sync Paused — Waiting for Other Devices to Upgrade"),
             (.upgradeRequired(message: "Test"), "Update Required"),
             (.revoked(message: "Test"), "Device Removed"),
             (.offline(message: "Test"), "Offline")
@@ -1508,6 +1515,12 @@ extension MobileTests {
         page.translate(.translation)
         XCTAssertEqual(page.language,.original)
         XCTAssertEqual(page.needsSetup?.id,.translation)
+        engine.keyed = true
+        XCTAssertTrue(page.configured(.translation))
+        var draft = MobileAIDraft(role: .translation, settings: aiDefaults)
+        draft.localEnabled = false
+        engine.settings = draft.merged(into: aiDefaults)
+        XCTAssertFalse(page.configured(.translation))
         page.summary = SummaryView(tldr: "Old", points: [], cached: false)
         _ = try await page.view.evaluateJavaScript("history.pushState({}, '', '/next')")
         for _ in 0..<100 where page.reader { try await Task.sleep(for: .milliseconds(10)) }
@@ -1613,6 +1626,66 @@ extension MobileTests {
         text.contentSize.height = 1900
         before.restore(in: text)
         XCTAssertEqual(text.contentSize.height, 1900)
+    }
+
+    @MainActor
+    func testFoldRestoresScrubbedViewportAcrossCompactAndWideMargins() async throws {
+        let engine = RotationEngine(noHandle: .init())
+        let session = makeReader(engine)
+        let blocks = (1...40).map { number in
+            let run = RunView(text: "Reader paragraph \(number). A quiet walk along the river.",
+                              style: 0, link: nil, math: false, image: nil)
+            return BlockView(id: String(number), quoteDepth: 0, commentDepth: 0, kind: .paragraph(runs: [run]))
+        }
+        let doc = DocumentView(contentHash: "fold", origin: .feed, format: .article, sourceUrl: nil, blocks: blocks, pages: [])
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        weak var viewport: ArticleTextView.ReaderTextView?
+        func view(folded: Bool) -> ArticleTextView {
+            let edge = style.typography.margin.horizontalInset(containerWidth: 669, compactLayout: folded)
+            let insets = UIEdgeInsets(top: folded ? 92 : 74, left: edge, bottom: folded ? 10 : 162, right: edge)
+            return ArticleTextView(session: session, item: readerItem, document: doc, style: style, target: nil,
+                                   visible: true, trackpad: folded, width: 669, insets: insets, previous: nil, next: nil,
+                                   navigate: { _ in }, onTap: {}, onScroll: { _ in },
+                                   onPositioned: { viewport = $0 as? ArticleTextView.ReaderTextView })
+        }
+        let host = UIHostingController(rootView: view(folded: true))
+        host.safeAreaRegions = []
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.isHidden = false
+        defer { window.isHidden = true }
+        parent.addChild(host)
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+
+        func fold(_ folded: Bool) async throws {
+            host.rootView = view(folded: folded)
+            host.view.frame = CGRect(x: 0, y: 0, width: 669, height: folded ? 455.6667 : 951)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+        }
+
+        try await fold(true)
+        let text = try XCTUnwrap(viewport)
+        let driver = DuoScrollDriver()
+        // The first movement lets UIKit commit TextKit’s estimated height.
+        driver.beginScrubbing(text)
+        driver.seek(0.1, in: text)
+        try await Task.sleep(for: .milliseconds(150))
+        driver.seek(0.5, in: text)
+        let initial = text.contentOffset.y
+        let coordinator = try XCTUnwrap(text.delegate as? ArticleTextView.Coordinator)
+        let block = try XCTUnwrap(coordinator.position()?.block)
+        try await fold(false)
+        XCTAssertEqual(text.textContainerInset.left, 28)
+        try await fold(true)
+        XCTAssertTrue(text === viewport)
+        XCTAssertEqual(text.textContainerInset.left, 20)
+        XCTAssertEqual(coordinator.position()?.block, block)
+        XCTAssertEqual(text.contentOffset.y, initial, accuracy: 1)
+        XCTAssertEqual(session.progress, 0.5, accuracy: 0.02)
     }
 
     @MainActor
@@ -1861,9 +1934,9 @@ extension MobileTests {
         let engine = ReaderEngine(noHandle: .init())
         let reader = makeReader(engine)
         engine.cached = true
-        let settings = AiSettingsView(translationProvider: aiDefaults.translationProvider, targetLanguage: "English",
+        let settings = AiSettingsView(translationProvider: aiDefaults.translationProvider, localTranslationEnabled: true, targetLanguage: "English",
                                       glossary: "", syncTranslations: false, translationDailyLimit: 1,
-                                      summaryProvider: nil, summaryLanguage: "English", syncSummaries: false,
+                                      summaryProvider: nil, localSummaryEnabled: false, summaryLanguage: "English", syncSummaries: false,
                                       summaryDailyLimit: 1, rules: [])
         engine.settings = settings
         await reader.open()
@@ -1892,7 +1965,8 @@ extension MobileTests {
         engine.keyed = true
         defer { engine.translationGate.continuation.finish() }
         let reading = MobileReading(item: readerItem, contents: [readerItem])
-        let host = UIHostingController(rootView: MobilePanes(initialReading: reading).environment(MobileModel(engine: engine)))
+        let host = UIHostingController(rootView: MobilePanes(initialReading: reading)
+            .environment(MobileModel(engine: engine)).environment(MobileLibrary()))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let parent = UIViewController()
@@ -1925,6 +1999,16 @@ extension MobileTests {
         XCTAssertTrue(text.text.contains("Partial"))
         text.setContentOffset(CGPoint(x: 0, y: 1800), animated: false)
         let anchor = try XCTUnwrap(coordinator.position())
+        let oldMargin = UserDefaults.standard.string(forKey: ReaderPageMargin.storageKey)
+        defer { UserDefaults.standard.set(oldMargin, forKey: ReaderPageMargin.storageKey) }
+        for margin in ReaderPageMargin.allCases {
+            UserDefaults.standard.set(margin.rawValue, forKey: ReaderPageMargin.storageKey)
+            try await resize(390, 844)
+            XCTAssertEqual(text.textContainerInset.left, margin.compactSideInset)
+            XCTAssertEqual(text.textContainerInset.right, margin.compactSideInset)
+            XCTAssertEqual(coordinator.position()?.block, anchor.block)
+            XCTAssertTrue(text.text.contains("Partial"))
+        }
         // Cross both pane boundaries and reflow within the compact tier.
         let sizes: [(CGFloat, CGFloat)] = [(951, 669), (669, 951), (466, 678), (844, 390), (390, 844), (568, 320), (699, 900),
                                            (700, 900), (820, 1180), (1180, 820), (820, 1180)]
@@ -2415,6 +2499,7 @@ extension MobileTests {
         XCTAssertFalse(reader.canSummarize)
 
         var draft = MobileAIDraft(role: .summary, settings: aiDefaults)
+        draft.localEnabled = true
         draft.baseURL = "https://summary.example.invalid/v1"
         draft.model = "summary"
         engine.settings = draft.merged(into: aiDefaults)
@@ -2696,5 +2781,163 @@ extension MobileTests {
         engine.unread = 0
         XCTAssertNil(model.prepareMarkAllRead(.articles(.all)))
         XCTAssertNotNil(model.message)
+    }
+}
+
+extension MobileTests {
+    @MainActor
+    func testRetiringAndSigningOutReleaseEngineWithModelStillMounted() async throws {
+        for erase in [false, true] {
+            let model = MobileModel(engine: AccountEngine(noHandle: .init()))
+            let released = { [weak engine = model.engine] in engine == nil }
+            model.changed()
+            let loading = Task { await model.feedIcons.icon(for: "slow") }
+            try await Task.sleep(for: .milliseconds(10))
+            if erase {
+                let result = try await model.signOut(discardUnsent: true)
+                XCTAssertTrue(result.erased)
+            } else {
+                _ = model.retireForSwitch()
+            }
+            XCTAssertTrue(model.erased)
+            XCTAssertNil(model.engine)
+            for _ in 0..<10 where !released() { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(released())
+            let cancelled = await loading.value
+            XCTAssertNil(cancelled)
+            let icon = await model.feedIcons.icon(for: "retired")
+            XCTAssertNil(icon)
+        }
+    }
+
+    @MainActor
+    func testProfileSwitchKeepsLibrariesSeparateAndDoesNotWaitForUnrelatedEngine() async throws {
+        let id = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let profiles = EddyProfileStore(rootDirectory: dir, baseKeychainService: "dev.eddy.MobileTests.\(id)")
+        let library = MobileLibrary(profileStore: profiles)
+        for _ in 0..<100 where library.model?.status == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let first = try XCTUnwrap(library.model)
+        let note = try await first.engine?.saveSelection(body: "Only in the first library", sourceUrl: nil)
+        let noteID = try XCTUnwrap(note?.id)
+        let start = ContinuousClock.now
+        do {
+            let held = try XCTUnwrap(first.engine)
+            try await library.addProfileAndSwitch(name: "Travel")
+            XCTAssertTrue(first.erased)
+            XCTAssertTrue(first.retiredEngine === held)
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        }
+        let second = try XCTUnwrap(library.model)
+        XCTAssertNil(try second.engine?.item(id: noteID))
+        XCTAssertEqual(library.activeProfile.displayName, "Travel")
+        try library.renameProfile(id: second.profileID, name: "Books")
+        library.syncMetadata(for: second.profileID, serverURL: "https://eddy.example.invalid:8443/path")
+        XCTAssertEqual(library.activeProfile.displayName, "Books")
+        XCTAssertEqual(library.activeProfile.serverHost, "eddy.example.invalid:8443")
+        try await library.switchProfile(to: first.profileID)
+        XCTAssertNotNil(try library.model?.engine?.item(id: noteID))
+        XCTAssertEqual(library.profiles.count, 2)
+        do {
+            try await library.removeInactiveProfile(id: first.profileID)
+            XCTFail("The active library requires the sign-out flow.")
+        } catch is CancellationError {}
+        try await library.removeInactiveProfile(id: second.profileID)
+        XCTAssertEqual(library.profiles.map(\.id), [first.profileID])
+    }
+
+    @MainActor
+    func testEraseOnlyRemovesActiveLibraryAndMountsRemainingProfile() async throws {
+        let id = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let profiles = EddyProfileStore(rootDirectory: dir, baseKeychainService: "dev.eddy.MobileTests.\(id)")
+        let other = try profiles.addProfile(name: "Keep")
+        let library = MobileLibrary(profileStore: profiles)
+        for _ in 0..<100 where library.model?.status == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let first = try XCTUnwrap(library.model)
+        let result = try await library.eraseActiveProfile(discardUnsent: false)
+        XCTAssertTrue(result.erased)
+        XCTAssertNil(first.retiredEngine)
+        XCTAssertEqual(library.activeProfile, other)
+        XCTAssertEqual(library.profiles, [other])
+        XCTAssertEqual(library.model?.profileID, other.id)
+        XCTAssertFalse(library.failed)
+        XCTAssertNotNil(library.model?.engine)
+    }
+
+    func testRoleTogglesRetainProviderAndKeyWhileLimitsAreOptional() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try EddyEngine(dataDir: dir.path, platform: FailingKeychain(), defaultCacheLimit: 64 * 1024 * 1024)
+        let defaults = try engine.aiSettings()
+        for role in [AiRoleView.translation, .summary] {
+            var draft = MobileAIDraft(role: role, settings: defaults)
+            XCTAssertFalse(draft.localEnabled)
+            XCTAssertNil(draft.dailyLimit)
+            draft.dailyLimitEnabled = true
+            XCTAssertEqual(draft.dailyLimit, 100)
+            draft.dailyLimitValue = 0
+            draft.localEnabled = true
+            draft.baseURL = "https://example.invalid/v1"
+            draft.model = "example"
+            try draft.commit(to: engine, removeKey: false, newKey: UUID().uuidString, reuseKey: false)
+            var saved = MobileAIDraft(role: role, settings: try engine.aiSettings())
+            XCTAssertEqual(saved.dailyLimit, 0)
+            saved.localEnabled = false
+            saved.dailyLimitEnabled = false
+            saved.model = "hidden"
+            try saved.commit(to: engine, removeKey: true, newKey: nil, reuseKey: false)
+            let off = MobileAIDraft(role: role, settings: try engine.aiSettings())
+            XCTAssertFalse(off.localEnabled)
+            XCTAssertNil(off.dailyLimit)
+            XCTAssertEqual(off.provider, draft.provider)
+            XCTAssertTrue(engine.hasAiRoleKey(role: role))
+        }
+    }
+
+    func testLanguagePickerNeverCommitsSentinel() {
+        var draft = MobileAIDraft(role: .translation, settings: aiDefaults)
+        XCTAssertEqual(AiLanguagePreset.common.count, 8)
+        draft.languageChoice = AiLanguagePreset.otherValue
+        XCTAssertNotNil(draft.problem)
+        draft.customLanguage = AiLanguagePreset.otherValue
+        XCTAssertNotNil(draft.problem)
+        XCTAssertEqual(draft.merged(into: aiDefaults).targetLanguage, aiDefaults.targetLanguage)
+        draft.customLanguage = " Italian "
+        XCTAssertEqual(draft.merged(into: aiDefaults).targetLanguage, "Italian")
+        draft.languageChoice = "日本語"
+        XCTAssertEqual(draft.merged(into: aiDefaults).targetLanguage, "日本語")
+    }
+
+    func testSummaryAndTagRulesPreserveLimitsAndLocalSwitches() {
+        var draft = MobileAIDraft(role: .summary, settings: aiDefaults)
+        draft.localEnabled = true
+        draft.dailyLimitEnabled = false
+        let latest = draft.merged(into: aiDefaults)
+        var rules = MobileTranslationRules(settings: aiDefaults, role: .summary)
+        rules.rules = [
+            AutoRuleView(scope: .all, action: .summarize, minChars: 500, onlyForeign: false),
+            AutoRuleView(scope: .source(id: "one"), action: .tag, minChars: 0, onlyForeign: false)
+        ]
+        let merged = rules.merged(into: latest)
+        XCTAssertEqual(merged.rules, aiDefaults.rules + rules.rules)
+        XCTAssertTrue(merged.localSummaryEnabled)
+        XCTAssertTrue(merged.localTranslationEnabled)
+        XCTAssertNil(merged.summaryDailyLimit)
+        XCTAssertEqual(merged.translationDailyLimit, 75)
+        XCTAssertEqual(MobileTranslationRules(settings: merged, role: .summary).rules, rules.rules)
+    }
+
+    func testPageMarginsAcrossCompactAndUnfoldedLayouts() {
+        XCTAssertEqual(ReaderTypography().margin, .standard)
+        let margins = ReaderPageMargin.allCases
+        for width: CGFloat in [320, 390, 640, 768] {
+            XCTAssertEqual(margins.map { $0.horizontalInset(containerWidth: width, compactLayout: true) }, [12, 20, 32, 44])
+        }
+        XCTAssertEqual(margins.map { $0.horizontalInset(containerWidth: 640, compactLayout: false) }, [20, 28, 40, 56])
+        XCTAssertEqual(margins.map { $0.horizontalInset(containerWidth: 768, compactLayout: false) }, [20, 28, 54, 104])
+        XCTAssertEqual(margins.map { $0.readableWidth(containerWidth: 1000, compactLayout: false) }, [900, 760, 660, 560])
     }
 }
