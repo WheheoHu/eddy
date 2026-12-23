@@ -259,6 +259,9 @@ struct CommandPalette: View {
     /// Commands on the article list on screen.
     private var listItems: [PaletteItem] {
         var out: [PaletteItem] = [
+            PaletteItem(id: "videoJobs", group: .list, title: String(localized: "Video2Book Jobs…"), icon: "film.stack") {
+                model.showingVideoHistory = true
+            },
             PaletteItem(id: "newVideoBook", group: .list, title: String(localized: "Convert Video to Book…"), subtitle: "⇧⌘L", icon: "film.stack") {
                 model.requestVideoConvert()
             },
@@ -452,25 +455,26 @@ struct CommandPalette: View {
     /// its text, and a second Return would not submit.
     private func installKeys() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated {
-                if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
+            let handled = MainActor.assumeIsolated {
+                if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return false }
                 switch event.keyCode {
                 case 125:
                     move(1)
-                    return nil
+                    return true
                 case 126:
                     move(-1)
-                    return nil
+                    return true
                 case 36, 76:
                     runHighlighted(visibleItems)
-                    return nil
+                    return true
                 case 53:
                     close()
-                    return nil
+                    return true
                 default:
-                    return event
+                    return false
                 }
             }
+            return handled ? nil : event
         }
     }
 

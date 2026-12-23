@@ -685,6 +685,13 @@ private struct ShortcutsSettings: View {
         Shortcut("Along the shelf", ["←"], ["→"], ["↑"], ["↓"]),
     ]
 
+    private static let pictures = [
+        Shortcut("Previous or next picture", ["←"], ["→"]),
+        Shortcut("Zoom in or out", ["+"], ["−"]),
+        Shortcut("Fit picture to window", ["0"]),
+        Shortcut("Close the viewer", ["Esc"]),
+    ]
+
     private static let gallery = [
         Shortcut("On to the pictures", ["→"], ["Return"]),
         Shortcut("Among the pictures", ["←"], ["→"], ["↑"], ["↓"]),
@@ -704,6 +711,7 @@ private struct ShortcutsSettings: View {
             section("Three-Pane", Self.threePane)
             section("Reading", Self.reading)
             section("Library", Self.library)
+            section("Image Viewer", Self.pictures)
             Section {
                 rows(Self.gallery)
             } header: {
@@ -1021,7 +1029,7 @@ private struct ReadingSettings: View {
             Section {
                 SettingsChoice("Content appearance", selection: $appearance, options: ReaderAppearance.allCases.map { ($0, String(localized: String.LocalizationValue($0.rawValue))) })
             } footer: {
-                Text("Articles, pages and PDFs can stay light or dark whatever the rest of Eddy uses.").foregroundStyle(.secondary)
+                Text("Follow the app or keep content light or dark. Comfort uses warm paper for articles and dims it when Eddy is dark.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Open links in Eddy", isOn: $openLinksInApp)

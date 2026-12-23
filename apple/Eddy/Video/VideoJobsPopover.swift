@@ -1,18 +1,16 @@
 import EddyKit
 import SwiftUI
 
-/// Title bar button & popover showing active, failed, and recently completed Video-to-Book jobs.
-/// Installed inside `ModeSwitchInstaller`'s `NSTitlebarAccessoryViewController` rather than
-/// SwiftUI's dynamic `ToolbarContent`, avoiding macOS 15 AppKit/SwiftUI `NSToolbar` layout
-/// invalidation loops (`_postWindowNeedsUpdateConstraints` recursion) when job state updates.
+/// Keep the anchor mounted until the popover closes, even if viewing
+/// the jobs clears its last badge.
 struct VideoJobsStatusButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         @Bindable var model = model
-        if !model.videoJobs.isEmpty {
-            let active = model.activeVideoJobsCount
-            let hasFailed = model.videoJobs.contains { $0.status == "failed" }
+        let active = model.activeVideoJobsCount
+        let hasFailed = model.videoJobs.contains { $0.status == "failed" }
+        if active > 0 || hasFailed || model.hasUnseenVideoJobs || model.showingVideoJobs {
             Button {
                 model.showingVideoJobs.toggle()
             } label: {
@@ -25,15 +23,15 @@ struct VideoJobsStatusButton: View {
                             .font(.caption.monospacedDigit().weight(.semibold))
                     } else if hasFailed {
                         Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Theme.warn)
                     } else {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.text2)
                     }
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(.quaternary.opacity(0.5), in: Capsule())
+                .background(Theme.track, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
             }
             .buttonStyle(.plain)
             .help(active > 0 ? "\(active) video conversion(s) in progress" : "Video conversion tasks")
@@ -73,6 +71,9 @@ struct VideoJobsPopover: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    if model.videoJobs.isEmpty {
+                        Text("No video conversions.").foregroundStyle(Theme.text2)
+                    }
                     ForEach(model.videoJobs, id: \.id) { job in
                         VideoJobRow(job: job)
                         if job.id != model.videoJobs.last?.id {
@@ -85,6 +86,7 @@ struct VideoJobsPopover: View {
             .frame(maxHeight: 360)
         }
         .frame(width: 380)
+        .onChange(of: model.videoJobs, initial: true) { model.markVideoJobsViewed() }
         .task {
             while !Task.isCancelled {
                 await model.refreshVideoJobs(initial: false)
@@ -122,7 +124,7 @@ private struct VideoJobRow: View {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: job.target == .server ? "server.rack" : "laptopcomputer")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
                     .padding(.top, 2)
                     .help(job.target == .server ? "Running on Eddy Server" : "Running on This Mac")
 
@@ -149,7 +151,7 @@ private struct VideoJobRow: View {
             } else {
                 Text(phaseText)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
                     .lineLimit(1)
             }
         }
@@ -245,6 +247,7 @@ private struct VideoJobRow: View {
                 if let itemID = job.resultItemId {
                     Button("Open") {
                         model.showingVideoJobs = false
+                        model.showingVideoHistory = false
                         model.reveal(itemID: itemID)
                     }
                     .controlSize(.small)

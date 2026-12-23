@@ -49,7 +49,7 @@ struct LibraryReader: View {
     }
 
     var body: some View {
-        LeadingColumn(dock: dock, beside: $showContents, width: 270, gesturesEnabled: !model.overlayVisible) {
+        LeadingColumn(dock: dock, beside: $showContents, width: 270, gesturesEnabled: !model.overlayVisible && model.mediaRequest == nil) {
             VStack(spacing: 0) {
                 ColumnStrip(leads: true) { home } trailing: { AddMenu() }
                 contents

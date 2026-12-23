@@ -23,28 +23,81 @@ struct ReaderStyle: Equatable {
 }
 
 /// How the reader's content is colored: with the rest of the app, or
-/// always light or dark. Stored in user defaults as `reader.appearance`.
+/// a fixed scheme or warm paper. Stored in user defaults as `reader.appearance`.
 enum ReaderAppearance: String, CaseIterable, Identifiable {
     case app = "Follow App"
     case light = "Light"
     case dark = "Dark"
+    case comfort = "Comfort"
     var id: String { rawValue }
 
     /// The scheme the content uses inside an app showing `app`.
     func scheme(in app: ColorScheme) -> ColorScheme {
         switch self {
         case .app: app
-        case .light: .light
+        case .light, .comfort: .light
         case .dark: .dark
         }
+    }
+
+    func palette(in app: ColorScheme) -> ReaderPalette {
+        guard self == .comfort else { return .standard }
+        return app == .dark ? .dimmedPaper : .paper
     }
 
     /// For the reader's AppKit views; nil inherits the app's.
     var nsAppearance: NSAppearance? {
         switch self {
         case .app: nil
-        case .light: NSAppearance(named: .aqua)
+        case .light, .comfort: NSAppearance(named: .aqua)
         case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// Comfort uses Aqua chrome in either app scheme. The inks are fixed
+/// sRGB colors, including when a formula is rasterized offscreen.
+struct ReaderPalette: Equatable {
+    let page, ink, secondary, muted, accent, codeBackground, keyword, literal, highlight: NSColor
+    var isComfort = true
+
+    var line: NSColor { isComfort ? ink.withAlphaComponent(0.15) : NSColor(Theme.line) }
+    var outline: NSColor { isComfort ? ink.withAlphaComponent(0.25) : NSColor(Theme.outline) }
+    var link: NSColor { isComfort ? accent : .linkColor }
+    var overscroll: NSColor { isComfort ? codeBackground : .underPageBackgroundColor }
+
+    static let standard = Self(
+        page: .textBackgroundColor, ink: .labelColor, secondary: .secondaryLabelColor,
+        muted: NSColor(Theme.text3), accent: .controlAccentColor, codeBackground: NSColor(Theme.list),
+        keyword: .systemPink, literal: .systemRed, highlight: .systemYellow.withAlphaComponent(0.3),
+        isComfort: false
+    )
+    static let paper = Self(
+        page: rgb(0xEFF0D6), ink: rgb(0x623B30), secondary: rgb(0x725348),
+        muted: rgb(0x775D4D), accent: rgb(0x44614C), codeBackground: rgb(0xE5E6CB),
+        keyword: rgb(0x6B446A), literal: rgb(0x804627), highlight: rgb(0xEADDAA)
+    )
+    static let dimmedPaper = Self(
+        page: rgb(0xC8C9AE), ink: rgb(0x3D221B), secondary: rgb(0x52382F),
+        muted: rgb(0x5C463A), accent: rgb(0x2E4A36), codeBackground: rgb(0xBEBFA4),
+        keyword: rgb(0x522E52), literal: rgb(0x693418), highlight: rgb(0xC7BA7E)
+    )
+
+    private static func rgb(_ value: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
+                blue: CGFloat(value & 255) / 255, alpha: 1)
+    }
+
+    func token(_ token: TokenClassView) -> NSColor {
+        guard isComfort else { return CodeColors.color(token) }
+        return switch token {
+        case .keyword: keyword
+        case .string, .number, .constant: literal
+        case .comment: muted
+        case .function: accent
+        case .type, .tag: accent.blended(withFraction: 0.45, of: keyword) ?? accent
+        case .variable, .attribute: secondary
+        case .operator, .punctuation: ink
         }
     }
 }
@@ -86,6 +139,7 @@ struct BuiltArticle {
     /// Rendered translations, by segment ID. Their offsets are local to this view.
     var translations: [(id: String, range: NSRange)] = []
     let images: [ImageAttachment]
+    let pictures: [ArticlePicture]
     let tables: [TableAttachment]
     var fallback: [String: String] = [:]
 
@@ -145,10 +199,11 @@ enum ArticleBuilder {
         translations: [String: String],
         mode: ReadingMode,
         style: ReaderStyle,
+        palette: ReaderPalette,
         thread: ThreadViewOptions = ThreadViewOptions(),
         translatedRuns: @escaping (String) -> [RunView] = { [RunView(text: $0, style: 0, link: nil, math: false, image: nil)] }
     ) -> BuiltArticle {
-        var b = Builder(style: style, translations: mode == .original ? [:] : translations, mode: mode, translatedRuns: translatedRuns)
+        var b = Builder(style: style, palette: palette, translations: mode == .original ? [:] : translations, mode: mode, translatedRuns: translatedRuns)
         if let item { b.header(item, translatedTitle: mode == .original ? nil : b.translation("title", original: item.title)) }
         let projection = thread.project(doc.blocks)
         let visible = projection.entries
@@ -183,12 +238,13 @@ enum ArticleBuilder {
                 b.out.addAttributes([.eddyCommentDepth: commentDepth, .eddyCommentNextDepth: nextComment], range: range)
             }
         }
-        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, tables: b.tables, fallback: projection.fallback)
+        return BuiltArticle(text: b.out, blocks: b.ranges, translations: b.translationRanges, images: b.images, pictures: b.pictures, tables: b.tables, fallback: projection.fallback)
     }
 }
 
 private struct Builder {
     let style: ReaderStyle
+    let palette: ReaderPalette
     let translations: [String: String]
     let mode: ReadingMode
     /// A translation as runs: its formulas render like the original's.
@@ -197,10 +253,12 @@ private struct Builder {
     var ranges: [(id: String, range: NSRange)] = []
     var translationRanges: [(id: String, range: NSRange)] = []
     var images: [ImageAttachment] = []
+    var pictures: [ArticlePicture] = []
     var tables: [TableAttachment] = []
 
-    init(style: ReaderStyle, translations: [String: String], mode: ReadingMode, translatedRuns: @escaping (String) -> [RunView]) {
+    init(style: ReaderStyle, palette: ReaderPalette, translations: [String: String], mode: ReadingMode, translatedRuns: @escaping (String) -> [RunView]) {
         self.style = style
+        self.palette = palette
         self.translations = translations
         self.mode = mode
         self.translatedRuns = translatedRuns
@@ -233,8 +291,8 @@ private struct Builder {
         return p
     }
 
-    func base(_ font: NSFont, _ p: NSParagraphStyle, color: NSColor = .labelColor) -> [NSAttributedString.Key: Any] {
-        [.font: font, .paragraphStyle: p, .foregroundColor: color]
+    func base(_ font: NSFont, _ p: NSParagraphStyle, color: NSColor? = nil) -> [NSAttributedString.Key: Any] {
+        [.font: font, .paragraphStyle: p, .foregroundColor: color ?? palette.ink]
     }
 
     // MARK: Header
@@ -242,14 +300,14 @@ private struct Builder {
     mutating func header(_ item: ItemView, translatedTitle: String?) {
         let small = NSFont.systemFont(ofSize: style.fontSize * 0.72, weight: .semibold)
         out.append(NSAttributedString(string: item.sourceName.uppercased() + "\n", attributes: [
-            .font: small, .foregroundColor: NSColor.controlAccentColor, .kern: 0.8,
+            .font: small, .foregroundColor: palette.accent, .kern: 0.8,
             .paragraphStyle: paragraph(spacing: 6),
         ]))
         let title = NSMutableAttributedString(string: item.title + "\n", attributes: base(style.font(size: style.fontSize * 1.9, weight: .bold), paragraph(spacing: 8, lineHeight: 1.1)))
         style.fonts.typeset(title)
         out.append(title)
         if let translatedTitle {
-            let translated = NSMutableAttributedString(string: translatedTitle + "\n", attributes: base(style.font(size: style.fontSize * 1.3, weight: .semibold), paragraph(spacing: 8, lineHeight: 1.15), color: .secondaryLabelColor))
+            let translated = NSMutableAttributedString(string: translatedTitle + "\n", attributes: base(style.font(size: style.fontSize * 1.3, weight: .semibold), paragraph(spacing: 8, lineHeight: 1.15), color: palette.secondary))
             style.fonts.typeset(translated)
             out.append(translated)
         }
@@ -257,7 +315,7 @@ private struct Builder {
         if let author = item.author, !author.isEmpty { meta.append(author) }
         meta.append(item.date.formatted(date: .abbreviated, time: .omitted))
         meta.append("\(item.readingMinutes) min read")
-        out.append(NSAttributedString(string: meta.joined(separator: " · ") + "\n", attributes: base(.systemFont(ofSize: style.fontSize * 0.8), paragraph(spacing: style.fontSize * 1.6), color: .secondaryLabelColor)))
+        out.append(NSAttributedString(string: meta.joined(separator: " · ") + "\n", attributes: base(.systemFont(ofSize: style.fontSize * 0.8), paragraph(spacing: style.fontSize * 1.6), color: palette.secondary)))
     }
 
     // MARK: Blocks
@@ -267,7 +325,7 @@ private struct Builder {
         let small = NSFont.systemFont(ofSize: style.fontSize * 0.72, weight: .semibold)
         out.append(NSAttributedString(string: label + "\n", attributes: [
             .font: small,
-            .foregroundColor: NSColor(Theme.text3),
+            .foregroundColor: palette.muted,
             .kern: 0.9,
             .paragraphStyle: p,
         ]))
@@ -290,13 +348,13 @@ private struct Builder {
             let indent = baseIndent + CGFloat(depth + 1) * 26
             let p = paragraph(spacing: style.fontSize * 0.35, indent: indent, firstIndent: indent - 22, align: bodyAlignment(runs))
             let prefix = marker ? (ordered ? "\(index).\t" : "•\t") : "\t"
-            out.append(NSAttributedString(string: prefix, attributes: base(style.font(), p, color: .secondaryLabelColor)))
+            out.append(NSAttributedString(string: prefix, attributes: base(style.font(), p, color: palette.secondary)))
             textBlock(block.id, runs, font: style.font(), p: p)
         case let .code(language, text, highlights):
             codeBlock(block.id, language: language, text: text, highlights: highlights, indent: baseIndent)
         case let .math(tex):
             let start = out.length
-            let attachment = MathRenderer.attachment(tex, size: style.fontSize * 1.15, display: true)
+            let attachment = MathRenderer.attachment(tex, size: style.fontSize * 1.15, display: true, color: palette.ink, fallback: palette.secondary)
             let s = NSMutableAttributedString(attachment: attachment)
             s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: style.fontSize * 0.9, indent: baseIndent, align: .center)], range: NSRange(location: 0, length: s.length))
             out.append(s)
@@ -304,17 +362,19 @@ private struct Builder {
             ranges.append((block.id, NSRange(location: start, length: 1)))
         case let .image(src, alt, width, height, caption):
             let start = out.length
-            let attachment = ImageAttachment(url: src, alt: alt, width: width.map { CGFloat($0) }, height: height.map { CGFloat($0) })
+            let attachment = ImageAttachment(url: src, alt: alt, width: width.map { CGFloat($0) }, height: height.map { CGFloat($0) }, page: pictures.count)
+            let label = caption.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            pictures.append(ArticlePicture(url: src, caption: label.isEmpty ? alt : label))
             images.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
-            s.addAttributes([.paragraphStyle: paragraph(spacingBefore: 4, spacing: caption.isEmpty ? style.fontSize : 6, indent: baseIndent, align: .center)], range: NSRange(location: 0, length: s.length))
+            s.addAttributes([.cursor: NSCursor.pointingHand, .paragraphStyle: paragraph(spacingBefore: 4, spacing: caption.isEmpty ? style.fontSize : 6, indent: baseIndent, align: .center)], range: NSRange(location: 0, length: s.length))
             out.append(s)
             out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(indent: baseIndent, align: .center)]))
             ranges.append((block.id, NSRange(location: start, length: 1)))
             if !caption.isEmpty {
                 let captionFont = style.font(size: style.fontSize * 0.8)
                 let captionStyle = paragraph(spacing: style.fontSize, indent: baseIndent, align: .center)
-                out.append(inline(caption, font: captionFont, color: .secondaryLabelColor, p: captionStyle))
+                out.append(inline(caption, font: captionFont, color: palette.secondary, p: captionStyle))
                 out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: captionStyle]))
                 if let text = translation("\(block.id)#caption", original: caption) {
                     translation(text, for: "\(block.id)#caption", font: captionFont, p: captionStyle)
@@ -324,7 +384,7 @@ private struct Builder {
             let start = out.length
             let displayed = readerRows(rows, id: block.id, translations: translations,
                                        translationOnly: mode == .translation, parse: translatedRuns)
-            let attachment = TableAttachment(rows: displayed, style: style)
+            let attachment = TableAttachment(rows: displayed, style: style, palette: palette, pictures: &pictures)
             tables.append(attachment)
             let s = NSMutableAttributedString(attachment: attachment)
             s.addAttributes([.paragraphStyle: paragraph(spacing: style.fontSize, indent: baseIndent)], range: NSRange(location: 0, length: s.length))
@@ -367,7 +427,7 @@ private struct Builder {
             )
         case .rule:
             let start = out.length
-            out.append(NSAttributedString(string: "⁂\n", attributes: base(style.font(), paragraph(spacingBefore: 6, spacing: style.fontSize, indent: baseIndent, align: .center), color: .tertiaryLabelColor)))
+            out.append(NSAttributedString(string: "⁂\n", attributes: base(style.font(), paragraph(spacingBefore: 6, spacing: style.fontSize, indent: baseIndent, align: .center), color: palette.muted)))
             ranges.append((block.id, NSRange(location: start, length: 1)))
         }
     }
@@ -396,19 +456,19 @@ private struct Builder {
         let badgeFont = NSFont.systemFont(ofSize: style.fontSize * 0.68, weight: .semibold)
 
         line.append(NSAttributedString(string: collapsed ? "▸ " : "▾ ", attributes: [
-            .font: metaFont, .foregroundColor: NSColor(Theme.text3), .paragraphStyle: p, .eddyCommentHeader: mark,
+            .font: metaFont, .foregroundColor: palette.muted, .paragraphStyle: p, .eddyCommentHeader: mark,
         ]))
 
         if let floor, !floor.isEmpty {
             line.append(NSAttributedString(string: floor + "  ", attributes: [
-                .font: metaFont, .foregroundColor: NSColor(Theme.text2), .paragraphStyle: p, .eddyCommentHeader: mark,
+                .font: metaFont, .foregroundColor: palette.secondary, .paragraphStyle: p, .eddyCommentHeader: mark,
             ]))
         }
 
         let displayAuthor = author.isEmpty ? "Anonymous" : author
         line.append(NSAttributedString(string: displayAuthor, attributes: [
             .font: authorFont,
-            .foregroundColor: isOp ? NSColor(Theme.accent) : NSColor(Theme.text1),
+            .foregroundColor: isOp ? palette.accent : palette.ink,
             .paragraphStyle: p,
             .eddyCommentHeader: mark,
         ]))
@@ -417,8 +477,8 @@ private struct Builder {
             line.append(NSAttributedString(string: " ", attributes: [.font: metaFont, .paragraphStyle: p, .eddyCommentHeader: mark]))
             line.append(NSAttributedString(string: " OP ", attributes: [
                 .font: badgeFont,
-                .foregroundColor: NSColor(Theme.accent),
-                .backgroundColor: NSColor(Theme.accent).withAlphaComponent(0.14),
+                .foregroundColor: palette.accent,
+                .backgroundColor: palette.accent.withAlphaComponent(0.14),
                 .paragraphStyle: p,
                 .eddyCommentHeader: mark,
             ]))
@@ -429,7 +489,7 @@ private struct Builder {
         if let score, !score.isEmpty { metaParts.append(score) }
         if !metaParts.isEmpty {
             line.append(NSAttributedString(string: "  ·  " + metaParts.joined(separator: "  ·  "), attributes: [
-                .font: metaFont, .foregroundColor: NSColor(Theme.text2), .paragraphStyle: p, .eddyCommentHeader: mark,
+                .font: metaFont, .foregroundColor: palette.secondary, .paragraphStyle: p, .eddyCommentHeader: mark,
             ]))
         }
 
@@ -438,7 +498,7 @@ private struct Builder {
                 ? "  ·  \(hidden) \(hidden == 1 ? "reply" : "replies") hidden"
                 : "  ·  collapsed"
             line.append(NSAttributedString(string: note, attributes: [
-                .font: metaFont, .foregroundColor: NSColor(Theme.text3), .paragraphStyle: p, .eddyCommentHeader: mark,
+                .font: metaFont, .foregroundColor: palette.muted, .paragraphStyle: p, .eddyCommentHeader: mark,
             ]))
         }
 
@@ -472,9 +532,9 @@ private struct Builder {
         let translated = translation(id, original: runs)
         let start = out.length
         if mode == .translation, let translated {
-            out.append(inline(translatedRuns(translated), font: font, color: .labelColor, p: p))
+            out.append(inline(translatedRuns(translated), font: font, color: palette.ink, p: p))
         } else {
-            out.append(inline(runs, font: font, color: .labelColor, p: p))
+            out.append(inline(runs, font: font, color: palette.ink, p: p))
         }
         let range = NSRange(location: start, length: out.length - start)
         if mode == .translation, translated != nil {
@@ -492,9 +552,9 @@ private struct Builder {
     mutating func translation(_ text: String, for id: String, font: NSFont, p: NSParagraphStyle) {
         guard mode == .bilingual else { return }
         let start = out.length
-        out.append(inline(translatedRuns(text), font: font, color: .secondaryLabelColor, p: p))
+        out.append(inline(translatedRuns(text), font: font, color: palette.secondary, p: p))
         translationRanges.append((id, NSRange(location: start, length: out.length - start)))
-        out.append(NSAttributedString(string: "\n", attributes: base(font, p, color: .secondaryLabelColor)))
+        out.append(NSAttributedString(string: "\n", attributes: base(font, p, color: palette.secondary)))
     }
 
     mutating func codeBlock(_ id: String, language: String?, text: String, highlights: [HighlightView], indent: CGFloat) {
@@ -513,11 +573,11 @@ private struct Builder {
         // One paragraph for the whole block, so its background draws as one.
         let joined = text.replacingOccurrences(of: "\n", with: "\u{2028}")
         let s = NSMutableAttributedString(string: joined, attributes: [
-            .font: style.mono(), .foregroundColor: NSColor.labelColor, .paragraphStyle: p, .eddyCode: mark,
+            .font: style.mono(), .foregroundColor: palette.ink, .paragraphStyle: p, .eddyCode: mark,
         ])
         let length = s.length
         for span in highlights where Int(span.end) <= length && span.start < span.end {
-            s.addAttribute(.foregroundColor, value: CodeColors.color(span.class), range: NSRange(location: Int(span.start), length: Int(span.end - span.start)))
+            s.addAttribute(.foregroundColor, value: palette.token(span.class), range: NSRange(location: Int(span.start), length: Int(span.end - span.start)))
         }
         let start = out.length
         out.append(s)
@@ -540,7 +600,7 @@ private struct Builder {
                 continue
             }
             if run.math {
-                let a = NSMutableAttributedString(attachment: MathRenderer.attachment(run.text, size: font.pointSize, display: false))
+                let a = NSMutableAttributedString(attachment: MathRenderer.attachment(run.text, size: font.pointSize, display: false, color: palette.ink, fallback: palette.secondary))
                 a.addAttributes([.paragraphStyle: p, .font: font], range: NSRange(location: 0, length: a.length))
                 s.append(a)
                 continue
@@ -549,7 +609,7 @@ private struct Builder {
             var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: p, .foregroundColor: color]
             if run.style & 4 != 0 {
                 f = .monospacedSystemFont(ofSize: font.pointSize * 0.88, weight: .regular)
-                attrs[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.25)
+                attrs[.backgroundColor] = palette.codeBackground
             }
             var traits: NSFontDescriptor.SymbolicTraits = []
             if run.style & 1 != 0 { traits.insert(.bold) }
@@ -563,7 +623,7 @@ private struct Builder {
             if run.style & 64 != 0 { attrs[.baselineOffset] = -f.pointSize * 0.15; f = NSFont(descriptor: f.fontDescriptor, size: f.pointSize * 0.7) ?? f }
             if run.style & 8 != 0 { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if run.style & 16 != 0 { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            if run.style & 256 != 0 { attrs[.backgroundColor] = NSColor.systemYellow.withAlphaComponent(0.3) }
+            if run.style & 256 != 0 { attrs[.backgroundColor] = palette.highlight }
             if let link = run.link, let url = URL(string: link) { attrs[.link] = url }
             attrs[.font] = f
             // A line break inside a block stays inside its paragraph: a

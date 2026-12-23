@@ -1,6 +1,10 @@
 import EddyKit
 import SwiftUI
 
+private extension EnvironmentValues {
+    @Entry var readerPalette = ReaderPalette.standard
+}
+
 /// What a swipe to the right leads back to from the reader: something
 /// that comes in over it, following the fingers.
 struct ReaderBack {
@@ -125,6 +129,7 @@ struct ReaderPane: View {
     @State private var summaryRegenerateToken = 0
     @State private var showType = false
     @State private var resumeNote: ResumePointView?
+    @State private var localResumePosition: ScrollTarget?
     @State private var lastPosition: (hash: String, block: String, offset: Int, atEnd: Bool)?
     @State private var cache = ArticleCache()
     /// The item's text has yet to arrive (`ReaderMotion`).
@@ -163,6 +168,7 @@ struct ReaderPane: View {
 
     /// The content's own scheme; the toolbar keeps the app's.
     private var scheme: ColorScheme { appearance.scheme(in: appScheme) }
+    private var palette: ReaderPalette { appearance.palette(in: appScheme) }
 
     private var item: ItemView? { model.item(itemID) }
     private var inGallery: Bool { item.map(model.inGallery) ?? false }
@@ -189,6 +195,8 @@ struct ReaderPane: View {
         // from here is a position again.
         .onChange(of: model.unreadMark) { _, mark in
             guard mark?.items.contains(itemID) == true else { return }
+            resumeNote = nil
+            localResumePosition = nil
             lastPosition = nil
             lastPage = nil
         }
@@ -293,6 +301,11 @@ struct ReaderPane: View {
             }
         }
         .clipped()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: palette.page))
+        .foregroundStyle(Color(nsColor: palette.ink))
+        .tint(Color(nsColor: palette.accent))
+        .environment(\.readerPalette, palette)
         .environment(\.colorScheme, scheme)
         .onGeometryChange(for: CGSize.self) { $0.size } action: {
             paneHeight = $0.height
@@ -311,7 +324,7 @@ struct ReaderPane: View {
                     PDFReaderView(url: pdfURL, target: pageTarget ?? resumePage, onPage: { page, count in
                         lastPage = (page, count)
                         model.recordPage(itemID, page: page, of: count)
-                    }, focused: focused, onFocus: onFocus, onEscape: escape, appearance: appearance.nsAppearance)
+                    }, focused: focused, onFocus: onFocus, onEscape: escape, appearance: appearance.nsAppearance, palette: palette)
                     .accessibilityLabel(Text("PDF: \(item.title)"))
                 } else if loading {
                     LateProgress()
@@ -321,7 +334,7 @@ struct ReaderPane: View {
             } else if showingWeb, let url = item.webURL {
                 WebPageView(
                     url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape,
-                    focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance,
+                    focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance, palette: palette,
                     translator: webTranslator, onLink: openLinksInApp ? openLink : nil,
                     onNavigation: { _ in webMode = .original }
                 )
@@ -345,13 +358,13 @@ struct ReaderPane: View {
                 }
             } else if let document {
                 let threadKey = "\(opOnly)|\(collapsedComments.sorted().joined(separator: ","))"
-                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(translationRevision)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(scheme)|\(codeEdits)|\(threadKey)"
+                let version = "\(document.contentHash)|\(mode.rawValue)|\(translations.count)|\(translationRevision)|\(fontSize)|\(latinFont)|\(cjkFont)|\(cjkLatinSpacing)|\(justify)|\(lineHeight)|\(appearance.rawValue)|\(appScheme)|\(codeEdits)|\(threadKey)"
                 let article = cache.article(version) {
                     // Formulas are images drawn now, in the content's colors.
                     var built: BuiltArticle!
                     scheme.drawingAppearance.performAsCurrentDrawingAppearance {
                         built = ArticleBuilder.build(
-                            doc: document, item: item, translations: translations, mode: mode, style: style,
+                            doc: document, item: item, translations: translations, mode: mode, style: style, palette: palette,
                             thread: ThreadViewOptions(opOnly: opOnly, collapsed: collapsedComments),
                             translatedRuns: { text in model.engine?.translatedRuns(text: text) ?? [RunView(text: text, style: 0, link: nil, math: false, image: nil)] }
                         )
@@ -363,7 +376,7 @@ struct ReaderPane: View {
                     version: version,
                     style: style,
                     scrollTarget: scrollTarget,
-                    loadImage: { [page = item.url] url in await model.image(url, page: page) },
+                    loadImage: { [page = item.url] url, pixels in await model.image(url, page: page, maxPixelSize: pixels) },
                     onPosition: { block, offset, atEnd in
                         // A filter can make even the first reply look like the end of a long thread.
                         let filtered = opOnly || !collapsedComments.isEmpty
@@ -372,6 +385,8 @@ struct ReaderPane: View {
                         model.recordProgress(itemID, hash: document.contentHash, blockID: block, offset: offset, atEnd: atEnd)
                         if translating { model.setTranslationFocus(itemID, blockID: block) }
                     },
+                    onUserScroll: { if resumeNote != nil { resumeNote = nil } },
+                    openPicture: { [pictures = article.pictures] in model.showPictures(pictures, at: $0, in: item) },
                     onBookLink: { url in
                         guard let target = model.item(forLink: url) else { return }
                         if let openItem { openItem(target) } else { model.currentItemID = target }
@@ -384,7 +399,7 @@ struct ReaderPane: View {
                     onLeft: leftLeaves ? escape : nil,
                     focused: focused && !covered,
                     onFocus: onFocus,
-                    appearance: appearance.nsAppearance,
+                    appearance: appearance.nsAppearance, palette: palette,
                     codeLanguages: model.codeLanguages,
                     onCodeLanguage: setCodeLanguage,
                     onSaveSelection: { text in
@@ -403,7 +418,7 @@ struct ReaderPane: View {
                 )
                 .id(itemID)
                 .transition(.push(from: rendererArrival))
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(Color(nsColor: palette.page))
                 .accessibilityLabel(Text("Article: \(item.title)"))
             } else if loading {
                 LateProgress()
@@ -453,7 +468,7 @@ struct ReaderPane: View {
                 },
                 focused: focused && onTop,
                 onFocus: onFocus,
-                appearance: appearance.nsAppearance,
+                appearance: appearance.nsAppearance, palette: palette,
                 translator: page.translator,
                 onLink: openLinksInApp ? openLink : nil,
                 onPage: { url, title in
@@ -577,6 +592,20 @@ struct ReaderPane: View {
     }
 
     @ViewBuilder
+    private var localResumeButton: some View {
+        if let position = localResumePosition {
+            Button("Back to This Mac’s Position") {
+                opOnly = false
+                collapsedComments.removeAll()
+                if rendererID != RendererRegistry.article.id { slide(to: RendererRegistry.article.id) }
+                scrollTarget = position
+                resumeNote = nil
+                localResumePosition = nil
+            }
+        }
+    }
+
+    @ViewBuilder
     private var banners: some View {
         VStack(spacing: 8) {
             if fetchingFullText, rendererID == RendererRegistry.article.id {
@@ -594,15 +623,15 @@ struct ReaderPane: View {
                         .help("Show it in the media viewer (⌘Return)")
                 }
             }
-            if let note = resumeNote, note.fromOtherDevice, let local = note.localBlockId {
+            if let note = resumeNote, note.fromOtherDevice {
                 Banner(icon: "arrow.triangle.2.circlepath", text: "Continued where you left off on another device.") {
-                    Button("Back to This Mac’s Position") {
-                        opOnly = false
-                        collapsedComments.removeAll()
-                        scrollTarget = ScrollTarget(blockID: local, offset: Int(note.localOffset))
-                        resumeNote = nil
-                    }
+                    localResumeButton
                     Button { resumeNote = nil } label: { Image(systemName: "xmark") }
+                }
+                .task(id: note) {
+                    try? await Task.sleep(for: .seconds(6))
+                    guard !Task.isCancelled else { return }
+                    resumeNote = nil
                 }
             }
             if showingWeb, let webTranslator {
@@ -764,8 +793,12 @@ struct ReaderPane: View {
             if let url = item.webURL {
                 openInBrowser(url)
             }
+            if !compact, !showingMedia, localResumePosition != nil {
+                FlatMenu("More", symbol: "ellipsis", help: "Reading position") { localResumeButton }
+            }
             if compact, !showingMedia {
                 FlatMenu("More", symbol: "ellipsis", help: "Translation, summary, text style and more") {
+                    localResumeButton
                     if hasComments, rendererID == RendererRegistry.article.id {
                         threadMenuItems
                         Divider()
@@ -907,13 +940,14 @@ struct ReaderPane: View {
             ReaderFontPicker(title: "Chinese Font", selection: $cjkFont, families: ReaderFonts.cjkFamilies)
             Toggle("Space Chinese and Latin", isOn: $cjkLatinSpacing)
             Toggle("Justify Text", isOn: $justify)
-            Picker("Appearance", selection: $appearance) {
-                ForEach(ReaderAppearance.allCases) { Text($0.rawValue).tag($0) }
+            LabeledContent("Appearance") {
+                SwitchBar(selection: $appearance, options: ReaderAppearance.allCases.map {
+                    .text($0, String(localized: String.LocalizationValue($0.rawValue)))
+                })
             }
-            .pickerStyle(.segmented)
         }
         .padding()
-        .frame(width: 300)
+        .frame(width: 420)
     }
 
     private func load() async {
@@ -936,6 +970,7 @@ struct ReaderPane: View {
         pdfURL = nil
         resumePage = nil
         resumeNote = nil
+        localResumePosition = nil
         lastPosition = nil
         lastPage = nil
         scrollTarget = nil
@@ -957,9 +992,12 @@ struct ReaderPane: View {
         if item?.kind != .feed || hasText || showingMedia { model.markOpened(itemID) }
         if startAtEnd, rendererID == RendererRegistry.article.id, document?.blocks.isEmpty == false {
             scrollTarget = .end
-        } else if let resume = model.resume(itemID), let block = resume.blockId {
-            resumeNote = resume
-            if scrollTarget == nil || scrollTarget?.blockID != block {
+        } else if let resume = model.resume(itemID) {
+            if resume.fromOtherDevice {
+                resumeNote = resume
+                localResumePosition = resume.localBlockId.map { ScrollTarget(blockID: $0, offset: Int(resume.localOffset)) }
+            }
+            if let block = resume.blockId, scrollTarget?.blockID != block {
                 scrollTarget = ScrollTarget(blockID: block, offset: Int(resume.offset))
             }
         }
@@ -1479,6 +1517,7 @@ final class ArticleCache {
 /// The AI summary across the top of the reader, above the text it pushes
 /// down. Summarizes as soon as it opens when nothing is cached.
 struct SummaryPanel: View {
+    @Environment(\.readerPalette) private var palette
     @Environment(AppModel.self) private var model
     /// What is summarized; another one starts over.
     let id: String
@@ -1528,7 +1567,7 @@ struct SummaryPanel: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary)
+        .background(Color(nsColor: palette.codeBackground))
         .onChange(of: model.summaryCacheKey) { old, new in
             guard !livePage || old.language != new.language else { return }
             readCache(clearPage: livePage)
@@ -1559,7 +1598,7 @@ struct SummaryPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             if let errorText, summary != nil {
                 HStack(spacing: 8) {
-                    Text(errorText).foregroundStyle(.secondary)
+                    Text(errorText).foregroundStyle(Color(nsColor: palette.secondary))
                     Button("Try Again") { triggerLoad(force: true) }
                     Button { self.errorText = nil } label: { Image(systemName: "xmark") }
                         .buttonStyle(.borderless)
@@ -1572,7 +1611,7 @@ struct SummaryPanel: View {
                     MathRichText(text: summary.tldr, font: .body.weight(.medium), pointSize: bodySize)
                     ForEach(Array(summary.points.enumerated()), id: \.offset) { _, point in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("•").foregroundStyle(.secondary)
+                            Text("•").foregroundStyle(Color(nsColor: palette.secondary))
                             MathRichText(text: point, font: .body, pointSize: bodySize)
                         }
                     }
@@ -1582,17 +1621,17 @@ struct SummaryPanel: View {
             } else if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Summarizing…").foregroundStyle(.secondary)
+                    Text("Summarizing…").foregroundStyle(Color(nsColor: palette.secondary))
                 }
             } else if let errorText {
                 HStack {
-                    Text(errorText).foregroundStyle(.secondary)
+                    Text(errorText).foregroundStyle(Color(nsColor: palette.secondary))
                     Button("Try Again") { triggerLoad(force: true) }
                 }
             } else if !configured {
                 Text(livePage
                      ? "Set up a local provider and API key in Settings → Summaries to summarize this web page."
-                     : "Add a provider in Settings → Summaries to summarize articles.").foregroundStyle(Theme.text2)
+                     : "Add a provider in Settings → Summaries to summarize articles.").foregroundStyle(Color(nsColor: palette.secondary))
             } else {
                 Button("Summarize") { triggerLoad(force: false) }
             }
@@ -1636,6 +1675,7 @@ struct SummaryPanel: View {
 /// rendered inline with baseline-aligned SwiftMath images and centered display
 /// blocks while keeping surrounding text selectable.
 private struct MathRichText: View {
+    @Environment(\.readerPalette) private var palette
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     let text: String
@@ -1665,12 +1705,12 @@ private struct MathRichText: View {
         var combined = Text(verbatim: "")
         for run in runs {
             if run.math {
-                if let (img, descent) = MathRenderer.image(run.text, size: pointSize, display: false, appearance: appearance) {
+                if let (img, descent) = MathRenderer.image(run.text, size: pointSize, display: false, appearance: appearance, color: palette.ink) {
                     combined = combined + Text(Image(nsImage: img)).baselineOffset(-descent)
                 } else {
                     combined = combined + Text(verbatim: run.text)
                         .font(.system(size: pointSize * 0.88, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(nsColor: palette.secondary))
                 }
             } else {
                 combined = combined + Text(verbatim: run.text)
@@ -1682,7 +1722,7 @@ private struct MathRichText: View {
     @ViewBuilder
     private func displayMath(_ tex: String) -> some View {
         let appearance = colorScheme.drawingAppearance
-        if let (img, _) = MathRenderer.image(tex, size: pointSize * 1.15, display: true, appearance: appearance) {
+        if let (img, _) = MathRenderer.image(tex, size: pointSize * 1.15, display: true, appearance: appearance, color: palette.ink) {
             ScrollView(.horizontal, showsIndicators: false) {
                 Image(nsImage: img)
                     .containerRelativeFrame(.horizontal, alignment: .center) { width, _ in
@@ -1693,7 +1733,7 @@ private struct MathRichText: View {
         } else {
             Text(verbatim: tex)
                 .font(.system(size: pointSize * 0.9, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color(nsColor: palette.secondary))
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 2)
         }
@@ -1701,6 +1741,7 @@ private struct MathRichText: View {
 }
 
 struct Banner<Accessory: View>: View {
+    @Environment(\.readerPalette) private var palette
     let icon: String
     let text: String
     @ViewBuilder var accessory: Accessory
@@ -1716,8 +1757,11 @@ struct Banner<Accessory: View>: View {
         .buttonStyle(.borderless)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+        .background(Color(nsColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: Theme.Radius.panel))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.Radius.panel)
+                .strokeBorder(Color(nsColor: palette.outline), lineWidth: 1)
+        }
         .frame(maxWidth: 560)
     }
 }

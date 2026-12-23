@@ -34,7 +34,7 @@ struct MediaPane: View {
             Color.black
             MediaStage(entry: entry, media: model.media, playback: playback, muted: $muted, insets: EdgeInsets(top: 12, leading: 12, bottom: items.count > 1 ? 96 : 12, trailing: 12))
         }
-        .overlay(alignment: .bottom) { if items.count > 1 { MediaStrip(items: items, page: $playback.page).background(.black.opacity(0.4)) } }
+        .overlay(alignment: .bottom) { if items.count > 1 { MediaStrip(items: items, page: $playback.page, refererPage: item.url).background(.black.opacity(0.4)) } }
         .overlay(alignment: .leading) { if items.count > 1, playback.page > 0 { MediaPageButton(by: -1, turn: turn) } }
         .overlay(alignment: .trailing) { if items.count > 1, playback.page < items.count - 1 { MediaPageButton(by: 1, turn: turn) } }
         .overlay(alignment: .topTrailing) {

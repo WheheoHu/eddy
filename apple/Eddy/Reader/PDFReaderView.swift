@@ -21,6 +21,7 @@ struct PDFReaderView: NSViewRepresentable {
     var onEscape: (() -> Void)?
     /// The area around the pages; nil inherits the app's appearance.
     var appearance: NSAppearance?
+    let palette: ReaderPalette
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -41,6 +42,8 @@ struct PDFReaderView: NSViewRepresentable {
         view.onEscape = onEscape
         view.wantsFocus = focused
         if view.appearance?.name != appearance?.name { view.appearance = appearance }
+        let background = palette.isComfort ? palette.page : NSColor.underPageBackgroundColor
+        if view.backgroundColor != background { view.backgroundColor = background }
         if c.url != url {
             c.url = url
             c.settling = true

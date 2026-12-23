@@ -202,13 +202,22 @@ struct ReaderCommand: Equatable {
     let action: Action
 }
 
-/// Media to show in the full-window viewer from outside the Gallery (the
-/// reader): an item whose link is media, or one video of an article.
+/// A position in a rendered article. Repeated URLs can have distinct captions.
+struct ArticlePicture {
+    let url: String
+    let caption: String
+}
+
+/// Media to show in the full-window viewer from outside the Gallery.
 struct MediaRequest: Identifiable {
     let id = UUID()
     let entry: GalleryEntryView
-    /// A specific article video takes precedence over the item's gallery cache.
-    var selectedVideo: MediaSetView?
+    /// Article media takes precedence over the item's gallery cache.
+    var selection: MediaSetView?
+    var initialPage = 0
+    var refererPage: String?
+    var captions: [String] = []
+    var isArticleAlbum: Bool { !captions.isEmpty }
 }
 
 /// A list of subscription articles, as "Mark All as Read" sees it.
@@ -444,15 +453,24 @@ final class AppModel {
     /// Non-nil when the paired server's document schema differs from this Mac's.
     var serverSchemaMismatch: ServerSchemaMismatch?
     var showingVideoJobs = false
-    private var completedJobIDs: Set<String> = []
+    var showingVideoHistory = false
+    private var videoHistory = VideoJobHistory.load() {
+        didSet { if oldValue != videoHistory { videoHistory.save() } }
+    }
+    private var activeVideoIDs: Set<String> = []
+    private var videoJobsSeeded = false
+    private var videoSeedPending = true
+    private var refreshAfterSeed = false
     private var videoJobsRefreshTask: Task<Void, Never>?
     private var videoJobsGeneration = 0
 
     private var leadImages: [String: String?] = [:]
-    /// Decoded pictures, up to about 768 MB of pixels.
+    /// Shared thumbnails and reader images. Full-size viewer images stay
+    /// with their page, outside this cache.
     private var imageCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.totalCostLimit = 768 << 20
+        cache.totalCostLimit = 256 << 20
+        cache.countLimit = 512
         return cache
     }()
     private var spoolWatcher: SpoolWatcher?
@@ -754,7 +772,7 @@ final class AppModel {
     }
 
     /// The most pixels along an image's longer side that the reader shows.
-    static let readerPixels = 2400
+    nonisolated static let readerPixels = 2400
 
     /// `maxPixelSize` bounds the longer side of the decoded picture; a grid
     /// of thumbnails asks for no more than its tiles show. `page` is the
@@ -763,7 +781,7 @@ final class AppModel {
     func image(_ url: String, page: String? = nil, maxPixelSize: Int = AppModel.readerPixels) async -> NSImage? {
         let key = (maxPixelSize == Self.readerPixels ? url : "\(maxPixelSize):\(url)") as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
-        guard let bytes = await imageData(url, page: page) else { return nil }
+        guard let bytes = await imageData(url, page: page)?.bytes, !Task.isCancelled else { return nil }
         guard let image = await Task.detached(priority: .userInitiated, operation: { Self.decoded(bytes, maxPixelSize: maxPixelSize) }).value else { return nil }
         let pixels = image.representations.first.map { $0.pixelsWide * $0.pixelsHigh } ?? 0
         imageCache.setObject(image, forKey: key, cost: pixels * 4)
@@ -774,10 +792,10 @@ final class AppModel {
 
     /// The picture's bytes from the core. One that can't be had is noted in
     /// the log, by host and reason: the reader shows only an empty frame.
-    private func imageData(_ url: String, page: String?) async -> Data? {
+    private func imageData(_ url: String, page: String?) async -> ImageData? {
         guard let engine else { return nil }
         do {
-            return Data(try await engine.image(url: url, page: page).bytes)
+            return try await engine.image(url: url, page: page)
         } catch {
             let host = URL(string: url)?.host ?? "?"
             Self.imageLog.info("image from \(host, privacy: .public) failed: \(String(describing: error), privacy: .public)")
@@ -857,19 +875,24 @@ final class AppModel {
     /// A picture that is decoded already, without waiting for it: what a
     /// view can show in its very first frame, so that one taking the place
     /// of another with the same picture doesn't blink.
-    func cachedImage(_ url: String, animated: Bool = false) -> NSImage? {
-        imageCache.object(forKey: (animated ? "animated:\(url)" : url) as NSString)
+    func cachedImage(_ url: String) -> NSImage? {
+        imageCache.object(forKey: url as NSString)
     }
 
-    /// An image with all its frames, for the media viewer to animate;
-    /// `image(_:)` gives the first frame of a GIF, at a bounded size.
-    func animatedImage(_ url: String) async -> NSImage? {
-        let key = "animated:\(url)" as NSString
-        if let cached = imageCache.object(forKey: key) { return cached }
-        guard let bytes = await imageData(url, page: nil) else { return nil }
-        guard let image = await Task.detached(priority: .userInitiated, operation: { NSImage(data: bytes) }).value else { return nil }
-        imageCache.setObject(image, forKey: key)
-        return image
+    /// A URL may have no extension (or point to a transcoded image).
+    /// Inspect the response and its frames before flattening to a bitmap.
+    func animatedImage(_ url: String, page: String?) async -> (image: NSImage, animated: Bool)? {
+        guard let data = await imageData(url, page: page), !Task.isCancelled else { return nil }
+        return await Task.detached(priority: .userInitiated) { Self.viewerImage(data) }.value
+    }
+
+    nonisolated static func viewerImage(_ data: ImageData) -> (image: NSImage, animated: Bool)? {
+        let mime = data.mime.lowercased().split(separator: ";").first
+        let source = CGImageSourceCreateWithData(data.bytes as CFData, nil)
+        if mime == "image/gif" || (source.map(CGImageSourceGetCount) ?? 0) > 1 {
+            return NSImage(data: data.bytes).map { ($0, true) }
+        }
+        return decoded(data.bytes, maxPixelSize: 8192).map { ($0, false) }
     }
 
     /// Decodes off the main thread, at no more pixels than asked for:
@@ -1151,7 +1174,7 @@ final class AppModel {
     private func loadHistory() {
         guard let engine, !loadingHistory else { return }
         loadingHistory = true
-        Task {
+        Task { [self] in
             let listener = HistoryProgress { [weak self] added in
                 guard let self, loadingHistory else { return }
                 historyAdded = added
@@ -1472,6 +1495,19 @@ final class AppModel {
         mediaRequest = MediaRequest(entry: GalleryEntryView(item: item, media: nil, thumbnail: nil))
     }
 
+    func showPictures(_ pictures: [ArticlePicture], at index: Int, in item: ItemView) {
+        guard pictures.indices.contains(index) else { return }
+        let images = pictures.map {
+            MediaItemView(kind: .image, src: $0.url, poster: nil, width: nil, height: nil,
+                          duration: nil, hasAudio: false, provider: nil)
+        }
+        mediaRequest = MediaRequest(
+            entry: GalleryEntryView(item: item, media: nil, thumbnail: pictures[index].url),
+            selection: MediaSetView(status: .ready, items: images, thumbnail: pictures[index].url),
+            initialPage: index, refererPage: item.url, captions: pictures.map(\.caption)
+        )
+    }
+
     /// Opens the viewer on one video of an article (an `eddy-media:` link).
     func play(link: URL, in item: ItemView) {
         let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -1482,7 +1518,7 @@ final class AppModel {
         let set = MediaSetView(status: .ready, items: [video], thumbnail: value("poster"))
         mediaRequest = MediaRequest(
             entry: GalleryEntryView(item: item, media: nil, thumbnail: value("poster")),
-            selectedVideo: set
+            selection: set
         )
     }
 
@@ -1657,33 +1693,51 @@ final class AppModel {
         }
     }
 
+    var hasUnseenVideoJobs: Bool { videoHistory.hasUnseen(in: videoJobs) }
+
+    func markVideoJobsViewed() {
+        videoHistory.markSeen(videoJobs)
+    }
+
     func refreshVideoJobs(initial: Bool) async {
         guard let engine else { return }
-        videoJobsGeneration += 1
-        let generation = videoJobsGeneration
-        guard let latest = try? await engine.videoJobs(), generation == videoJobsGeneration else { return }
-        if initial {
-            completedJobIDs = Set(latest.filter { $0.status == "succeeded" }.map(\.id))
-            videoJobs = latest
+        // Activation and listener callbacks must not invalidate the launch
+        // request. Replay one refresh after it, including changes mid-fetch.
+        if !videoJobsSeeded && !initial && videoSeedPending {
+            refreshAfterSeed = true
             return
         }
-        var newlyFinished: VideoJobView?
-        for job in latest where job.status == "succeeded" && !completedJobIDs.contains(job.id) {
-            completedJobIDs.insert(job.id)
-            newlyFinished = job
+        let baseline = videoJobsSeeded ? nil : Int64(Date().timeIntervalSince1970 * 1000)
+        videoSeedPending = !videoJobsSeeded
+        videoJobsGeneration += 1
+        let generation = videoJobsGeneration
+        let result = try? await engine.videoJobs()
+        guard generation == videoJobsGeneration else { return }
+        videoSeedPending = false
+        if refreshAfterSeed {
+            refreshAfterSeed = false
+            scheduleVideoJobsRefresh()
+        }
+        // On failure the next request is still a silent baseline.
+        guard let latest = result else { return }
+        videoJobsSeeded = true
+        for job in latest where job.status == "queued" || job.status == "running" {
+            if activeVideoIDs.insert(job.id).inserted { videoHistory.forget(job.id) }
+        }
+        let finished = videoHistory.acknowledge(latest, active: activeVideoIDs, baseline: baseline)
+        for job in latest where job.status != "queued" && job.status != "running" {
+            activeVideoIDs.remove(job.id)
         }
         videoJobs = latest
-        if let done = newlyFinished {
-            if done.target == .server {
-                _ = try? await engine.refresh()
-                guard generation == videoJobsGeneration else { return }
-            }
-            reload()
-            if let itemID = done.resultItemId {
-                notice = Notice(text: String(localized: "Converted “\(done.title)”"), kind: .saved(itemID: itemID))
-            } else {
-                message = String(localized: "Converted “\(done.title)”")
-            }
+        guard let done = finished.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
+        if finished.contains(where: { $0.target == .server }) {
+            _ = try? await engine.refresh()
+        }
+        reload()
+        if let itemID = done.resultItemId {
+            notice = Notice(text: String(localized: "Converted “\(done.title)”"), kind: .saved(itemID: itemID))
+        } else {
+            message = String(localized: "Converted “\(done.title)”")
         }
     }
 
@@ -1701,8 +1755,8 @@ final class AppModel {
     func retryVideoJob(_ job: VideoJobView, from stage: VideoRetryStageView = .resume) async {
         guard let engine else { return }
         do {
-            completedJobIDs.remove(job.id)
             _ = try await engine.retryVideoJob(id: job.id, target: job.target, fromStage: stage)
+            videoHistory.forget(job.id)
             await refreshVideoJobs(initial: false)
         } catch {
             report(error)
@@ -1723,7 +1777,8 @@ final class AppModel {
         guard let engine else { return }
         do {
             try await engine.dismissVideoJob(id: job.id, target: job.target)
-            completedJobIDs.remove(job.id)
+            activeVideoIDs.remove(job.id)
+            videoHistory.forget(job.id)
             await refreshVideoJobs(initial: false)
         } catch {
             report(error)
