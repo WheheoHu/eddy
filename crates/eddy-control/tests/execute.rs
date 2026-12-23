@@ -31,6 +31,7 @@ fn list(scope: Scope) -> Request {
     Request::ItemsList {
         scope,
         unread: false,
+        reading_state: None,
         limit: 50,
         offset: 0,
     }
@@ -147,7 +148,7 @@ async fn items_are_marked_tagged_and_deleted_by_id() {
     .unwrap();
     let _: Count = run(&engine, opened).await;
     let item = engine.item(&one).unwrap().unwrap().item;
-    assert!(item.read && !item.finished);
+    assert_eq!(item.reading_state, eddy_model::ReadingState::Unread);
 
     // One wrong ID and nothing is changed.
     let missing = refused(
@@ -230,6 +231,7 @@ async fn items_are_marked_tagged_and_deleted_by_id() {
         Request::ItemsList {
             scope: Scope::Saved,
             unread: true,
+            reading_state: None,
             limit: 50,
             offset: 0,
         },
@@ -322,6 +324,21 @@ async fn reading_progress_is_set_by_block_and_read_back() {
         after.progress
     );
     assert!(!after.finished && !after.from_other_device);
+    assert_eq!(after.reading_state, eddy_model::ReadingState::Reading);
+    let status: ItemPage = run(
+        &engine,
+        Request::ItemsList {
+            scope: Scope::Saved,
+            unread: false,
+            reading_state: Some(eddy_model::ReadingState::Reading),
+            limit: 5,
+            offset: 0,
+        },
+    )
+    .await;
+    assert_eq!(status.total, 1);
+    assert_eq!(status.items[0].reading_state, after.reading_state);
+    assert!(!status.items[0].read);
     let continuing: ItemPage = run(&engine, list(Scope::Continue)).await;
     assert_eq!(continuing.total, 1);
 
@@ -356,6 +373,9 @@ async fn reading_progress_is_set_by_block_and_read_back() {
     )
     .await;
     assert!(ended.finished);
+    assert_eq!(ended.reading_state, eddy_model::ReadingState::Read);
+    assert_eq!(ended.progress, 1.0);
+    assert_eq!(ended.block, Some(sixth));
 }
 
 #[tokio::test]
@@ -398,6 +418,7 @@ fn requests_and_frames_have_the_documented_form() {
         Request::ItemsList {
             scope: Scope::Feed("abc".into()),
             unread: true,
+            reading_state: None,
             limit: 10,
             offset: 0
         }

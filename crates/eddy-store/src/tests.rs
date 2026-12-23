@@ -24,6 +24,7 @@ fn item(id: &str, published: i64) -> Item {
         author: None,
         published_at: published,
         added_at: published,
+        reading_state: eddy_model::ReadingState::Unread,
         read: false,
         starred: false,
         series_id: None,
@@ -272,7 +273,7 @@ fn item_queries_filter_and_order() {
             filter: ItemFilter::ContinueReading,
             ..Default::default()
         }),
-        ["a"]
+        ["c", "a"]
     );
     assert_eq!(
         s.count_items(&ItemQuery {
@@ -281,7 +282,7 @@ fn item_queries_filter_and_order() {
             ..Default::default()
         })
         .unwrap(),
-        1
+        2
     );
     assert_eq!(
         s.count_items(&ItemQuery {
@@ -441,7 +442,7 @@ fn gallery_lists_marked_sources_and_items_without_known_empty_ones() {
 fn blobs_round_trip_and_eviction_protects_unread_content() {
     let (_d, s) = store();
     let mut read_item = item("read", 1);
-    read_item.read = true;
+    read_item.reading_state = eddy_model::ReadingState::Read;
     s.insert_item(&read_item).unwrap();
     s.insert_item(&item("unread", 2)).unwrap();
     let old = s.put_blob(&vec![1u8; 1000], "text/html", false).unwrap();
@@ -965,7 +966,7 @@ fn a_source_that_goes_takes_its_articles_out_of_the_lists() {
     // A saved page, even one filed under the feed's ID, is not its article.
     let mut saved = item("d", 4);
     saved.kind = ItemKind::Saved;
-    saved.read = true;
+    saved.reading_state = eddy_model::ReadingState::Read;
     s.insert_item(&saved).unwrap();
     s.set_source_icon("src", None, 1).unwrap();
     let listed = |s: &Store| -> Vec<String> {
@@ -1138,6 +1139,7 @@ fn reset_uploaded_skips_non_interacted_remote_freshrss_bodies_and_keeps_interact
         .unwrap();
     };
 
+    feed_body("unread", 4, false, ContentOrigin::Feed);
     // 1. Plain read+finished RSS item: body skipped, state kept.
     feed_body("plain", 10, false, ContentOrigin::Feed);
     s.record_local(
@@ -1334,6 +1336,7 @@ fn reset_uploaded_skips_non_interacted_remote_freshrss_bodies_and_keeps_interact
 
     // Every interacted RSS item keeps its full body so it cannot become orphaned.
     for id in [
+        "unread",
         "starred",
         "annotated",
         "tagged",
@@ -1487,7 +1490,7 @@ fn migration_9_compacts_legacy_bloated_ops_and_trims_pending_feed_bodies() {
     let pending = s.unuploaded_ops(100).unwrap();
     let mut ids: Vec<&str> = pending.iter().map(|o| o.op.op_id.as_str()).collect();
     ids.sort();
-    assert_eq!(ids, ["p-read-win", "s-create"]);
+    assert_eq!(ids, ["s-create", "state:p-read-win"]);
 }
 
 #[test]
@@ -1522,7 +1525,8 @@ fn out_of_order_state_ops_apply_when_item_arrives_later() {
     let row = s.item("a").unwrap().unwrap();
     assert!(row.item.read, "prior read op applied on insert");
     assert!(row.item.finished, "prior finished op applied on insert");
-    assert!((row.item.progress - 0.6).abs() < 1e-6);
+    assert_eq!(row.item.progress, 1.0);
+    assert_eq!(s.progress("a").unwrap().unwrap().progression, 0.6);
     // Because the client's read=true differs from FreshRSS's read=false, it is
     // queued to push back to FreshRSS.
     let upstream = s.upstream_pending().unwrap();
@@ -1573,4 +1577,127 @@ fn older_upload_and_echo_cannot_ack_a_regenerated_artifact() {
     assert!(new.7 > old.7);
     s.mark_ai_artifacts_uploaded(&[(new.0, new.7)]).unwrap();
     assert!(s.unuploaded_ai_artifacts().unwrap().is_empty());
+}
+
+#[test]
+fn migration_12_projects_legacy_states_and_replays_them_on_a_new_device() {
+    use eddy_model::ReadingState::{Read, Reading, Unread};
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
+        crate::schema::migrate_to(&mut conn, 11).unwrap();
+        conn.execute_batch(
+            "INSERT INTO devices(id,name,token_hash,created_at,client_kind)
+             VALUES('mac','Mac','one',0,'native'), ('web','Web','two',0,'web');
+             INSERT INTO items(id,kind,title,published_at,added_at,read,finished,progress,last_read_at)
+             VALUES ('top','saved','Top',1,1,0,0,0,123),
+                    ('opened','saved','Opened',1,1,1,0,0,NULL),
+                    ('done','saved','Done',1,1,0,1,0.4,123),
+                    ('early','saved','Early',1,1,0,0,0.001,123),
+                    ('late','saved','Late',1,1,1,0,0.97,123);
+             INSERT INTO ops(op_id,hlc,entity,entity_id,field,value,origin,uploaded)
+             VALUES ('r','0000000000010-000000-a','item','late','read','true','remote',1),
+                    ('f','0000000000123-000000-b','item','late','finished','false','remote',1),
+                    ('p','0000000000123-000000-b','progress','late','locator',
+                    '{\"content_hash\":\"h\",\"position\":{\"type\":\"pdf\",\"page\":97,\"progression\":0.0},\"quote\":{\"exact\":\"\",\"prefix\":\"\",\"suffix\":\"\"},\"progression\":0.97}', 'local',0);"
+        ).unwrap();
+    }
+    let upgraded = Store::open(dir.path()).unwrap();
+    assert!(upgraded.upgrade_pending().unwrap());
+    upgraded.confirm_device("mac", false).unwrap();
+    assert!(!upgraded.upgrade_pending().unwrap());
+    for (id, state, progress, last) in [
+        ("top", Unread, 0.0, None),
+        ("opened", Read, 1.0, None),
+        ("done", Read, 1.0, Some(123)),
+        ("early", Reading, 0.001, Some(123)),
+        ("late", Reading, 0.97, Some(123)),
+    ] {
+        let row = upgraded.item(id).unwrap().unwrap().item;
+        assert_eq!(
+            (row.reading_state, row.progress, row.last_read_at),
+            (state, progress, last)
+        );
+        assert_eq!((row.read, row.finished), (state == Read, state == Read));
+    }
+    let ops = upgraded.unuploaded_ops(10).unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[1].op.field, fields::READING_STATE);
+    assert_eq!(ops[1].op.value, "reading");
+    assert_eq!(ops[1].op.hlc.wall_ms, 123);
+    let (_dir, peer) = store();
+    // State before position before CREATE, as can happen on a server switch.
+    for entry in ops.iter().rev() {
+        peer.apply_remote(&entry.op).unwrap();
+    }
+    let mut legacy = json!(item("late", 1));
+    legacy.as_object_mut().unwrap().remove("reading_state");
+    legacy["read"] = json!(true);
+    peer.apply_remote(&op(1, "a", Entity::Item, "late", fields::CREATE, legacy))
+        .unwrap();
+    let row = peer.item("late").unwrap().unwrap().item;
+    assert_eq!(
+        (row.reading_state, row.progress, row.last_read_at),
+        (Reading, 0.97, Some(123))
+    );
+    assert!(!row.read && !row.finished);
+}
+
+#[test]
+fn reading_state_and_locator_converge_regardless_of_arrival_order() {
+    use eddy_model::ReadingState::{Read, Reading, Unread};
+    let position = op(
+        50,
+        "device",
+        Entity::Progress,
+        "a",
+        fields::LOCATOR,
+        json!(Locator {
+            content_hash: "h".into(),
+            position: Position::Pdf {
+                page: 1,
+                progression: 0.0
+            },
+            quote: TextQuote::default(),
+            progression: 0.01,
+        }),
+    );
+    let state = |n, value| {
+        op(
+            n,
+            "device",
+            Entity::Item,
+            "a",
+            fields::READING_STATE,
+            json!(value),
+        )
+    };
+    for order in [
+        [state(20, "read"), position.clone()],
+        [position.clone(), state(20, "read")],
+    ] {
+        let (_dir, s) = store();
+        s.insert_item(&item("a", 1)).unwrap();
+        for change in order {
+            s.apply_remote(&change).unwrap();
+        }
+        let row = || s.item("a").unwrap().unwrap().item;
+        assert_eq!((row().reading_state, row().progress), (Read, 1.0));
+        assert_eq!(row().last_read_at, Some(50));
+        assert_eq!(s.progress("a").unwrap().unwrap().progression, 0.01);
+        assert!(!s.apply_remote(&state(10, "reading")).unwrap());
+        assert!(s.apply_remote(&state(60, "reading")).unwrap());
+        assert_eq!((row().reading_state, row().progress), (Reading, 0.01));
+        assert!(s.apply_remote(&state(70, "unread")).unwrap());
+        assert_eq!(
+            (row().reading_state, row().progress, row().last_read_at),
+            (Unread, 0.0, None)
+        );
+        let result = s
+            .apply_remote_batch("device", &[state(80, "broken")])
+            .unwrap();
+        assert_eq!((result.applied, result.rejected.len()), (0, 1));
+        assert_eq!(row().reading_state, Unread);
+    }
 }

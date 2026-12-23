@@ -371,6 +371,7 @@ impl Inner {
             author: author.map(str::to_string),
             published_at: now,
             added_at: now,
+            reading_state: eddy_model::ReadingState::Unread,
             read: false,
             starred: false,
             series_id: None,

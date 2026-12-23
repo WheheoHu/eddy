@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use eddy_model::{
-    Account, ContentOrigin, FullTextMode, Item, ItemKind, Source, SourceKind, fields, ids, now_ms,
+    Account, ContentOrigin, FullTextMode, Item, ItemKind, ReadingState, Source, SourceKind, fields,
+    ids, now_ms,
 };
 use eddy_source_greader::{
     GReaderClient, GReaderError, READ, READING_LIST, STARRED, Subscription, UpstreamItem,
@@ -99,16 +100,18 @@ impl Upstream for DirectUpstream {
         let mut unrelated = Vec::new();
         for stored in pending {
             let op = &stored.op;
-            let Some(value) = op
-                .value
-                .as_bool()
-                .filter(|_| op.field == fields::READ || op.field == fields::STARRED)
-            else {
-                unrelated.push(stored.seq);
-                continue;
+            let (field, value) = match op.field.as_str() {
+                fields::READING_STATE => (fields::READ, op.value == "read"),
+                fields::READ | fields::STARRED if op.value.is_boolean() => {
+                    (op.field.as_str(), op.value == true)
+                }
+                _ => {
+                    unrelated.push(stored.seq);
+                    continue;
+                }
             };
             let entry = latest
-                .entry((op.entity_id.clone(), op.field.clone()))
+                .entry((op.entity_id.clone(), field.to_owned()))
                 .or_insert((op.hlc.clone(), value, Vec::new()));
             if op.hlc >= entry.0 {
                 entry.0 = op.hlc.clone();
@@ -383,27 +386,47 @@ impl DirectUpstream {
         self.start_history(inner, recent.continuation)?;
 
         let mut state_changes = 0;
-        for (id, up, _, _) in inner.store.upstream_items(account_id)? {
-            for (field, value) in [
-                (fields::READ, !unread.contains(&up)),
-                (fields::STARRED, starred.contains(&up)),
-            ] {
-                let changed = if inner.options.server_role {
-                    // On a server, upstream changes become ops so they reach clients.
-                    let differs = inner.store.upstream_state_differs(&id, field, value)?;
-                    if differs {
-                        inner.record(eddy_model::Entity::Item, &id, field, value.into(), false)?;
-                    }
-                    differs
-                } else {
-                    inner.store.set_state_from_upstream(&id, field, value)?
-                };
-                if changed {
-                    state_changes += 1;
+        for (id, up, was_read, was_starred) in inner.store.upstream_items(account_id)? {
+            // Compare the FreshRSS bit only. Its UNREAD represents both
+            // Unread and Reading, so a refresh cannot erase progress.
+            let read = !unread.contains(&up);
+            if read != was_read
+                && inner.set_reading_state(
+                    &id,
+                    ReadingState::from_upstream(read),
+                    eddy_store::ReadingGuard::FreshRss,
+                )?
+            {
+                state_changes += 1;
+            }
+            let star = starred.contains(&up);
+            if star == was_starred {
+                continue;
+            }
+            let changed = if inner.options.server_role {
+                // On a server, upstream changes become ops so they reach clients.
+                let differs = inner
+                    .store
+                    .upstream_state_differs(&id, fields::STARRED, star)?;
+                if differs {
+                    inner.record(
+                        eddy_model::Entity::Item,
+                        &id,
+                        fields::STARRED,
+                        star.into(),
+                        false,
+                    )?;
                 }
+                differs
+            } else {
+                inner
+                    .store
+                    .set_state_from_upstream(&id, fields::STARRED, star)?
+            };
+            if changed {
+                state_changes += 1;
             }
         }
-
         Ok(RefreshSummary {
             new_items: new_item_ids.len() as u32,
             state_changes,
@@ -487,6 +510,7 @@ impl DirectUpstream {
             author: up.author.clone(),
             published_at: published,
             added_at: now_ms(),
+            reading_state: ReadingState::from_upstream(up.read),
             read: up.read,
             starred: up.starred,
             series_id: None,
@@ -496,8 +520,8 @@ impl DirectUpstream {
             excerpt: None,
             lang: None,
             text_len: 0,
-            progress: 0.0,
-            finished: false,
+            progress: f64::from(up.read),
+            finished: up.read,
             last_read_at: None,
         };
         if !inner.store.insert_item(&item)? {

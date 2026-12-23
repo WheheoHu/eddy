@@ -1902,6 +1902,55 @@ fn para_ids(doc: &eddy_model::Document) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn single_block_progress_has_no_gaps_from_first_scroll_to_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let id = engine
+        .save_text(
+            Some("One block"),
+            &"x".repeat(100),
+            TextFormat::Markdown,
+            None,
+        )
+        .await
+        .unwrap()
+        .item
+        .id;
+    let doc = engine.document(&id).await.unwrap().unwrap().document;
+    assert_eq!(doc.blocks.len(), 1);
+    for (offset, state, progress) in [
+        (0, ReadingState::Unread, 0.0),
+        (1, ReadingState::Reading, 0.01),
+        (97, ReadingState::Reading, 0.97),
+        (98, ReadingState::Read, 1.0),
+        (0, ReadingState::Read, 1.0),
+    ] {
+        engine
+            .record_progress(&id, &doc.blocks[0].id, offset, false, false)
+            .unwrap();
+        let row = engine.item(&id).unwrap().unwrap().item;
+        assert_eq!((row.reading_state, row.progress), (state, progress));
+        assert_eq!(row.read, state == ReadingState::Read);
+        assert_eq!(row.finished, row.read);
+        assert_eq!(row.last_read_at.is_none(), state == ReadingState::Unread);
+        assert_eq!(
+            engine
+                .item_count(&ItemQuery {
+                    filter: ItemFilter::ContinueReading,
+                    ..Default::default()
+                })
+                .unwrap(),
+            u32::from(state == ReadingState::Reading)
+        );
+    }
+    engine.set_finished(&id, false).unwrap();
+    assert_eq!(
+        engine.item(&id).unwrap().unwrap().item.reading_state,
+        ReadingState::Unread
+    );
+}
+
+#[tokio::test]
 async fn progress_is_throttled_finishes_and_feeds_continue_reading() {
     let pages = mock_pages().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1974,7 +2023,7 @@ async fn progress_is_throttled_finishes_and_feeds_continue_reading() {
 
     let last = doc.blocks.last().unwrap().id.clone();
     engine
-        .record_progress(&row.item.id, &last, 0, false, true)
+        .record_progress(&row.item.id, &last, 0, true, true)
         .unwrap();
     assert!(engine.item(&row.item.id).unwrap().unwrap().item.finished);
     assert!(
@@ -2032,7 +2081,7 @@ async fn end_on_screen_finishes_without_waiting_for_the_last_block() {
 }
 
 #[tokio::test]
-async fn mark_unread_resets_reading_but_the_top_of_the_text_is_still_read() {
+async fn opening_at_the_top_stays_unread_and_manual_marks_reset_or_complete() {
     let pages = mock_pages().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -2052,24 +2101,33 @@ async fn mark_unread_resets_reading_but_the_top_of_the_text_is_still_read() {
         .len()
     };
 
-    // Back at the very top: a position at 0 that still counts as read.
+    // Opening a long article at the top leaves it unstarted.
     engine
         .record_progress(&id, &doc.blocks[0].id, 0, false, true)
         .unwrap();
-    assert!(
-        engine
-            .item(&id)
-            .unwrap()
-            .unwrap()
-            .item
-            .last_read_at
-            .is_some()
-    );
-
+    let initial = engine.item(&id).unwrap().unwrap().item;
+    assert_eq!(initial.reading_state, ReadingState::Unread);
+    assert_eq!((initial.progress, initial.last_read_at), (0.0, None));
+    assert!(engine.resume_point(&id).unwrap().is_none());
     engine.set_read(&id, true).await.unwrap();
+    let done = engine.item(&id).unwrap().unwrap().item;
+    assert_eq!(done.reading_state, ReadingState::Read);
+    assert!(done.read && done.finished && done.progress == 1.0);
     engine
         .record_progress(&id, &paras[paras.len() / 2], 0, false, true)
         .unwrap();
+    let review = engine.item(&id).unwrap().unwrap().item;
+    assert_eq!(review.reading_state, ReadingState::Read);
+    assert!(review.read && review.finished && review.progress == 1.0);
+    assert!(
+        engine
+            .resume_point(&id)
+            .unwrap()
+            .unwrap()
+            .locator
+            .progression
+            < 1.0
+    );
     engine.set_finished(&id, true).unwrap();
     engine.set_finished(&id, false).unwrap();
     assert_eq!(continue_reading(&engine), 1);
@@ -2199,7 +2257,7 @@ async fn resume_point_follows_the_switch_to_full_text() {
         .document;
     let shared_id = para_ids(&feed_doc)[1].clone();
     engine
-        .record_progress(&item.item.id, &shared_id, 13, false, true)
+        .record_progress(&item.item.id, &shared_id, 13, true, true)
         .unwrap();
 
     let full = engine.fetch_full_text(&item.item.id).await.unwrap();
@@ -2274,7 +2332,7 @@ async fn series_from_a_table_of_contents() {
     let doc = engine.document(&first).await.unwrap().unwrap().document;
     let last = doc.blocks.last().unwrap().id.clone();
     engine
-        .record_progress(&first, &last, 0, false, true)
+        .record_progress(&first, &last, 0, true, true)
         .unwrap();
     let second = engine
         .items(&ItemQuery {
@@ -2728,6 +2786,15 @@ async fn pdf_import_reads_text_through_the_platform_and_tracks_pages() {
             .finished
     );
 
+    engine.set_read(&imported.item_id, false).await.unwrap();
+    let only_page = engine
+        .record_page_progress(&imported.item_id, 0, 1, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(only_page.progression, 1.0);
+    let complete = engine.item(&imported.item_id).unwrap().unwrap().item;
+    assert_eq!(complete.reading_state, ReadingState::Read);
+    assert!(complete.read && complete.finished && complete.progress == 1.0);
     assert!(engine.import_file(&file).await.unwrap().existing);
     let saved = engine
         .items(&ItemQuery {
@@ -2868,7 +2935,7 @@ async fn the_collection_holds_books_pdfs_pages_and_series_and_deletes_them() {
     let second = &chapters[1].item.id;
     let doc = engine.document(second).await.unwrap().unwrap().document;
     engine
-        .record_progress(second, &doc.blocks[0].id, 0, false, true)
+        .record_progress(second, &doc.blocks[0].id, 1, false, true)
         .unwrap();
     let entries = engine.collection().unwrap();
     let sampling = entry(&entries, "Sampling Book");

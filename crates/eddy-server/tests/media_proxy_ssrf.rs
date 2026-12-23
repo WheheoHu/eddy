@@ -25,7 +25,7 @@ async fn browser(server: &TestServer) -> Client {
         .unwrap();
     let response = client
         .post(format!("{}/api/pair", server.url))
-        .header(WEB_HEADER, "4")
+        .header(WEB_HEADER, "5")
         .json(&json!({"code": server.code(), "device_name": "media test"}))
         .send()
         .await

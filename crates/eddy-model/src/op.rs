@@ -70,6 +70,8 @@ impl Entity {
 pub mod fields {
     pub const CREATE: &str = "create";
     pub const DELETED: &str = "deleted";
+    pub const READING_STATE: &str = "reading_state";
+    // Historical ops can still be replayed from an upgraded store.
     pub const READ: &str = "read";
     pub const STARRED: &str = "starred";
     pub const FINISHED: &str = "finished";

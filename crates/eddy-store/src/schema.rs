@@ -201,6 +201,45 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE ai_artifacts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 12: Protocol 5. Native devices must acknowledge this upgrade again.
+    r#"
+    UPDATE devices SET client_kind='pending' WHERE client_kind='native';
+    ALTER TABLE items ADD COLUMN reading_state TEXT NOT NULL DEFAULT 'unread'
+        CHECK(reading_state IN ('unread','reading','read'));
+    UPDATE items SET reading_state = CASE
+        WHEN finished=1 OR (read=1 AND progress=0) THEN 'read'
+        WHEN progress>0 THEN 'reading'
+        ELSE 'unread' END;
+
+    -- Fold v4's independent winners into one state op. Reuse the newest
+    -- clock so offline changes keep their ordering. Append at a new seq so
+    -- existing cursors, first sync and replay all see the same projection.
+    WITH ranked AS (
+        SELECT entity_id, op_id, hlc, origin, device,
+               ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY hlc DESC, op_id DESC) AS rank,
+               MIN(uploaded) OVER (PARTITION BY entity_id) AS upload_status,
+               MAX(upstream_pending) OVER (PARTITION BY entity_id) AS pending
+        FROM ops WHERE (entity='item' AND field IN ('read','finished'))
+                    OR (entity='progress' AND field='locator')
+    )
+    INSERT INTO ops(op_id,hlc,entity,entity_id,field,value,origin,uploaded,upstream_pending,device)
+    SELECT 'state:' || r.op_id, r.hlc, 'item', i.id, 'reading_state',
+           json_quote(i.reading_state), r.origin, r.upload_status,
+           r.pending OR (i.upstream_id IS NOT NULL AND i.read != (i.reading_state='read')), r.device
+    FROM ranked r JOIN items i ON i.id=r.entity_id WHERE r.rank=1;
+    INSERT INTO field_clock(entity,entity_id,field,hlc)
+        SELECT entity,entity_id,field,hlc FROM ops WHERE entity='item' AND field='reading_state';
+    DELETE FROM ops WHERE entity='item' AND field IN ('read','finished')
+        AND entity_id IN (SELECT id FROM items);
+    DELETE FROM field_clock WHERE entity='item' AND field IN ('read','finished')
+        AND entity_id IN (SELECT id FROM items);
+
+    UPDATE items SET read=(reading_state='read'), finished=(reading_state='read'),
+        progress=CASE reading_state WHEN 'read' THEN 1.0 WHEN 'unread' THEN 0.0
+                 ELSE MIN(progress,0.9999999999999999) END,
+        last_read_at=CASE WHEN reading_state!='unread' THEN last_read_at END;
+    CREATE INDEX items_state ON items(reading_state, last_read_at DESC);
+    "#,
 ];
 
 /// How many migrations this build knows: the schema version it writes.

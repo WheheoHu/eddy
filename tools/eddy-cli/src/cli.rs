@@ -242,9 +242,15 @@ impl ScopeArgs {
 pub struct ListArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
-    /// Only unread items
-    #[arg(long)]
+    /// Only items that have not been started
+    #[arg(long, group = "status_filter")]
     pub unread: bool,
+    /// Only items in progress
+    #[arg(long, group = "status_filter")]
+    pub reading: bool,
+    /// Filter by reading state
+    #[arg(long, group = "status_filter", value_parser = ["unread", "reading", "read"])]
+    pub status: Option<String>,
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
     #[arg(long, default_value_t = 0)]
@@ -256,6 +262,13 @@ impl ListArgs {
         Request::ItemsList {
             scope: self.scope.named().unwrap_or_default(),
             unread: self.unread,
+            reading_state: if self.reading {
+                Some(eddy_model::ReadingState::Reading)
+            } else {
+                self.status
+                    .as_deref()
+                    .and_then(eddy_model::ReadingState::parse)
+            },
             limit: self.limit,
             offset: self.offset,
         }
@@ -264,7 +277,7 @@ impl ListArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ItemsCommand {
-    /// List items, newest first: ID, date, state (u unread, * starred, f finished), title, feed
+    /// List items, newest first: ID, date, state (u unread, r reading, * starred, f finished), title, feed
     List(ListArgs),
     /// Everything about items, with their tags
     Get {
@@ -812,6 +825,7 @@ mod tests {
             Request::ItemsList {
                 scope: Scope::All,
                 unread: false,
+                reading_state: None,
                 limit: 50,
                 offset: 0
             }
@@ -821,6 +835,7 @@ mod tests {
             Request::ItemsList {
                 scope: Scope::Folder("Tech".into()),
                 unread: true,
+                reading_state: None,
                 limit: 5,
                 offset: 10
             }
@@ -830,10 +845,25 @@ mod tests {
             Request::ItemsList {
                 scope: Scope::Continue,
                 unread: false,
+                reading_state: None,
                 limit: 50,
                 offset: 0
             }
         );
+        assert_eq!(
+            request("eddy items --reading"),
+            request("eddy items --status reading")
+        );
+        for state in ["unread", "reading", "read"] {
+            let Request::ItemsList { reading_state, .. } =
+                request(&format!("eddy items list --saved --status {state}"))
+            else {
+                panic!()
+            };
+            assert_eq!(reading_state.unwrap().as_str(), state);
+        }
+        assert!(Cli::try_parse_from(["eddy", "items", "--unread", "--reading"]).is_err());
+        assert!(Cli::try_parse_from(["eddy", "items", "--status", "finished"]).is_err());
         assert!(Cli::try_parse_from(["eddy", "items", "--starred", "--saved"]).is_err());
         assert_eq!(
             request("eddy items finish a b --undo"),

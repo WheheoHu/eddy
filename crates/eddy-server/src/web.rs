@@ -241,7 +241,7 @@ impl FromRequestParts<Arc<AppState>> for WebDevice {
                 // preserves 503s, so an old tab can reload without losing edits.
                 if parts.method != Method::GET
                     && parts.method != Method::HEAD
-                    && (parts.headers.get(WEB_HEADER).is_none_or(|h| h != "4")
+                    && (parts.headers.get(WEB_HEADER).is_none_or(|h| h != "5")
                         || (parts.uri.path() != "/api/logout"
                             && state.store.upgrade_pending().map_err(ApiError::internal)?))
                 {
@@ -498,7 +498,7 @@ async fn pair(
             "This request has to come from the Eddy web app.".into(),
         ));
     }
-    if headers.get(WEB_HEADER).is_none_or(|h| h != "4") {
+    if headers.get(WEB_HEADER).is_none_or(|h| h != "5") {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "Upgrade pending. Refresh Eddy before pairing this browser.".into(),
@@ -679,6 +679,7 @@ struct ReaderSeriesView {
 
 #[derive(Serialize)]
 struct ReaderChapterView {
+    reading_state: eddy_model::ReadingState,
     id: String,
     title: String,
     chapter_index: Option<u32>,
@@ -790,6 +791,7 @@ async fn load_reader_bundle(
                 .items(&ItemQuery {
                     filter: ItemFilter::Series(sid.to_string()),
                     unread_only: false,
+                    reading_state: None,
                     keep: Vec::new(),
                     limit: 10_000,
                     offset: 0,
@@ -812,6 +814,7 @@ async fn load_reader_bundle(
                 chapters: chapters
                     .into_iter()
                     .map(|c| ReaderChapterView {
+                        reading_state: c.item.reading_state,
                         id: c.item.id,
                         title: c.item.title,
                         chapter_index: c.item.chapter_index,
@@ -1635,6 +1638,7 @@ struct ProgressRequest {
 
 #[derive(Serialize)]
 struct ProgressResponse {
+    reading_state: eddy_model::ReadingState,
     progress: f64,
     finished: bool,
     read: bool,
@@ -1681,6 +1685,7 @@ async fn record_progress(
         .map_err(map_engine_error)?
         .ok_or_else(not_found)?;
     Ok(Json(ProgressResponse {
+        reading_state: row.item.reading_state,
         progress: row.item.progress,
         finished: row.item.finished,
         read: row.item.read,

@@ -181,11 +181,11 @@ impl Store {
                 "SELECT b.key, b.size FROM blobs b WHERE b.pinned=0 AND NOT EXISTS (
                     SELECT 1 FROM content_versions cv JOIN items i ON i.id=cv.item_id
                     WHERE cv.raw_blob=b.key
-                      AND (i.starred=1 OR i.read=0 OR (i.progress>0 AND i.finished=0) OR i.kind!='feed'))
+                      AND (i.starred=1 OR i.reading_state IN ('unread','reading') OR i.kind!='feed'))
                  AND NOT EXISTS (
                     SELECT 1 FROM content_versions cv JOIN items i ON i.id=cv.item_id
                     WHERE cv.doc_blob=b.key
-                      AND (i.starred=1 OR i.read=0 OR (i.progress>0 AND i.finished=0) OR i.kind!='feed'))
+                      AND (i.starred=1 OR i.reading_state IN ('unread','reading') OR i.kind!='feed'))
                  ORDER BY b.last_access ASC",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;

@@ -39,7 +39,7 @@ impl WebBrowser {
         let res = self
             .http
             .post(format!("{}/api/pair", self.base))
-            .header(WEB_HEADER, "4")
+            .header(WEB_HEADER, "5")
             .json(&json!({ "code": code, "device_name": name }))
             .send()
             .await
@@ -64,7 +64,7 @@ impl WebBrowser {
     async fn post(&self, path: &str, body: Value) -> reqwest::Response {
         self.http
             .post(format!("{}/api/{path}", self.base))
-            .header(WEB_HEADER, "4")
+            .header(WEB_HEADER, "5")
             .json(&body)
             .send()
             .await
@@ -481,7 +481,7 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     let old_pair = browser2
         .http
         .post(format!("{}/api/pair", server2.url))
-        .header(WEB_HEADER, "3")
+        .header(WEB_HEADER, "4")
         .json(&json!({"code":code}))
         .send()
         .await
@@ -1057,16 +1057,30 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .unwrap()
         .unwrap()
         .item;
-    assert!(opened.read && !opened.finished);
-    web.post_json(
-        &format!("items/{new_post_id}/progress"),
-        json!({
-            "block_id":bundle["document"]["blocks"][4]["id"],
-            "content_hash":bundle["content_hash"], "client_timestamp":100,
-            "force":true, "at_end":false
-        }),
-    )
-    .await;
+    assert_eq!(opened.reading_state, eddy_model::ReadingState::Unread);
+    let progress = web
+        .post_json(
+            &format!("items/{new_post_id}/progress"),
+            json!({
+                "block_id":bundle["document"]["blocks"][4]["id"],
+                "content_hash":bundle["content_hash"], "client_timestamp":100,
+                "force":true, "at_end":false
+            }),
+        )
+        .await;
+    assert_eq!(progress["reading_state"], "reading");
+    assert_eq!(progress["read"], false);
+    let filtered = web
+        .rpc(
+            "items.list",
+            Some(json!({
+                "scope":"all","reading_state":"reading","limit":50,"offset":0
+            })),
+        )
+        .await;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["id"], new_post_id);
+    assert_eq!(filtered["items"][0]["reading_state"], "reading");
     mac_a.refresh().await.unwrap();
     let continuing = mac_a
         .items(&eddy_core::ItemQuery {
@@ -1075,9 +1089,8 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         })
         .unwrap();
     assert!(
-        continuing
-            .iter()
-            .any(|r| r.item.id == new_post_id && r.item.read && !r.item.finished)
+        continuing.iter().any(|r| r.item.id == new_post_id
+            && r.item.reading_state == eddy_model::ReadingState::Reading)
     );
 
     // 2. Web refuses server filesystem commands on /api/rpc.

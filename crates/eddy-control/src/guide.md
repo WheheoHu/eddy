@@ -32,6 +32,8 @@ change shows up in the app at once.
 
 ```sh
 eddy status --json                         # how Eddy is set up, sync state
+eddy items --json --reading                # in progress
+eddy items --json --status read            # completed
 eddy items --json --unread --limit 20      # newest unread articles and saved pages
 eddy items --json --saved                  # what the user saved by hand
 eddy items --json --continue               # started, not finished
@@ -51,7 +53,11 @@ eddy series get ID --json                  # with its chapters, which are items
 
 A list answers `{"items": [...], "total": N, "limit": L, "offset": O}`; page
 with `--offset`. Only one of `--starred --saved --continue --feed --folder
---series --tag --title` at a time; `--unread` combines with any.
+--series --tag --title` at a time. Combine a scope with one of
+`--status unread`, `--status reading` or `--status read`. The first two
+also accept the shortcuts `--unread` and `--reading`. List markers are
+`u` for unread, `r` for reading, `f` for finished and `*` for starred.
+The `--continue` scope includes chapters and sorts by most recently read.
 
 ## Reading
 
@@ -100,6 +106,13 @@ eddy series create URL            # collect a table of contents into a series
 eddy export epub ID -o book.epub
 eddy sync                         # fetch new articles now
 ```
+
+Items and progress results include `reading_state`. Opening at the top leaves
+an item `unread` (0%). Scrolling moves it to `reading`. Reaching the end,
+`items read`, `items finish` and `progress set --end` set `read` (100%) and
+keep the last position for review. `items unread` resets the position.
+`items read-all` only marks unstarted subscription articles, matching feed
+badges and leaving in-progress articles alone.
 
 ## Reading position
 

@@ -43,6 +43,7 @@ fn saved() -> Request {
     Request::ItemsList {
         scope: Scope::Saved,
         unread: false,
+        reading_state: None,
         limit: 10,
         offset: 0,
     }
