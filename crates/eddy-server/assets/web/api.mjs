@@ -2,7 +2,35 @@ export class UnauthorizedError extends Error {
   constructor(message = "Signed out.") {
     super(message);
     this.name = "UnauthorizedError";
+    this.httpStatus = 401;
   }
+}
+
+let sessionRequests = new AbortController();
+
+export function cancelSessionRequests() {
+  sessionRequests.abort();
+  sessionRequests = new AbortController();
+}
+
+export function sessionSignal(signal) {
+  if (!signal) return sessionRequests.signal;
+  if (AbortSignal.any) return AbortSignal.any([signal, sessionRequests.signal]);
+  // Older WebKit: caller signals are also aborted by the owning reader.
+  return signal;
+}
+
+async function checkHttp(res, pairing = false) {
+  if (res.ok) return;
+  if (res.status === 401 && !pairing) throw new UnauthorizedError();
+  let message = res.statusText || "HTTP " + res.status;
+  try {
+    const data = await res.json();
+    if (data?.error) message = data.error;
+  } catch (_) {}
+  const err = new Error(message);
+  err.httpStatus = res.status;
+  throw err;
 }
 
 async function request(method, path, body, options = {}) {
@@ -10,6 +38,7 @@ async function request(method, path, body, options = {}) {
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
+  const session = sessionRequests.signal;
   let res;
   try {
     res = await fetch("/api/" + path, {
@@ -17,7 +46,7 @@ async function request(method, path, body, options = {}) {
       credentials: "same-origin",
       headers,
       keepalive: Boolean(options.keepalive),
-      signal: options.signal,
+      signal: sessionSignal(options.signal),
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
@@ -26,21 +55,11 @@ async function request(method, path, body, options = {}) {
     }
     throw err;
   }
-  if (res.status === 401 && path !== "pair") {
-    throw new UnauthorizedError();
-  }
-  if (!res.ok) {
-    let message = res.statusText || "HTTP " + res.status;
-    try {
-      const data = await res.json();
-      if (data && data.error) message = data.error;
-    } catch (_) {}
-    const err = new Error(message);
-    err.httpStatus = res.status;
-    throw err;
-  }
-  if (res.status === 204 || res.status === 202) return null;
-  return res.json();
+  session.throwIfAborted();
+  await checkHttp(res, path === "pair");
+  const result = res.status === 204 || res.status === 202 ? null : await res.json();
+  session.throwIfAborted();
+  return result;
 }
 
 export function getSession() {
@@ -68,9 +87,18 @@ export function getReader(id, options = {}) {
   return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
-// Only an explicit visit may apply a rule. Offline cache fills use getReader.
+// Cache only the prepared document. An upgrade hold must propagate to the
+// caller instead of saving or counting the URL placeholder.
+export async function getPreparedReader(id, options = {}) {
+  const snapshot = await getReader(id, options);
+  if (!snapshot.needs_prepare) return snapshot;
+  const bundle = await request("POST", "reader/" + encodeURIComponent(id) + "/prepare", undefined, options);
+  if (bundle.needs_prepare || !bundle.document) throw new Error("Chapter is not available yet.");
+  return bundle;
+}
+
 export function applyFullTextRule(id) {
-  return request("POST", "reader/" + encodeURIComponent(id));
+  return request("POST", "reader/" + encodeURIComponent(id) + "/open");
 }
 
 export function setFullText(id, on) {
@@ -103,13 +131,22 @@ export function convertItemToSeries(id, { confirm = false, title = null } = {}) 
   );
 }
 
-export function epubExportUrl(id, fromReader = false) {
-  return (
-    "/api/export/" +
-    encodeURIComponent(id) +
-    "/epub" +
-    (fromReader ? "?from_reader=true" : "")
-  );
+export async function exportEpub(id, fromReader = false) {
+  const signal = sessionSignal();
+  const response = await fetch("/api/export/" + encodeURIComponent(id) + "/epub", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "x-eddy-web": "4", "content-type": "application/json" },
+    body: JSON.stringify({ from_reader: fromReader, mode: "original", include_summary: false }),
+    signal,
+  });
+  await checkHttp(response);
+  const disposition = response.headers.get("content-disposition") || "";
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const filename = encoded ? decodeURIComponent(encoded) : "export.epub";
+  const blob = await response.blob();
+  signal.throwIfAborted();
+  return { blob, filename };
 }
 
 export function getAiSettings() {
@@ -124,22 +161,47 @@ export function testAiProvider(payload) {
   return request("POST", "ai/test", payload);
 }
 
-export function summarizeItem(id, force = false, automatic = false) {
+function aiRequest(contentHash) {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const request_id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return { content_hash: contentHash, request_id };
+}
+
+export function summarizeItem(id, contentHash, force = false, automatic = false) {
   return request("POST", "items/" + encodeURIComponent(id) + "/summarize", {
-    force: Boolean(force), automatic,
+    ...aiRequest(contentHash), force: Boolean(force), automatic,
   });
 }
 
-export function cancelItemTranslation(id) {
-  return request(
-    "POST",
-    "items/" + encodeURIComponent(id) + "/translate/cancel"
-  );
+// Stop may be clicked before response headers arrive. Wait until Start is
+// registered, then send Stop before dropping the participating stream.
+export function translationRun(id, contentHash) {
+  const identity = aiRequest(contentHash);
+  const controller = new AbortController();
+  let registered = false;
+  let stopping = false;
+  function cancel() {
+    request("POST", "items/" + encodeURIComponent(id) + "/translate/cancel", identity)
+      .catch(() => {}).finally(() => controller.abort());
+  }
+  return {
+    identity, signal: controller.signal,
+    onStarted() {
+      registered = true;
+      if (stopping) cancel();
+    },
+    stop() {
+      if (stopping) return;
+      stopping = true;
+      if (registered) cancel();
+    },
+    leave() { controller.abort(); },
+  };
 }
 
 export async function streamItemTranslation(
   id,
-  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, onBatch } = {}
+  { force = false, automatic = false, acceptChange = false, focusBlockId = null, signal, identity, onStarted, onBatch } = {}
 ) {
   const res = await fetch(
     "/api/items/" + encodeURIComponent(id) + "/translate",
@@ -151,23 +213,17 @@ export async function streamItemTranslation(
         "content-type": "application/json",
       },
       body: JSON.stringify({
+        ...identity,
         force: Boolean(force),
         automatic,
         accept_change: acceptChange,
         focus_block_id: focusBlockId || null,
       }),
-      signal,
+      signal: sessionSignal(signal),
     }
   );
-  if (res.status === 401) throw new UnauthorizedError();
-  if (!res.ok) {
-    let message = res.statusText || "HTTP " + res.status;
-    try {
-      const data = await res.json();
-      if (data && data.error) message = data.error;
-    } catch (_) {}
-    throw new Error(message);
-  }
+  await checkHttp(res);
+  onStarted?.();
 
   let doneFrame = null;
   const handleLine = (line) => {
@@ -179,7 +235,7 @@ export async function streamItemTranslation(
     } else if (msg.type === "done") {
       doneFrame = msg;
     } else if (msg.type === "error") {
-      throw new Error(msg.error || "Translation failed.");
+      throw Object.assign(new Error(msg.error || "Translation failed."), { providerChanged: msg.provider_changed === true });
     }
   };
 
@@ -224,7 +280,7 @@ export function resolveLink(url) {
 }
 
 export class LiveSocket {
-  constructor({ onCursor, onStatus, onUnauthorized }) {
+  constructor({ onCursor, onStatus, onUnauthorized, initialCursor = null }) {
     this.onCursor = onCursor;
     this.onStatus = onStatus;
     this.onUnauthorized = onUnauthorized;
@@ -232,7 +288,7 @@ export class LiveSocket {
     this.closed = false;
     this.delay = 1000;
     this.timer = null;
-    this.lastCursor = null;
+    this.lastCursor = initialCursor;
   }
 
   start() {
@@ -279,11 +335,13 @@ export class LiveSocket {
     this.onStatus?.("connecting");
 
     ws.addEventListener("open", () => {
+      if (this.closed || ws !== this.ws) return;
       this.delay = 1000;
       this.onStatus?.("live");
     });
 
     ws.addEventListener("message", (ev) => {
+      if (this.closed || ws !== this.ws) return;
       try {
         const msg = JSON.parse(ev.data);
         if (typeof msg.cursor === "number") {
@@ -297,21 +355,22 @@ export class LiveSocket {
     });
 
     ws.addEventListener("close", async () => {
+      if (this.closed || ws !== this.ws) return;
       this.ws = null;
-      if (this.closed) return;
       this.onStatus?.("offline");
       // Check if we were revoked so we drop back to pairing instead of looping.
       if (typeof navigator === "undefined" || navigator.onLine !== false) {
         try {
           await getSession();
         } catch (err) {
-          if (err instanceof UnauthorizedError) {
+          if (!this.closed && err instanceof UnauthorizedError) {
             this.stop();
             this.onUnauthorized?.();
             return;
           }
         }
       }
+      if (this.closed || this.ws) return;
       const wait = this.delay;
       this.delay = Math.min(this.delay * 2, 30_000);
       this.timer = setTimeout(() => this.connect(), wait);

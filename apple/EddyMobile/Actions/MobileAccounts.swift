@@ -9,9 +9,38 @@ struct MobileAIPage: View, Identifiable {
     @Environment(MobileModel.self) private var store
 
     var body: some View {
-        MobileAISettings(engine: store.engine, role: id, pushed: pushed) {
-            store.aiSettingsChange = .init(role: id)
-            store.changed()
+        if let engine = store.engine {
+            MobileAISettings(engine: engine, role: id, pushed: pushed) {
+                store.aiSettingsChange = .init(role: id)
+                store.changed()
+            }
+        }
+    }
+}
+
+struct MobileServerState {
+    let title: String
+    let detail: String?
+    let connected: Bool
+
+    init(_ status: StatusView) {
+        connected = status.serverOnline && status.syncBlock == nil
+        switch status.syncBlock {
+        case .upgradePending(let message):
+            title = "Sync Paused — Waiting for Other Devices to Upgrade"
+            detail = message
+        case .upgradeRequired(let message):
+            title = "Update Required"
+            detail = message
+        case .revoked(let message):
+            title = "Device Removed"
+            detail = "\(message) Disconnect and re-pair with a new pairing code."
+        case .offline(let message):
+            title = "Offline"
+            detail = message
+        case nil:
+            title = connected ? "Connected" : "Offline"
+            detail = nil
         }
     }
 }
@@ -25,11 +54,11 @@ struct MobileAccounts: View {
     @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
     @AppStorage("reader.appearance") private var readerAppearance = ReaderAppearance.auto
     @State private var providers: [AiRoleView: String] = [:]
-    @State private var latest: StatusView?
+    @Environment(MobileModel.self) private var store
     @State private var server: ServerStatusView?
 
-    private var current: StatusView? { latest ?? status }
-    private var paired: Bool { current?.mode == .server || server != nil }
+    private var current: StatusView? { store.status ?? status }
+    private var paired: Bool { current.map { $0.mode == .server } ?? (server != nil) }
 
     var body: some View {
         NavigationStack {
@@ -72,7 +101,7 @@ struct MobileAccounts: View {
                 }
                 Section("Accounts & Sync") {
                     link("Eddy Server", icon: "server.rack", color: .teal,
-                         detail: paired ? (current?.serverOnline == true ? "Connected" : "Offline") : "Pair") {
+                         detail: paired ? current.map { MobileServerState($0).title } : "Pair") {
                         account(.server)
                     }
                     link("FreshRSS", icon: "dot.radiowaves.up.forward", color: .orange,
@@ -94,6 +123,7 @@ struct MobileAccounts: View {
                 .padding(.vertical, 8)
             }
             .onAppear(perform: refreshProviders)
+            .onChange(of: current?.mode) { if !paired { server = nil } }
         }
         .presentationSizing(SettingsSizing())
     }
@@ -132,19 +162,16 @@ struct MobileAccounts: View {
     }
 
     private func account(_ page: AccountEditor.Page) -> some View {
-        AccountEditor(page: page, engine: engine, status: current, server: $server) {
-            latest = try? engine.status()
-            changed()
-        }
+        AccountEditor(page: page, engine: engine, initialStatus: current, server: $server, reload: changed)
     }
 
     private func refreshProviders() {
-        let settings = try? engine.aiSettings()
-        providers[.translation] = settings?.translationProvider.map {
-            engine.hasAiRoleKey(role: .translation) ? $0.model : "Add Key"
+        guard let snapshot = try? engine.aiSettingsSnapshot() else { return }
+        providers[.translation] = snapshot.settings.translationProvider.map {
+            snapshot.hasTranslationKey ? $0.model : "Add Key"
         }
-        providers[.summary] = settings?.summaryProvider.map {
-            engine.hasAiRoleKey(role: .summary) ? $0.model : "Add Key"
+        providers[.summary] = snapshot.settings.summaryProvider.map {
+            snapshot.hasSummaryKey ? $0.model : "Add Key"
         }
     }
 }
@@ -210,9 +237,12 @@ private struct AccountEditor: View {
 
     let page: Page
     let engine: EddyEngine
-    let status: StatusView?
+    let initialStatus: StatusView?
     @Binding var server: ServerStatusView?
     let reload: () -> Void
+    @Environment(MobileModel.self) private var store
+    @State private var confirmingSignOut = false
+    @State private var unsent: UInt32?
 
     @State private var request = MobileSheetRequest()
     @State private var serverURL = ""
@@ -221,12 +251,18 @@ private struct AccountEditor: View {
     @State private var username = ""
     @State private var password = ""
 
-    private var paired: Bool { status?.mode == .server || server != nil }
+    // The navigation destination can outlive the row that pushed it.
+    private var status: StatusView? { store.status ?? initialStatus }
+    private var paired: Bool { status.map { $0.mode == .server } ?? (server != nil) }
 
     var body: some View {
         MobileActionPage(title: page == .server ? "Eddy Server" : "FreshRSS", request: request, pushed: true) {
             if page == .server {
                 if paired { serverDetails } else { pairing }
+                Divider()
+                Button("Sign Out and Erase Data…", role: .destructive) { confirmingSignOut = true }
+                Text("Removes this device’s library, accounts, API keys and website sign-ins. Appearance settings are kept.")
+                    .mobileHint()
             } else if paired && server == nil {
                 Text("Check your Eddy server to see its FreshRSS account and manage offline refresh.").mobileHint()
             } else {
@@ -247,6 +283,29 @@ private struct AccountEditor: View {
             pairingCode = ""
             password = ""
         }
+        .confirmationDialog("Sign out and erase this device’s library?", isPresented: $confirmingSignOut,
+                            titleVisibility: .visible) {
+            Button("Sign Out and Erase", role: .destructive) { signOut(discardUnsent: false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(paired ? "Synced data stays on the server. Eddy will try to upload pending changes first."
+                 : "Saved pages, books, highlights, tags and reading progress on this device will be lost.")
+        }
+        .confirmationDialog("Erase unsent changes?", isPresented: Binding(
+            get: { unsent != nil }, set: { if !$0 { unsent = nil } }
+        ), titleVisibility: .visible) {
+            Button("Erase Anyway", role: .destructive) { signOut(discardUnsent: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(unsent ?? 0) changes could not be sent. Erasing now loses them. Nothing has been removed yet.")
+        }
+    }
+
+    private func signOut(discardUnsent: Bool) {
+        request.run("Signing out…", failure: "Couldn’t sign out. Please try again.") {
+            let result = try await store.signOut(discardUnsent: discardUnsent)
+            if !result.erased { unsent = result.unsent }
+        }
     }
 
     @ViewBuilder private var serverDetails: some View {
@@ -254,9 +313,11 @@ private struct AccountEditor: View {
             Text(host).font(.subheadline.weight(.medium))
         }
         if let current = status {
-            Text(current.serverOnline ? "Connected" : "Offline")
+            let state = MobileServerState(current)
+            Text(state.title)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(current.serverOnline ? Theme.ok : Theme.text2)
+                .foregroundStyle(state.connected ? Theme.ok : Theme.text2)
+            if let detail = state.detail { Text(detail).mobileHint() }
             if current.pendingUploads > 0 {
                 Text("\(current.pendingUploads) changes waiting to upload").mobileHint()
             }
@@ -269,6 +330,15 @@ private struct AccountEditor: View {
         } else {
             Text("Check the server to see its FreshRSS account and video conversion settings.").mobileHint()
         }
+        Button("Disconnect from Server", role: .destructive) {
+            request.run("Disconnecting…", failure: "Couldn’t disconnect. Unlock this device and try again.") {
+                try await store.disconnect()
+                server = nil
+                pairingCode = ""
+                reload()
+            }
+        }
+        Text("Disconnecting keeps your library on this device. You can pair again immediately.").mobileHint()
     }
 
     @ViewBuilder private var pairing: some View {
@@ -328,15 +398,15 @@ private struct AccountEditor: View {
         pairingCode = ""
         password = ""
         request.run("Pairing…", failure: "Pairing failed. Check the address, pairing code and FreshRSS account.") {
-            server = try await engine.connectServer(url: url, pairingCode: code, deviceName: UIDevice.current.model)
+            server = try await store.pair(url: url, code: code, device: UIDevice.current.model)
             reload()
-            request.notice = "Paired. Your library is syncing in the background."
+            request.notice = "Paired."
         }
     }
 
     private func checkServer() {
         request.run("Checking server…", failure: "Couldn’t reach the server. Check your connection.") {
-            defer { reload() }
+            defer { store.refreshStatus(); reload() }
             password = ""
             server = try await engine.serverStatus()
         }
@@ -349,7 +419,7 @@ private struct AccountEditor: View {
         let configureServer = paired && server?.account == nil
         password = ""
         request.run("Connecting FreshRSS…", failure: "Couldn’t connect to FreshRSS. Check the address, username and API password.") {
-            defer { reload() }
+            defer { store.refreshStatus(); reload() }
             if configureServer {
                 try await engine.configureServerFreshrss(url: url, username: user, password: secret)
                 server = try await engine.serverStatus()

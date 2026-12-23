@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 import os
 
 /// Zero when the reader fills the available space, one when the list is
@@ -189,6 +190,12 @@ struct ReadConfirmation: View {
 /// Lock to the initial horizontal direction. Vertical scroll, text selection and
 /// zoomed PDF panning stay with their own recognizers.
 struct PaneSwipe: UIGestureRecognizerRepresentable {
+    static let browserEdge: CGFloat = 30
+
+    static func yieldsToBrowser(x: CGFloat, canGoBack: Bool) -> Bool {
+        canGoBack && (0...browserEdge).contains(x)
+    }
+
     var leftEdgeOnly = false
     var enabled = true
     let update: (CGFloat) -> Void
@@ -260,15 +267,22 @@ struct PaneSwipe: UIGestureRecognizerRepresentable {
                 return touch.location(in: window).x <= window.bounds.minX + 24
             }
             var view = touch.view
+            var horizontalScroll = false
             while let node = view {
                 if node is UISegmentedControl { return false }
+                if let web = node as? WKWebView {
+                    let x = touch.location(in: web).x - web.bounds.minX
+                    if (0...PaneSwipe.browserEdge).contains(x) {
+                        return !PaneSwipe.yieldsToBrowser(x: x, canGoBack: web.canGoBack)
+                    }
+                }
                 if let text = node as? UITextView, text.selectedRange.length > 0 { return false }
                 if let scroll = node as? UIScrollView, scroll.contentSize.width > scroll.bounds.width + 2 {
-                    return false
+                    horizontalScroll = true
                 }
                 view = node.superview
             }
-            return true
+            return !horizontalScroll
         }
 
         // Resolve the axis once. A thumb moving in a shallow arc across a pane

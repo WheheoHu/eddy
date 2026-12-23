@@ -246,7 +246,13 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     assert!(csp.contains("manifest-src 'self'"));
     assert!(csp.contains("worker-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
+    let version = page.headers()["x-eddy-shell"].to_str().unwrap().to_owned();
+    assert!(!version.is_empty());
     let html = page.text().await.unwrap();
+    assert!(!html.contains("__EDDY_SW_VERSION__"));
+    for path in ["app.mjs", "web.css"] {
+        assert!(html.contains(&format!("/assets/{version}/{path}")));
+    }
     assert!(html.contains("Pair This Browser"));
     assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
     assert!(html.contains(r#"name="theme-color""#));
@@ -338,20 +344,41 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     assert!(sw_body.contains("eddy-shell-"));
     assert!(sw_body.contains("eddy-media-v1"));
 
+    assert!(sw_body.contains(&format!("/assets/{version}/web.css")));
+    for path in ["v3/app.mjs", "app.mjs", "wrong/api.mjs"] {
+        let response = browser
+            .http
+            .get(format!("{}/assets/{path}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     for asset_name in [
         "app.mjs",
+        "format.mjs",
+        "math.mjs",
+        "doc-render.mjs",
+        "api.mjs",
         "layout.mjs",
         "reading.mjs",
         "offline.mjs",
         "pwa.mjs",
     ] {
+        assert!(sw_body.contains(&format!("/assets/{version}/{asset_name}")));
         let asset = browser
             .http
-            .get(format!("{}/assets/{asset_name}", server.url))
+            .get(format!("{}/assets/{version}/{asset_name}", server.url))
             .send()
             .await
             .unwrap();
         assert_eq!(asset.status(), StatusCode::OK);
+        assert!(
+            asset.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
         assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
         assert!(
             asset.headers()["content-type"]
@@ -417,6 +444,16 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     let server2 = TestServer::start(dir2.path()).await;
     let mut browser2 = WebBrowser::new(&server2);
     let code = server2.code();
+    // An older shell cannot spend a pairing code before refreshing.
+    let old_pair = browser2
+        .http
+        .post(format!("{}/api/pair", server2.url))
+        .header(WEB_HEADER, "3")
+        .json(&json!({"code":code}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_pair.status(), StatusCode::SERVICE_UNAVAILABLE);
     let paired = browser2.pair(&code, "Safari on Mac").await;
     assert_eq!(paired.status(), StatusCode::OK);
     let sc = paired.headers()[reqwest::header::SET_COOKIE]
@@ -498,6 +535,236 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
     );
 
     server2.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_revocation_closes_idle_websocket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    for via_cli in [true, false] {
+        let mut web = WebBrowser::new(&server);
+        let session: Value = web
+            .pair(&server.code(), "Browser")
+            .await
+            .json()
+            .await
+            .unwrap();
+        let id = session["device_id"].as_str().unwrap();
+        let mut socket = connect_ws(server.addr, web.cookie_header.as_deref().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(read_ws_text(&mut socket).await.is_some());
+        if via_cli {
+            assert!(
+                Command::new(env!("CARGO_BIN_EXE_eddy-server"))
+                    .env("EDDY_DATA_DIR", dir.path())
+                    .args(["remove-device", id])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            eddy_store::Store::open(dir.path())
+                .unwrap()
+                .remove_device(id)
+                .unwrap();
+        }
+        let end =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_text(&mut socket))
+                .await
+                .unwrap();
+        assert!(end.is_none());
+        assert_eq!(web.get("session").await.status(), StatusCode::UNAUTHORIZED);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn web_ai_keys_are_origin_bound_and_saved_together() {
+    use eddy_core::{AiRole, Platform};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Browser").await;
+    let other = MockServer::start().await;
+    let mut draft = json!({
+        "translation_provider":{"base_url":"https://example.org/v1","model":"mock","max_concurrency":2},
+        "summary_provider":{"base_url":"https://example.org/v1","model":"mock","max_concurrency":5},
+        "target_language":"English", "share_translation_key":false
+    });
+    let mut initial = draft.clone();
+    initial["translation_key"] = json!("first");
+    initial["summary_key"] = json!("second");
+    web.post_json("ai/settings", initial).await;
+    let keys = || {
+        [AiRole::Translation, AiRole::Summary]
+            .map(|role| server.state.secrets.secret_get(role.secret_key()).unwrap())
+    };
+    let previous = keys();
+    assert!(previous[0] != previous[1]);
+    draft["glossary"] = json!("custom spelling");
+    let saved = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(saved["share_translation_key"], false);
+    assert_eq!(saved["settings"]["summary_provider"]["max_concurrency"], 5);
+    assert!(keys() == previous);
+    let mut invalid = draft.clone();
+    invalid["translation_key"] = json!("replacement");
+    invalid["summary_key"] = json!("");
+    invalid["summary_provider"]["base_url"] = json!("bad URL");
+    assert_eq!(
+        web.post("ai/settings", invalid).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(keys() == previous);
+    let mut provider = draft["summary_provider"].clone();
+    provider["base_url"] = json!(other.uri());
+    for (role, share) in [
+        ("translation", false),
+        ("summary", false),
+        ("summary", true),
+    ] {
+        let test = json!({"role":role,"provider":provider,"language":"English","share_translation_key":share});
+        assert_eq!(
+            web.post("ai/test", test).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+    draft["share_translation_key"] = json!(true);
+    draft["summary_provider"] = provider;
+    assert_eq!(
+        web.post("ai/settings", draft.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(keys() == previous);
+    draft["summary_provider"] = draft["translation_provider"].clone();
+    let saved = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(saved["share_translation_key"], true);
+    assert!(keys()[0] == keys()[1]);
+    draft["summary_provider"]["html"] = json!("unexpected");
+    assert_eq!(
+        web.post("ai/settings", draft).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for cmd in [
+        json!({"cmd":"hello"}),
+        json!({"cmd":"status"}),
+        json!({"cmd":"sync","args":{"history":true}}),
+    ] {
+        assert_eq!(web.post("rpc", cmd).await.status(), StatusCode::BAD_REQUEST);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chapters_require_a_protected_prepare_and_export_announces_partial_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let engine = &server.state.engine;
+    let site = MockServer::start().await;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Browser").await;
+    let chapters = (1..=4)
+        .map(|n| eddy_core::ChapterLink {
+            url: format!("{}/chapter-{n}", site.uri()),
+            title: format!("Chapter {n}"),
+            level: 0,
+        })
+        .collect::<Vec<_>>();
+    for chapter in 1..=3 {
+        Mock::given(method("GET"))
+            .and(path(format!("/chapter-{chapter}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/html")
+                    .set_body_string(format!(
+                        "<article><h1>Chapter {chapter}</h1><p>{}</p></article>",
+                        "The old man walked down to the river in the morning. ".repeat(20)
+                    )),
+            )
+            .mount(&site)
+            .await;
+    }
+    let series = engine
+        .create_series("Novel", Some(&site.uri()), &chapters)
+        .unwrap();
+    let id = engine
+        .series_info(&series)
+        .unwrap()
+        .unwrap()
+        .next_item_id
+        .unwrap();
+    let reader = format!("reader/{id}");
+    let prepare = format!("{reader}/prepare");
+    let export = format!("export/{series}/epub");
+    let before = engine.server_cursor().unwrap();
+    let mut rx = server.state.changes.subscribe();
+    let placeholder: Value = web.get(&reader).await.json().await.unwrap();
+    assert_eq!(placeholder["needs_prepare"], true);
+    assert!(placeholder["document"].is_null());
+    assert_eq!(
+        web.get(&export).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        web.post(&export, json!({"html":"unexpected"}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    server
+        .state
+        .store
+        .add_device("legacy", "Legacy", "pending-token")
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE devices SET client_kind='pending' WHERE id='legacy'",
+        [],
+    )
+    .unwrap();
+    for route in [&prepare, &export] {
+        assert_eq!(
+            web.http
+                .post(format!("{}/api/{route}", server.url))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            web.post(route, json!({})).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert!(site.received_requests().await.unwrap().is_empty());
+    assert_eq!(engine.server_cursor().unwrap(), before);
+    assert!(rx.try_recv().is_err());
+    server.state.store.remove_device("legacy").unwrap();
+    let ready = web.post_json(&prepare, json!({})).await;
+    assert_eq!(ready["needs_prepare"], false);
+    assert!(ready["document"].is_object());
+    assert_eq!(ready["item"]["read"], false);
+    assert!(rx.try_recv().unwrap() > before);
+    web.post_json(&prepare, json!({})).await;
+    assert_eq!(site.received_requests().await.unwrap().len(), 1);
+    let second = ready["series"]["next_item_id"].as_str().unwrap();
+    let before = engine.server_cursor().unwrap();
+    let result = web
+        .post(
+            &format!("export/{second}/epub"),
+            json!({"from_reader":true,"mode":"original","include_summary":false}),
+        )
+        .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(rx.try_recv().unwrap() > before);
+    // Chapter three succeeds, then four fails.
+    let before = engine.server_cursor().unwrap();
+    assert!(!web.post(&export, json!({})).await.status().is_success());
+    assert!(rx.try_recv().unwrap() > before);
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -590,8 +857,9 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
     // the new version and the change reaches the sync notification channel.
     let before = engine.server_cursor().unwrap();
     let mut changes = server.state.changes.subscribe();
+    let explicit_open = format!("{reader}/open");
     let (a, b) = tokio::join!(
-        web.post_json(&reader, json!({})),
+        web.post_json(&explicit_open, json!({})),
         web.post_json(&reader, json!({}))
     );
     for full in [a, b] {
@@ -604,6 +872,15 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
         assert_ne!(full["full_text_failed"], true);
     }
     assert!(changes.try_recv().unwrap() > before);
+
+    // A delayed position from the feed cannot finish the newly opened text.
+    let latest: Value = web.get(&reader).await.json().await.unwrap();
+    let stale = web.post_json(&format!("items/{}/progress",post.id),json!({
+        "content_hash":feed["content_hash"], "block_id":latest["document"]["blocks"][0]["id"],
+        "force":true,"at_end":true
+    })).await;
+    assert_eq!(stale["finished"], false);
+    assert_eq!(stale["progress"], 0.0);
 
     // A deliberate switch back to a readable feed version sticks.
     let toggle = format!("items/{}/full-text", post.id);
@@ -628,8 +905,17 @@ async fn web_full_text_rules_apply_to_reader_opens_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_reader_and_native_client_sync_roundtrip() {
-    let (fresh, _fresh_state) = stateful_freshrss().await;
+    let (fresh, fresh_state) = stateful_freshrss().await;
     let site = MockServer::start().await;
+    fresh_state.lock().unwrap().articles.insert(
+        2,
+        (
+            format!("{}/feed", site.uri()),
+            (1..=10)
+                .map(|i| format!("<p>This is paragraph {i} of the long morning news story.</p>"))
+                .collect(),
+        ),
+    );
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-web-image";
     Mock::given(method("GET"))
         .and(path("/pic.png"))
@@ -660,7 +946,7 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .await;
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = TestServer::start(server_dir.path()).await;
+    let server = TestServer::start_with_media_origins(server_dir.path(), &site.uri()).await;
 
     // Pair native client Mac A with FreshRSS account handed over to server.
     let dir_a = tempfile::tempdir().unwrap();
@@ -725,6 +1011,41 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .unwrap();
     assert_eq!(bundle["item"]["title"], "New post");
     assert!(!bundle["document"]["blocks"].as_array().unwrap().is_empty());
+
+    web.rpc(
+        "items.mark",
+        Some(json!({"ids":[&new_post_id],"mark":"opened"})),
+    )
+    .await;
+    let opened = server
+        .state
+        .engine
+        .item(&new_post_id)
+        .unwrap()
+        .unwrap()
+        .item;
+    assert!(opened.read && !opened.finished);
+    web.post_json(
+        &format!("items/{new_post_id}/progress"),
+        json!({
+            "block_id":bundle["document"]["blocks"][4]["id"],
+            "content_hash":bundle["content_hash"], "client_timestamp":100,
+            "force":true, "at_end":false
+        }),
+    )
+    .await;
+    mac_a.refresh().await.unwrap();
+    let continuing = mac_a
+        .items(&eddy_core::ItemQuery {
+            filter: eddy_core::ItemFilter::ContinueReading,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        continuing
+            .iter()
+            .any(|r| r.item.id == new_post_id && r.item.read && !r.item.finished)
+    );
 
     // 2. Web refuses server filesystem commands on /api/rpc.
     let bad_file = web
@@ -806,6 +1127,27 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         Some(json!({ "id": &saved_id, "names": ["Rendering"], "on": true })),
     )
     .await;
+    let cursor = server.state.engine.server_cursor().unwrap();
+    let progress = format!("items/{saved_id}/progress");
+    let stale = web
+        .post_json(
+            &progress,
+            json!({
+                "block_id":target_block, "content_hash":"old", "force":true, "at_end":true,
+                "client_timestamp":100, "progression":1.0
+            }),
+        )
+        .await;
+    assert_eq!(stale["finished"], false);
+    assert_eq!(stale["progress"], 0.0);
+    assert_eq!(server.state.engine.server_cursor().unwrap(), cursor);
+    assert_eq!(
+        web.post(&progress, json!({"block_id":target_block,"html":"text"}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
     let prog_res = web
         .post(
             &format!("items/{saved_id}/progress"),
@@ -994,7 +1336,9 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     );
 
     // Streaming EPUB export returns valid ZIP/EPUB bytes.
-    let epub_res = web.get(&format!("export/{saved_id}/epub")).await;
+    let epub_res = web
+        .post(&format!("export/{saved_id}/epub"), json!({}))
+        .await;
     assert_eq!(epub_res.status(), StatusCode::OK);
     assert_eq!(epub_res.headers()["content-type"], "application/epub+zip");
     assert!(
@@ -1091,16 +1435,43 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         plan.key
     );
     let stream_path = format!("items/{saved_id}/translate");
+    for action in ["translate", "translate/cancel", "summarize"] {
+        let path = format!("items/{saved_id}/{action}");
+        assert_eq!(
+            web.post(&path, json!({"content_hash":"stale", "request_id":"test"}))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            web.post(
+                &path,
+                json!({"content_hash":plan.hash, "request_id":"test","content":"html"})
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            web.post(&path, json!({"content_hash":plan.hash}))
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     let (native, simultaneous) = tokio::join!(
         mac_a.translate(&saved_id, false, None),
-        web.post(&stream_path, json!({ "force": false }))
+        web.post(
+            &stream_path,
+            json!({ "force": false, "content_hash": plan.hash, "request_id": "first" })
+        )
     );
     assert!(native.unwrap().complete);
     assert!(simultaneous.text().await.unwrap().contains("done"));
     let tr_stream = web
         .post(
             &format!("items/{saved_id}/translate"),
-            json!({ "force": false, "focus_block_id": &target_block }),
+            json!({ "force": false, "focus_block_id": &target_block, "content_hash": plan.hash, "request_id": "second" }),
         )
         .await;
     assert_eq!(tr_stream.status(), StatusCode::OK);
@@ -1129,9 +1500,12 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert!(hidden["translation"].is_object());
     let summary_path = format!("items/{saved_id}/summarize");
     assert_ne!(
-        web.post(&summary_path, json!({"automatic":true}))
-            .await
-            .status(),
+        web.post(
+            &summary_path,
+            json!({"automatic":true, "content_hash": plan.hash, "request_id": "auto"})
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     config.sync_summaries = true;
@@ -1139,15 +1513,18 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     let hidden: Value = web.get(&reader).await.json().await.unwrap();
     assert!(hidden["summary"].is_null());
     assert_ne!(
-        web.post(&summary_path, json!({"automatic":true}))
-            .await
-            .status(),
+        web.post(
+            &summary_path,
+            json!({"automatic":true, "content_hash": plan.hash, "request_id": "auto"})
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     let sum_res: Value = web
         .post(
             &format!("items/{saved_id}/summarize"),
-            json!({ "force": false }),
+            json!({ "force": false, "content_hash": plan.hash, "request_id": "manual" }),
         )
         .await
         .json()
@@ -1193,6 +1570,124 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(cleared["has_summary_key"], false);
     assert_eq!(cleared["translation_configured"], false);
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_translation_stream_registers_before_headers_and_detaches_on_disconnect() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let hub = &server.state.engine;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Reader").await;
+    let model = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let content = payload["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("<<<") && line.ends_with(">>>"))
+                .map(|line| format!("{line}\n示例译文\n"))
+                .collect::<String>();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(json!({"choices":[{"message":{"content":content}}]}))
+        })
+        .mount(&model)
+        .await;
+    web.post_json("ai/settings",json!({
+        "translation_provider":{"protocol":"open_ai","base_url":model.uri(),"model":"translator","max_concurrency":1},
+        "translation_key":"test","target_language":"简体中文"
+    })).await;
+    let body = (0..64)
+        .map(|i| format!("I went walking by the river early in the morning, paragraph {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let id = hub
+        .save_text(None, &body, eddy_core::TextFormat::Markdown, None)
+        .await
+        .unwrap()
+        .item
+        .id;
+    let plan = hub.ai_plan(&id, false).unwrap();
+    let start = format!("items/{id}/translate");
+    let stop = format!("{start}/cancel");
+    let identity = |name: &str| json!({"content_hash":plan.hash,"request_id":name});
+    let mut changes = server.state.changes.subscribe();
+    let first = web.post(&start, identity("immediate")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    web.post_json(&stop, identity("immediate")).await;
+    tokio::time::timeout(Duration::from_secs(4), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(model.received_requests().await.unwrap().len() <= 1);
+    drop(first);
+
+    // Two tabs share a job. Dropping one response must detach its poller
+    // promptly, leaving the other tab able to stop the remaining work.
+    let one = web.post(&start, identity("tab-one")).await;
+    let two = web.post(&start, identity("tab-two")).await;
+    drop(one);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    web.post_json(&stop, identity("tab-two")).await;
+    tokio::time::timeout(Duration::from_secs(4), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!hub.ai_plan(&id, false).unwrap().cached);
+    drop(two);
+
+    server
+        .state
+        .store
+        .meta_set(&format!("{}.source", plan.key), "previous")
+        .unwrap();
+    let changed = web
+        .post(&start, identity("changed"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    let frame: Value = serde_json::from_str(&changed).unwrap();
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["provider_changed"], true);
+
+    let mut force = identity("fresh");
+    force["force"] = json!(true);
+    let full = web.post(&start, force).await;
+    web.post_json(&stop, identity("tab-two")).await;
+    let text = full.text().await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut batches = 0;
+    let mut done = false;
+    for line in text.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        match frame["type"].as_str().unwrap() {
+            "start" => {}
+            "batch" => {
+                batches += 1;
+                let segments = frame["segments"].as_object().unwrap();
+                assert!(!segments.is_empty());
+                for id in segments.keys() {
+                    assert!(
+                        seen.insert(id.clone()),
+                        "a delta repeated an earlier segment"
+                    );
+                }
+            }
+            "done" => {
+                assert_eq!(frame["complete"], true);
+                assert!(frame["segments"].as_object().unwrap().len() >= 64);
+                done = true;
+            }
+            _ => panic!("unexpected translation frame"),
+        }
+    }
+    assert!(batches >= 2 && done);
     server.stop().await;
 }
 

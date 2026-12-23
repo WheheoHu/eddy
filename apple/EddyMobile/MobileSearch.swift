@@ -117,7 +117,7 @@ struct MobileSearch: View {
     }
 
     private func search(_ request: Request) async {
-        let engine = model.engine
+        guard let engine = model.engine else { return }
         failure = false
         loading = true
         defer { if !Task.isCancelled { loading = false } }

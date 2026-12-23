@@ -226,6 +226,28 @@ impl EddyEngine {
             .map(|l| l.progression))
     }
 
+    pub fn record_progress_versioned(
+        &self,
+        item_id: String,
+        expected_hash: String,
+        block_id: String,
+        offset: u32,
+        at_end: bool,
+        force: bool,
+    ) -> R<Option<f64>> {
+        Ok(self
+            .engine
+            .record_progress_for_version(
+                &item_id,
+                Some(&expected_hash),
+                &block_id,
+                offset,
+                at_end,
+                force,
+            )?
+            .map(|l| l.progression))
+    }
+
     /// Reports the page a PDF view shows (0-based) out of `page_count`;
     /// returns the overall progression. Throttled unless `force`.
     pub fn record_page_progress(

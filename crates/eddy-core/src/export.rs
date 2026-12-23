@@ -419,10 +419,9 @@ impl Engine {
                     );
                 }
                 Err(e) => {
-                    self.inner.platform.log(
-                        LogLevel::Info,
-                        &format!("export skipped unreachable image {src}: {e}"),
-                    );
+                    self.inner
+                        .platform
+                        .log(LogLevel::Info, &skipped_image_log(src, &e));
                 }
             }
         }
@@ -628,7 +627,7 @@ impl Engine {
                 if let Err(e) = inner.fetch_full_text(&item_id, true).await {
                     inner.platform.log(
                         LogLevel::Info,
-                        &format!("export full-text fetch skipped for {item_id}: {e}"),
+                        &format!("export full-text fetch skipped for {item_id}: {}", e.code()),
                     );
                 }
             } else if row.item.current_version.is_none() {
@@ -771,15 +770,76 @@ fn ensure_parent_dir(dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_to_destination(src: &Path, dest: &Path) -> Result<()> {
+fn skipped_image_log(src: &str, error: &EngineError) -> String {
+    let host = url::Url::parse(src)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+    format!(
+        "export skipped unreachable image ({host}, {})",
+        error.code()
+    )
+}
+
+// Keep the destination intact until the entire export succeeds. Dropping
+// NamedTempFile removes partial output, including on a failed rename.
+fn write_export(
+    dest: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     ensure_parent_dir(dest)?;
-    std::fs::copy(src, dest)
-        .map_err(|e| EngineError::Invalid(format!("Could not write exported file: {e}")))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let failed = |e| EngineError::Invalid(format!("Could not write exported file: {e}"));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+    write(tmp.as_file_mut()).map_err(failed)?;
+    tmp.persist(dest).map_err(|e| failed(e.error))?;
     Ok(())
 }
 
+fn copy_to_destination(src: &Path, dest: &Path) -> Result<()> {
+    write_export(dest, |out| {
+        std::io::copy(&mut std::fs::File::open(src)?, out)?;
+        Ok(())
+    })
+}
+
 fn write_bytes_to_destination(bytes: &[u8], dest: &Path) -> Result<()> {
-    ensure_parent_dir(dest)?;
-    std::fs::write(dest, bytes)
-        .map_err(|e| EngineError::Invalid(format!("Could not write exported file: {e}")))
+    write_export(dest, |out| std::io::Write::write_all(out, bytes))
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn image_log_keeps_only_host_and_category() {
+        let src = "https://user:secret@images.example:8080/private/path?token=sentinel#fragment";
+        let log = skipped_image_log(src, &EngineError::Network(src.into()));
+        assert!(log == "export skipped unreachable image (images.example, network)");
+        assert!(!skipped_image_log("data:sentinel", &EngineError::NotFound).contains("sentinel"));
+    }
+
+    #[test]
+    fn partial_exports_are_removed_and_successful_files_are_handed_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.epub");
+        std::fs::write(&dest, b"old").unwrap();
+        assert!(
+            write_export(&dest, |out| {
+                std::io::Write::write_all(out, b"partial")?;
+                Err(std::io::Error::other("write failed"))
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        write_bytes_to_destination(b"complete", &dest).unwrap();
+        let moved = dir.path().join("moved.epub");
+        std::fs::rename(dest, &moved).unwrap();
+        assert_eq!(std::fs::read(moved).unwrap(), b"complete");
+    }
 }

@@ -80,6 +80,11 @@ pub async fn execute(engine: &Engine, request: Request, progress: ProgressFn) ->
                 item(engine, id)?;
             }
             match mark {
+                Mark::Opened => {
+                    for id in &ids {
+                        engine.set_read(id, true).await?;
+                    }
+                }
                 Mark::Read => engine.mark_read(&ids)?,
                 Mark::Unread => engine.mark_unread(&ids)?,
                 Mark::Star | Mark::Unstar => {

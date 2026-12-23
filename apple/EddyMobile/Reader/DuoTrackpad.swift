@@ -144,6 +144,28 @@ private struct PadSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: TouchArea, coordinator: ()) { view.pad.driver.stop() }
 }
 
+@MainActor @Observable
+final class WebScrollProgress {
+    private(set) var fraction = 0.0
+    @ObservationIgnored private weak var observed: UIScrollView?
+    @ObservationIgnored private var observation: AnyCancellable?
+
+    func attach(_ view: UIScrollView?) {
+        guard observed !== view || (view == nil && observation != nil) else { return }
+        observation = nil
+        observed = view
+        guard let view else { return }
+        fraction = DuoScrollDriver.fraction(view)
+        observation = view.publisher(for: \.contentOffset).map { _ in () }
+            .merge(with: view.publisher(for: \.contentSize).map { _ in () },
+                   view.publisher(for: \.bounds).map { _ in () })
+            .receive(on: RunLoop.main)
+            .compactMap { [weak view] in view.map { DuoScrollDriver.fraction($0) } }
+            .removeDuplicates()
+            .sink { [weak self] in self?.fraction = $0 }
+    }
+}
+
 struct DuoTrackpad: View {
     let session: ReadingSession
     let web: BrowserPage?
@@ -158,7 +180,7 @@ struct DuoTrackpad: View {
     @Environment(\.paneInsets) private var insets
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var driver = DuoScrollDriver()
-    @State private var webProgress = 0.0
+    @State private var webProgress = WebScrollProgress()
 
     private func scroll() -> UIScrollView? {
         if let web { return web.view.scrollView }
@@ -173,7 +195,7 @@ struct DuoTrackpad: View {
     }
 
     private var fraction: Double {
-        if web != nil { return webProgress }
+        if web != nil { return webProgress.fraction }
         if let pageCount { return pageCount == 1 ? 1 : Double(session.page) / Double(pageCount - 1) }
         return min(1, max(0, session.progress))
     }
@@ -225,25 +247,19 @@ struct DuoTrackpad: View {
                 }
                 .accessibilityAction(named: "Previous") { turn(false) }
                 .accessibilityAction(named: "Next") { turn(true) }
-            if let web {
-                let view = web.view.scrollView
-                progress
-                    .onReceive(view.publisher(for: \.contentOffset).map { _ in () }
-                        .merge(with: view.publisher(for: \.contentSize).map { _ in () },
-                               view.publisher(for: \.bounds).map { _ in () })
-                        .receive(on: RunLoop.main)) { webProgress = DuoScrollDriver.fraction(view) }
-            } else {
-                progress
-            }
+            progress
         }
         .padding(.horizontal, 10)
         .padding(.top, 12)
         .padding(.bottom, max(10, insets.bottom))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.page)
-        .onChange(of: web != nil) { driver.stop() }
+        .onChange(of: web?.view.scrollView, initial: true) { _, view in
+            driver.stop()
+            webProgress.attach(view)
+        }
         .onChange(of: session.showsPDF) { driver.stop() }
-        .onDisappear { driver.stop() }
+        .onDisappear { driver.stop(); webProgress.attach(nil) }
     }
 
     private var progress: some View {

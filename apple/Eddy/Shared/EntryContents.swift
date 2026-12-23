@@ -158,6 +158,7 @@ struct EntryContents: View {
 
     @State private var query = ""
     @State private var outline: [OutlineEntry] = []
+    @State private var outlineGeneration = 0
     @State private var outlineSelection: OutlineEntry.ID?
 
     var body: some View {
@@ -370,19 +371,23 @@ struct EntryContents: View {
     }
 
     private func loadOutline() async {
-        guard !entry.isSeries, let itemID = entry.resumeItemId else {
-            outline = []
-            return
+        guard !Task.isCancelled else { return }
+        outlineGeneration += 1
+        let generation = outlineGeneration
+        outline = []
+        outlineSelection = nil
+        guard !entry.isSeries, let itemID = entry.resumeItemId else { return }
+        var bookmarks: [OutlineEntry] = []
+        if entry.kind == .pdf, let url = await model.contentFile(itemID) {
+            guard !Task.isCancelled, generation == outlineGeneration else { return }
+            bookmarks = await Task.detached { OutlineEntry.bookmarks(of: PDFDocument(url: url)) }.value
         }
-        if entry.kind == .pdf {
-            var bookmarks: [OutlineEntry] = []
-            if let url = await model.contentFile(itemID) {
-                bookmarks = await Task.detached { OutlineEntry.bookmarks(of: PDFDocument(url: url)) }.value
-            }
-            outline = OutlineEntry.pdf(bookmarks: bookmarks, text: await model.document(itemID))
-        } else {
-            outline = OutlineEntry.headings(of: await model.document(itemID))
-        }
+        guard !Task.isCancelled, generation == outlineGeneration else { return }
+        let document = await model.document(itemID)
+        guard !Task.isCancelled, generation == outlineGeneration else { return }
+        outline = entry.kind == .pdf
+            ? OutlineEntry.pdf(bookmarks: bookmarks, text: document)
+            : OutlineEntry.headings(of: document)
     }
 
     /// Chapter titles often carry their own number; the list shows it already.

@@ -5,7 +5,7 @@ import SwiftUI
 /// request and one decoded image serve all visible rows for a subscription.
 @MainActor @Observable
 final class MobileFeedIcons {
-    private let engine: EddyEngine
+    private weak var engine: EddyEngine?
     private let images = NSCache<NSString, MobileSiteIcon>()
     @ObservationIgnored private var pending: [String: Task<MobileSiteIcon?, Never>] = [:]
     @ObservationIgnored private var missing: Set<String> = []
@@ -21,6 +21,7 @@ final class MobileFeedIcons {
     }
 
     func icon(for id: String) async -> MobileSiteIcon? {
+        guard let engine else { return nil }
         if let image = cached(id) { return image }
         if missing.contains(id) { return nil }
         if let loading = pending[id] { return await loading.value }

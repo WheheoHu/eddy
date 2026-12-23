@@ -1547,3 +1547,30 @@ fn out_of_order_state_ops_apply_when_item_arrives_later() {
     let row2 = s2.item("a").unwrap().unwrap();
     assert!(row2.item.read && row2.item.finished);
 }
+
+#[test]
+fn older_upload_and_echo_cannot_ack_a_regenerated_artifact() {
+    let (_dir, s) = store();
+    let write = |payload| {
+        s.put_ai_artifact("key", "i", "summary", "v", Some("en"), None, payload, true)
+            .unwrap();
+    };
+    write("first");
+    let old = s.unuploaded_ai_artifacts().unwrap().pop().unwrap();
+    write("second");
+    s.mark_ai_artifacts_uploaded(&[(old.0, old.7)]).unwrap();
+    s.apply_remote(&op(
+        1,
+        "hub",
+        Entity::Artifact,
+        "key",
+        fields::CREATE,
+        json!({"item_id":"i","kind":"summary","content_hash":"v","lang":"en","payload":"first"}),
+    ))
+    .unwrap();
+    let new = s.unuploaded_ai_artifacts().unwrap().pop().unwrap();
+    assert_eq!(new.6, "second");
+    assert!(new.7 > old.7);
+    s.mark_ai_artifacts_uploaded(&[(new.0, new.7)]).unwrap();
+    assert!(s.unuploaded_ai_artifacts().unwrap().is_empty());
+}

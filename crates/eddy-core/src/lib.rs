@@ -14,6 +14,7 @@ mod hub;
 mod images;
 mod import;
 mod media;
+mod media_policy;
 mod native_host;
 mod pdf_layout;
 mod pdf_listing;
@@ -22,7 +23,7 @@ mod platform;
 mod progress;
 mod routing;
 mod rules;
-pub use routing::{AiPlan, RunOptions};
+pub use routing::{AiPlan, RunOptions, TranslationRun};
 mod save_text;
 mod search;
 mod server;
@@ -31,7 +32,8 @@ mod upstream;
 mod video;
 
 pub use ai::{
-    AiRole, AiTestResult, BatchCallback, ItemTagsResult, SummaryResult, TagInfo, TranslationResult,
+    AiKeyAction, AiRole, AiSettingsSnapshot, AiTestResult, BatchCallback, ItemTagsResult,
+    SummaryResult, TagInfo, TranslationResult,
 };
 pub use collection::{CollectionEntry, CollectionKind};
 pub use content::LoadedDocument;
@@ -57,8 +59,8 @@ pub use eddy_video::{
     VideoStageRole, is_video_file_path, is_video_url,
 };
 pub use engine::{
-    Engine, EngineOptions, EngineStatus, Mode, RefreshSummary, SourceInfo, SourceStats, SyncPhase,
-    SyncProgress,
+    Engine, EngineOptions, EngineStatus, Mode, RefreshSummary, SourceInfo, SourceStats, SyncBlock,
+    SyncPhase, SyncProgress,
 };
 pub use erase::SignOut;
 pub use export::{
@@ -73,6 +75,7 @@ pub use import::{
     PdfText,
 };
 pub use media::{GalleryEntry, GalleryScope};
+pub use media_policy::MediaEgressPolicy;
 pub use native_host::{CHROME_EXTENSION_ID, NATIVE_HOST_NAME, install_native_host};
 pub use platform::{LogLevel, MemoryPlatform, Platform};
 pub use progress::{ResumePoint, SeriesInfo};
@@ -127,6 +130,11 @@ pub enum EngineError {
     /// Client and server speak incompatible protocol versions.
     #[error("{0}")]
     UpgradeRequired(String),
+    #[error("{message}")]
+    ProviderChanged {
+        target_server: bool,
+        message: String,
+    },
     #[error("{0}")]
     Invalid(String),
 }
@@ -144,6 +152,7 @@ impl EngineError {
             EngineError::Offline(_) => "offline",
             EngineError::Unauthorized => "unauthorized",
             EngineError::UpgradeRequired(_) => "upgrade_required",
+            EngineError::ProviderChanged { .. } => "provider_changed",
             EngineError::Invalid(_) => "invalid",
         }
     }

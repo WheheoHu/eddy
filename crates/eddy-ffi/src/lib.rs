@@ -25,34 +25,43 @@ pub use views::*;
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum EddyError {
-    #[error("还没有连接 FreshRSS，请先在设置里填写。")]
-    NotConfigured,
-    #[error("找不到这篇内容。")]
-    NotFound,
+    #[error("{message}")]
+    NotConfigured { message: String },
+    #[error("{message}")]
+    NotFound { message: String },
     /// The sync server cannot be reached. Local work continues.
-    #[error("{0}")]
-    Offline(String),
+    #[error("{message}")]
+    Offline { message: String },
     /// The server no longer accepts this device: pair again.
-    #[error("{0}")]
-    Unauthorized(String),
+    #[error("{message}")]
+    Unauthorized { message: String },
     /// Client and server versions are too far apart to sync.
-    #[error("{0}")]
-    UpgradeRequired(String),
-    #[error("{0}")]
-    Failed(String),
+    #[error("{message}")]
+    UpgradeRequired { message: String },
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    ProviderChanged {
+        target_server: bool,
+        message: String,
+    },
 }
 
 impl From<EngineError> for EddyError {
     fn from(e: EngineError) -> Self {
+        let message = e.to_string();
         match e {
-            EngineError::NotConfigured => EddyError::NotConfigured,
-            EngineError::NotFound => EddyError::NotFound,
-            EngineError::Offline(_) => EddyError::Offline(e.to_string()),
-            EngineError::Unauthorized => EddyError::Unauthorized(e.to_string()),
-            EngineError::UpgradeRequired(_) => EddyError::UpgradeRequired(e.to_string()),
-            other => EddyError::Failed(other.to_string()),
+            EngineError::NotConfigured => Self::NotConfigured { message },
+            EngineError::NotFound => Self::NotFound { message },
+            EngineError::Offline(_) => Self::Offline { message },
+            EngineError::Unauthorized => Self::Unauthorized { message },
+            EngineError::UpgradeRequired(_) => Self::UpgradeRequired { message },
+            EngineError::ProviderChanged { target_server, .. } => Self::ProviderChanged {
+                target_server,
+                message,
+            },
+            _ => Self::Failed { message },
         }
     }
 }
@@ -62,12 +71,24 @@ type R<T> = Result<T, EddyError>;
 /// Implemented by the host app: keychain access and logging.
 #[uniffi::export(with_foreign)]
 pub trait PlatformServices: Send + Sync {
+    fn secrets_available(&self) -> bool;
     fn secret_get(&self, key: String) -> Option<String>;
     fn secret_set(&self, key: String, value: String) -> bool;
-    fn secret_delete(&self, key: String);
+    fn secret_update(
+        &self,
+        values: std::collections::HashMap<String, String>,
+        removing: Vec<String>,
+    ) -> bool;
+    fn secret_delete(&self, key: String) -> bool;
     /// Forgets every secret, for signing out.
-    fn secret_clear(&self);
+    fn secret_clear(&self) -> bool;
     fn log(&self, level: String, message: String);
+}
+
+#[derive(uniffi::Record)]
+pub struct RenderedPage {
+    pub html: String,
+    pub authenticated: bool,
 }
 
 /// Implemented by the host app: renders a page in a WebView (JavaScript,
@@ -75,7 +96,7 @@ pub trait PlatformServices: Send + Sync {
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait WebPageRenderer: Send + Sync {
-    async fn render(&self, url: String) -> Option<String>;
+    async fn render(&self, url: String) -> Option<RenderedPage>;
 }
 
 struct RendererAdapter(Arc<dyn WebPageRenderer>);
@@ -83,7 +104,14 @@ struct RendererAdapter(Arc<dyn WebPageRenderer>);
 #[async_trait::async_trait]
 impl eddy_core::WebRenderer for RendererAdapter {
     async fn render(&self, url: &str) -> Option<String> {
-        self.0.render(url.to_string()).await
+        self.render_with_session(url).await.map(|p| p.0)
+    }
+
+    async fn render_with_session(&self, url: &str) -> Option<(String, bool)> {
+        self.0
+            .render(url.to_string())
+            .await
+            .map(|p| (p.html, p.authenticated))
     }
 }
 
@@ -149,6 +177,10 @@ pub fn install_native_host(host_path: String) -> Result<Vec<String>, EddyError> 
 struct PlatformAdapter(Arc<dyn PlatformServices>);
 
 impl Platform for PlatformAdapter {
+    fn secrets_available(&self) -> bool {
+        self.0.secrets_available()
+    }
+
     fn secret_get(&self, key: &str) -> Option<String> {
         self.0.secret_get(key.to_string())
     }
@@ -157,11 +189,24 @@ impl Platform for PlatformAdapter {
         self.0.secret_set(key.to_string(), value.to_string())
     }
 
-    fn secret_delete(&self, key: &str) {
+    fn secret_update(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        let mut values = std::collections::HashMap::new();
+        let mut removing = Vec::new();
+        for &(key, value) in changes {
+            if let Some(value) = value {
+                values.insert(key.to_owned(), value.to_owned());
+            } else {
+                removing.push(key.to_owned());
+            }
+        }
+        self.0.secret_update(values, removing)
+    }
+
+    fn secret_delete(&self, key: &str) -> bool {
         self.0.secret_delete(key.to_string())
     }
 
-    fn secret_clear(&self) {
+    fn secret_clear(&self) -> bool {
         self.0.secret_clear()
     }
 
@@ -234,6 +279,7 @@ impl EddyEngine {
             EngineOptions {
                 default_cache_limit,
                 server_role: false,
+                media_egress_policy: Default::default(),
             },
         )?;
         engine.set_pdf_reader(Some(Arc::new(eddy_pdf::PdfiumReader::new())));

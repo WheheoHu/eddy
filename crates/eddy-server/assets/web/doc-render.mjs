@@ -113,6 +113,16 @@ export function codeLanguageDisplayName(language) {
   return token.charAt(0).toUpperCase() + token.slice(1);
 }
 
+export function externalUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value.trim())) return null;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 export function sanitizeHref(href) {
   if (!href || typeof href !== "string") return null;
   const trimmed = href.trim();
@@ -259,6 +269,29 @@ export function imageProxyUrl(src, pageUrl) {
   return url;
 }
 
+// Keep legacy offline copies consistent with eddy-ai's without_source_echo.
+// Only trim an entire source at an edge, never an inline quote.
+function stripSourceEcho(source, text) {
+  const body = text.trim();
+  if (!source || body.length <= source.length) return text;
+  const sourceLabel = /^(?:original|source|原文)\s*[:：]\s*/i;
+  const translatedLabel = /^(?:translation|译文|譯文|翻译|翻譯)\s*[:：]\s*/i;
+  const start = body.replace(sourceLabel, "");
+  const rest = start.slice(source.length).replace(/^[ \t\r]+/, "");
+  let other;
+  if (start.startsWith(source) && (rest.startsWith("\n") ||
+      (sourceLabel.test(body) && translatedLabel.test(rest)))) {
+    other = rest.trim();
+  } else if (body.endsWith(source)) {
+    const before = body.slice(0, -source.length).replace(/[ \t\r]+$/, "");
+    const split = before.lastIndexOf("\n");
+    if (split < 0 || before.slice(split + 1).trim().replace(sourceLabel, "")) return text;
+    other = before.slice(0, split).trim();
+  } else return text;
+  const translation = other.replace(translatedLabel, "");
+  return /\p{Alphabetic}/u.test(translation) ? translation : text;
+}
+
 function renderTranslationHtml(text, original = []) {
   if (!text?.trim()) return "";
   // Match runs_plain_text in eddy-model. Unchanged segments keep their
@@ -271,6 +304,7 @@ function renderTranslationHtml(text, original = []) {
     }
     return run.text;
   }).join("").trim();
+  text = stripSourceEcho(source, text);
   if (text.trim() === source) return "";
   const runs = parseTranslatedRuns(text);
   return `<div class="block-translation">${renderRunsHtml(runs)}</div>`;

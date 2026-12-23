@@ -275,7 +275,8 @@ final class TableAttachment: NSTextAttachment {
     private lazy var naturalSize: CGSize = {
         let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: 0, loadImage: nil))
         let fit = host.fittingSize
-        return CGSize(width: ceil(fit.width), height: min(ceil(fit.height), 2400))
+        // Vertical scrolling belongs to the article, so reserve every row.
+        return CGSize(width: ceil(fit.width), height: ceil(fit.height))
     }()
 
     private func extraColPadding(for boxWidth: CGFloat) -> CGFloat {
@@ -291,7 +292,7 @@ final class TableAttachment: NSTextAttachment {
         let fit = host.fittingSize
         let docSize = CGSize(
             width: max(ceil(fit.width), boxWidth - 2),
-            height: min(max(ceil(fit.height), naturalSize.height), 2400)
+            height: max(ceil(fit.height), naturalSize.height)
         )
         host.sizingOptions = []
         host.frame = CGRect(origin: .zero, size: docSize)

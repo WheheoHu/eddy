@@ -141,10 +141,9 @@ impl Inner {
             .map_err(|e| EngineError::Network(e.to_string()))?;
         let (ingested, _) = self.ingest_page(
             item_id,
-            &page.html,
-            &page.final_url,
+            (&page).into(),
             ContentOrigin::Extracted,
-            true,
+            Some(&row.item.title),
         )?;
         self.switch_version(item_id, &ingested)?;
         self.after_ingest(item_id, &ingested);
@@ -166,12 +165,26 @@ impl Engine {
         at_end: bool,
         force: bool,
     ) -> Result<Option<Locator>> {
+        self.record_progress_for_version(item_id, None, block_id, offset, at_end, force)
+    }
+
+    /// Ignores a delayed renderer callback after the item changed versions.
+    pub fn record_progress_for_version(
+        &self,
+        item_id: &str,
+        expected_hash: Option<&str>,
+        block_id: &str,
+        offset: u32,
+        at_end: bool,
+        force: bool,
+    ) -> Result<Option<Locator>> {
         let inner = &self.inner;
         let Some(doc) = inner.current_document(item_id)? else {
             return Ok(None);
         };
         // A PDF's position is its page; its text view must not replace it.
-        if doc.version.raw_mime == PDF_MIME {
+        if expected_hash.is_some_and(|h| h != doc.version.hash) || doc.version.raw_mime == PDF_MIME
+        {
             return Ok(None);
         }
         let Some(mut locator) = locator_at(&doc.document, &doc.version.hash, block_id, offset)
@@ -227,9 +240,12 @@ impl Inner {
         force: bool,
     ) -> Result<Option<Locator>> {
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
+        if row.item.current_version.as_deref() != Some(&locator.content_hash) {
+            return Ok(None);
+        }
         let finishes = locator.progression >= FINISHED_AT && !row.item.finished;
         {
-            let mut last = self.progress_throttle.lock();
+            let last = self.progress_throttle.lock();
             if let Some((when, progression)) = last.get(item_id)
                 && !force
                 && !finishes
@@ -238,22 +254,25 @@ impl Inner {
             {
                 return Ok(Some(locator));
             }
-            last.insert(item_id.to_string(), (Instant::now(), locator.progression));
         }
-        self.record(
+        let progress = self.local_op(
             Entity::Progress,
             item_id,
             fields::LOCATOR,
             serde_json::to_value(&locator)?,
-            false,
-        )?;
-        self.store.meta_set(
-            &format!("local_progress:{item_id}"),
-            &serde_json::to_string(&locator)?,
-        )?;
-        if finishes {
-            self.record(Entity::Item, item_id, fields::FINISHED, true.into(), false)?;
+        );
+        let finish =
+            finishes.then(|| self.local_op(Entity::Item, item_id, fields::FINISHED, true.into()));
+        if !self
+            .store
+            .record_local_progress(&locator.content_hash, &progress, finish.as_ref())?
+        {
+            return Ok(None);
         }
+        self.progress_throttle
+            .lock()
+            .insert(item_id.to_string(), (Instant::now(), locator.progression));
+        self.schedule_push();
         Ok(Some(locator))
     }
 }

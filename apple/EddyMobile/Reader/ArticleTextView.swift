@@ -244,7 +244,7 @@ struct ArticleTextView: UIViewRepresentable {
             if let link = BrowserLink(url) {
                 return UIAction(title: "Open in Eddy") { [weak self] _ in self?.owner.session.browser = link }
             }
-            guard url.scheme == "epub" else { return defaultAction }
+            guard url.scheme == "epub" else { return nil }
             guard let id = try? owner.session.engine.itemForLink(url: url.absoluteString) else { return nil }
             return UIAction(title: "Open Chapter") { [weak self] _ in self?.owner.navigate(id) }
         }

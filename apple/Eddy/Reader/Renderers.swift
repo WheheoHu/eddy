@@ -26,7 +26,7 @@ enum RendererRegistry {
     static let media = RendererEntry(id: "media", title: "Media", icon: "play.rectangle", supports: { $0.inGallery || $0.item.url.map(isMediaUrl(url:)) == true })
     static let pdf = RendererEntry(id: "pdf", title: "PDF", icon: "doc.richtext", supports: { $0.item.format == .pdf })
     static let article = RendererEntry(id: "article", title: "Reader", icon: "doc.plaintext", supports: { $0.document?.blocks.isEmpty == false })
-    static let web = RendererEntry(id: "web", title: "Web Page", icon: "safari", supports: { $0.item.url != nil })
+    static let web = RendererEntry(id: "web", title: "Web Page", icon: "safari", supports: { $0.item.webURL != nil })
 
     static let all: [RendererEntry] = [media, pdf, article, web]
 
@@ -87,8 +87,9 @@ struct WebPageView: NSViewRepresentable {
     var onLink: ((URL) -> Void)?
     /// The address the page is at and its title, as they change.
     var onPage: ((URL?, String?) -> Void)?
-    /// A page finished loading, the first or one it moved on to.
-    var onLoad: (() -> Void)?
+    /// Mirror the translator's reset on navigation, including SPA history
+    /// changes. The flag says the new page is ready for manual requests.
+    var onNavigation: ((_ ready: Bool) -> Void)?
 
     func makeNSView(context: Context) -> GestureContainer {
         WebWarmUp.finish()
@@ -114,10 +115,8 @@ struct WebPageView: NSViewRepresentable {
         view.onLink = onLink
         view.onPage = onPage
         translator?.webView = view
-        view.onLoad = { [weak translator, onLoad] in
-            translator?.pageLoaded()
-            onLoad?()
-        }
+        view.translator = translator
+        view.onNavigation = onNavigation
         view.wantsFocus = focused
         if view.appearance?.name != appearance?.name { view.appearance = appearance }
         // Only another item's page is loaded: a page that redirected or
@@ -127,15 +126,19 @@ struct WebPageView: NSViewRepresentable {
 
     static func dismantleNSView(_ container: GestureContainer, coordinator: ()) {
         container.tracker.cancel()
+        guard let view = container.content as? ReaderWebView else { return }
+        view.onNavigation = nil
+        view.onPage = nil
+        view.translator = nil
     }
 }
 
 final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
+    weak var translator: WebTranslator?
     weak var tracker: EdgeGestureTracker?
     var onEscape: (() -> Void)?
     var onFocus: (() -> Void)?
-    /// A page finished loading.
-    var onLoad: (() -> Void)?
+    var onNavigation: ((_ ready: Bool) -> Void)?
     var onLink: ((URL) -> Void)?
     var onPage: ((URL?, String?) -> Void)?
     /// The address asked for, which the page may have moved on from.
@@ -143,6 +146,7 @@ final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     private var observations: [NSKeyValueObservation] = []
 
     func show(_ url: URL) {
+        guard url.isWebLink else { return }
         shown = url
         load(URLRequest(url: url))
     }
@@ -153,24 +157,47 @@ final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
 
     func observePage() {
         observations = [
-            observe(\.url) { view, _ in MainActor.assumeIsolated { view.onPage?(view.url, view.title) } },
+            observe(\.url, options: [.old, .new]) { view, change in
+                MainActor.assumeIsolated {
+                    if change.oldValue != change.newValue {
+                        view.translator?.pageURLChanged()
+                        view.onNavigation?(!view.isLoading)
+                    }
+                    view.onPage?(view.url, view.title)
+                }
+            },
             observe(\.title) { view, _ in MainActor.assumeIsolated { view.onPage?(view.url, view.title) } },
         ]
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        translator?.pageWillNavigate()
+        onNavigation?(false)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        translator?.pageWillNavigate()
+        onNavigation?(false)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        onLoad?()
+        translator?.pageLoaded()
+        onNavigation?(true)
     }
 
     /// Links in frames, jumps within the page and links that open a new
     /// window (handled below) are followed as WebKit does.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        // Let WebKit load embedded frames, but never hand off an app
+        // scheme or navigate the top-level document to a non-web URL.
+        if navigationAction.targetFrame?.isMainFrame == false, navigationAction.navigationType != .linkActivated {
+            return decisionHandler(.allow)
+        }
+        guard let url = navigationAction.request.url, url.isWebLink else { return decisionHandler(.cancel) }
         guard navigationAction.navigationType == .linkActivated,
-              navigationAction.targetFrame?.isMainFrame == true,
-              let url = navigationAction.request.url,
-              !isSamePage(url)
+              navigationAction.targetFrame?.isMainFrame == true, !isSamePage(url)
         else { return decisionHandler(.allow) }
-        guard onLink != nil || !url.isWebLink || navigationAction.modifierFlags.contains(.command) else {
+        guard onLink != nil || navigationAction.modifierFlags.contains(.command) else {
             return decisionHandler(.allow)
         }
         decisionHandler(.cancel)
@@ -187,7 +214,8 @@ final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func open(_ url: URL, _ modifiers: NSEvent.ModifierFlags) {
-        if let onLink, url.isWebLink, !modifiers.contains(.command) {
+        guard url.isWebLink else { return }
+        if let onLink, !modifiers.contains(.command) {
             onLink(url)
         } else {
             NSWorkspace.shared.open(url)
@@ -237,9 +265,20 @@ final class ReaderWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     }
 }
 
+extension ItemView {
+    var webURL: URL? {
+        guard let url, let address = URL(string: url), address.isWebLink else { return nil }
+        return address
+    }
+}
+
 extension URL {
-    /// A page a web view can show.
-    var isWebLink: Bool { scheme == "http" || scheme == "https" }
+    /// Only web pages may leave the reader for WebKit or the default browser.
+    var isWebLink: Bool {
+        guard let scheme = scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = host(percentEncoded: false), !host.isEmpty else { return false }
+        return !host.contains(where: { $0.isWhitespace })
+    }
 
     var withoutFragment: URL {
         guard var components = URLComponents(url: self, resolvingAgainstBaseURL: false) else { return self }

@@ -197,6 +197,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE devices ADD COLUMN client_kind TEXT NOT NULL DEFAULT 'pending';
     "#,
+    // Acknowledgements identify the exact generation that was uploaded.
+    r#"
+    ALTER TABLE ai_artifacts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// How many migrations this build knows: the schema version it writes.

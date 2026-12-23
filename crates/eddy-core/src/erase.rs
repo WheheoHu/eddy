@@ -55,7 +55,11 @@ pub(crate) fn finish_pending(dir: &Path, platform: &dyn Platform) -> Result<()> 
     if !marker.exists() {
         return Ok(());
     }
-    platform.secret_clear();
+    if !platform.secret_clear() {
+        return Err(EngineError::Invalid(
+            "Could not clear saved credentials. Eddy will retry on next open.".into(),
+        ));
+    }
     for name in OWNED.iter().chain([&MARKER]) {
         let path = dir.join(name);
         let removed = match std::fs::symlink_metadata(&path) {
@@ -121,7 +125,12 @@ impl Engine {
             .map_err(|e| EngineError::Invalid(format!("无法清除本机数据：{e}")))?;
         self.stop_live_sync();
         self.forget_on_server(UNPAIR).await;
-        inner.platform.secret_clear();
+        if !inner.platform.secret_clear() {
+            inner.platform.log(
+                LogLevel::Warn,
+                "Could not clear saved credentials. Will retry on next open.",
+            );
+        }
         *inner.upstream.write() = None;
         *inner.direct.write() = None;
         inner
@@ -148,5 +157,38 @@ impl Engine {
                 "the server was not told this device left: no answer",
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Denied;
+
+    impl Platform for Denied {
+        fn secret_get(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn secret_set(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn secret_delete(&self, _: &str) -> bool {
+            false
+        }
+        fn secret_clear(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn failed_clear_retains_marker_until_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(finish_pending(dir.path(), &Denied).is_err());
+        assert!(marker.exists());
+        finish_pending(dir.path(), &crate::MemoryPlatform::default()).unwrap();
+        assert!(!marker.exists());
     }
 }

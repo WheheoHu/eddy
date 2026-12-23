@@ -62,6 +62,13 @@ async fn main() {
             store
                 .remove_device(id)
                 .unwrap_or_else(|e| fail(&e.to_string()));
+            // The serving process has its own in-memory broadcast channel.
+            store
+                .meta_set(
+                    eddy_server::REVOCATION_EPOCH,
+                    &eddy_model::ids::new_local_id(),
+                )
+                .unwrap_or_else(|e| fail(&e.to_string()));
         }
         other => fail(&format!("unknown command {other}")),
     }

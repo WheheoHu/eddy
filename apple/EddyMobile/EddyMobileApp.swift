@@ -43,81 +43,73 @@ enum ReaderFixture {
 }
 #endif
 
-@main
-struct EddyMobileApp: App {
-    @Environment(\.scenePhase) private var phase
-    @State private var model: MobileModel?
-    @State private var initialReading: MobileReading?
-    @State private var failed = false
-    @State private var attempt = 0
-
-    private let initialOpen: Task<EddyEngine, Error>?
+/// All windows share one open. Never retain a completed Task's engine result
+/// across sign-out, or reopen the directory while a reader still owns it.
+@MainActor @Observable
+final class MobileLibrary {
+    private(set) var model: MobileModel?
+    private(set) var initialReading: MobileReading?
+    private(set) var failed = false
+    private var opening = false
+    #if DEBUG
+    private var loadedFixture = false
+    #endif
+    @ObservationIgnored private weak var retired: EddyEngine?
 
     init() {
         MobilePerformance.signposter.emitEvent("App init")
         #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
            ProcessInfo.processInfo.environment["EDDY_UI_TEST_ID"] == nil {
-            initialOpen = nil
             return
         }
         #endif
         // Overlap the local open with scene creation. All windows share this task.
-        initialOpen = Self.startOpening()
+        open()
+    }
+
+    func reopenAfterErase() {
+        guard model?.erased == true else { return }
+        retired = model?.retiredEngine
+        model = nil
+        initialReading = nil
+        Task {
+            await BrowserStorage.clear()
+            open()
+        }
+    }
+
+    func open() {
+        guard !opening, model == nil else { return }
+        opening = true
+        failed = false
+        Task {
+            defer { opening = false }
+            do {
+                let deadline = ContinuousClock.now + .seconds(15)
+                while retired != nil {
+                    guard ContinuousClock.now < deadline else { throw CancellationError() }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                let engine = try await Self.startOpening().value
+                #if DEBUG
+                if ReaderFixture.enabled, !loadedFixture {
+                    initialReading = try await ReaderFixture.load(in: engine)
+                    loadedFixture = true
+                }
+                #endif
+                let opened = MobileModel(engine: engine)
+                model = opened
+                Task { await opened.reload(initial: true) }
+            } catch {
+                failed = true
+            }
+        }
     }
 
     nonisolated private static func startOpening() -> Task<EddyEngine, Error> {
         Task.detached(priority: .userInitiated) {
             try MobilePerformance.measure("Open engine") { try openEngine() }
-        }
-    }
-
-    var body: some Scene {
-        WindowGroup {
-            Group {
-                if let model {
-                    MobilePanes(initialReading: initialReading)
-                        .environment(model)
-                        .onChange(of: phase, initial: true) { _, phase in
-                            model.setActive(phase == .active)
-                        }
-                        .alert("Eddy", isPresented: Binding(
-                            get: { model.message != nil }, set: { if !$0 { model.message = nil } }
-                        )) { Button("OK") {} } message: { Text(model.message ?? "") }
-                } else if failed {
-                    ContentUnavailableView {
-                        Label("Couldn’t Open Library", systemImage: "books.vertical")
-                    } description: {
-                        Text("Check available storage and unlock this device, then try again.")
-                    } actions: {
-                        Button("Try Again") { attempt += 1 }.paneAction()
-                    }
-                } else {
-                    ZStack {
-                        Theme.list.ignoresSafeArea()
-                        ProgressView("Opening Library…")
-                    }
-                }
-            }
-            .tint(Theme.accent)
-            .task(id: attempt) {
-                guard model == nil, let initialOpen else { return }
-                failed = false
-                do {
-                    let engine = try await (attempt == 0 ? initialOpen : Self.startOpening()).value
-                    guard model == nil else { return }
-                    #if DEBUG
-                    if ReaderFixture.enabled { initialReading = try await ReaderFixture.load(in: engine) }
-                    #endif
-                    let opened = MobileModel(engine: engine)
-                    // The first page only needs the engine. Counts, reading history
-                    // and the shelf can arrive independently of the article query.
-                    model = opened
-                    await opened.reload(initial: true)
-                } catch {
-                    failed = true
-                }
-            }
         }
     }
 
@@ -134,5 +126,43 @@ struct EddyMobileApp: App {
         let engine = try EddyCore.openDefault()
         try engine.setWebRenderer(renderer: WebViewRenderer())
         return engine
+    }
+}
+
+@main
+struct EddyMobileApp: App {
+    @Environment(\.scenePhase) private var phase
+    @State private var library = MobileLibrary()
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                if let model = library.model {
+                    MobilePanes(initialReading: library.initialReading)
+                        .environment(model)
+                        .onChange(of: model.erased) { library.reopenAfterErase() }
+                        .onChange(of: phase, initial: true) { _, phase in
+                            model.setActive(phase == .active)
+                        }
+                        .alert("Eddy", isPresented: Binding(
+                            get: { model.message != nil }, set: { if !$0 { model.message = nil } }
+                        )) { Button("OK") {} } message: { Text(model.message ?? "") }
+                } else if library.failed {
+                    ContentUnavailableView {
+                        Label("Couldn’t Open Library", systemImage: "books.vertical")
+                    } description: {
+                        Text("Check available storage and unlock this device, then try again.")
+                    } actions: {
+                        Button("Try Again") { library.open() }.paneAction()
+                    }
+                } else {
+                    ZStack {
+                        Theme.list.ignoresSafeArea()
+                        ProgressView("Opening Library…")
+                    }
+                }
+            }
+            .tint(Theme.accent)
+        }
     }
 }

@@ -7,7 +7,7 @@ struct BrowserLink: Identifiable {
     let id = UUID()
 
     init?(_ url: URL) {
-        guard ["http", "https"].contains(url.scheme?.lowercased()), url.host != nil else { return nil }
+        guard ["http", "https"].contains(url.scheme?.lowercased()), url.host?.isEmpty == false else { return nil }
         self.url = url
     }
 }
@@ -27,6 +27,7 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
     var language = ReadingLanguage.original
     private var revision = 0
     @ObservationIgnored private var location: NSKeyValueObservation?
+    @ObservationIgnored private var activeNavigation: WKNavigation?
     @ObservationIgnored lazy var translator = WebTranslator(model: self, key: UUID().uuidString)
 
     init(url: URL, engine: EddyEngine) {
@@ -41,7 +42,7 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         view.navigationDelegate = self
         location = view.observe(\.url, options: [.new]) { [weak self] _, change in
             guard let url = change.newValue ?? nil, BrowserLink(url) != nil else { return }
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, url != self.url else { return }
                 self.resetPage()
                 self.url = url
@@ -52,6 +53,7 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
 
     func open() {
         guard view.url == nil, !view.isLoading else { return }
+        guard BrowserLink(url) != nil else { busy = false; message = "Invalid web address."; return }
         #if DEBUG
         if ReaderFixture.enabled, url.absoluteString == ReaderFixture.url {
             view.loadHTMLString(ReaderFixture.html, baseURL: url)
@@ -74,8 +76,18 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        activeNavigation = navigation
         resetPage()
         busy = true
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard navigation === activeNavigation else { return }
+        translator.pageWillNavigate()
+    }
+
+    private func removeReaderStyle() {
+        view.evaluateJavaScript("document.getElementById('eddy-reader-style')?.remove()")
     }
 
     func resetPage() {
@@ -85,21 +97,29 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         summarizing = false
         message = nil
         language = .original
+        if reader { removeReaderStyle() } // pushState does not load a fresh document.
         reader = false
-        translator.pageLoaded()
+        translator.pageWillNavigate()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        url = webView.url ?? url
+        guard navigation === activeNavigation else { return }
+        activeNavigation = nil
+        if let next = webView.url, BrowserLink(next) != nil { url = next }
+        message = nil
         shared = BrowserStorage.allowed(url)
         busy = false
         translator.pageLoaded()
         // Pages restored by WebKit may still have the reader stylesheet.
-        view.evaluateJavaScript("document.getElementById('eddy-reader-style')?.remove()")
+        removeReaderStyle()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard navigation === activeNavigation else { return }
+        activeNavigation = nil
         busy = false
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
         message = "Page unavailable. Try reloading or open in Safari."
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -248,9 +268,9 @@ struct InAppBrowser: View {
             BrowserCanvas(page: page)
                 .accessibilityIdentifier("Reader.web")
                 .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { drag in
-                    // In Duo focus, the same rightward swipe reveals the list.
-                    guard focus?.wrappedValue != true else { return }
-                    if drag.startLocation.x < 30, drag.translation.width > 70,
+                    // Without web history, focus mode gives the edge to the list.
+                    guard focus?.wrappedValue != true || page.view.canGoBack else { return }
+                    if drag.startLocation.x <= PaneSwipe.browserEdge, drag.translation.width > 70,
                        drag.translation.width > abs(drag.translation.height) * 2 { back() }
                 })
         }
@@ -353,6 +373,7 @@ struct InAppBrowser: View {
     private var saveButton: some View {
         Button("Save URL to Library", systemImage: "bookmark") {
             let url = page.url
+            guard BrowserLink(url) != nil else { return }
             saving = true
             Task {
                 defer { saving = false }
@@ -370,7 +391,10 @@ struct InAppBrowser: View {
             summaryButton
             saveButton
             Button("Reload", systemImage: "arrow.clockwise") { page.view.reload() }
-            Button("Open in Safari", systemImage: "safari") { UIApplication.shared.open(page.url) }
+            Button("Open in Safari", systemImage: "safari") {
+                guard let link = BrowserLink(page.url) else { return }
+                UIApplication.shared.open(link.url)
+            }
             Divider()
             Toggle("Allow local capture to use login for \(page.url.host ?? "site")", isOn: Binding(
                 get: { page.shared }, set: { _ in

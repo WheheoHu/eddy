@@ -275,7 +275,10 @@ struct GalleryView: View {
             // to have no media, and steps over those itself: the list only
             // grows while it is open, so the item on screen stays put.
             if let id = viewing, entries.contains(where: { $0.id == id }) {
-                MediaViewer(entries: entries, current: Binding(get: { id }, set: { viewing = $0 }), media: media) {
+                MediaViewer(entries: entries, current: Binding(
+                    get: { viewing ?? id },
+                    set: { if viewing == id { viewing = $0 } }
+                ), media: media) {
                     viewing = nil
                 }
             }
@@ -309,6 +312,18 @@ struct GalleryView: View {
             }
         }
         .onChange(of: media.layoutVersion) { relayout() }
+        .onChange(of: model.revealedItem, initial: true) { _, request in
+            guard mode == .gallery, let id = request?.value, let item = model.item(id), model.inGallery(item) else { return }
+            model.revealedItem = nil
+            if entries.contains(where: { $0.id == id }) {
+                model.mediaRequest = nil
+                viewing = id
+            } else {
+                // A result can be outside the current scope or loaded pages.
+                viewing = nil
+                model.play(item)
+            }
+        }
         .onChange(of: model.navigation) { _, request in
             guard case let .gallery(destination) = request?.value else { return }
             model.navigation = nil
@@ -551,7 +566,7 @@ struct GalleryView: View {
             Button("Mark as Read") { model.markRead([item.id]) }
         }
         ArticleSubscriptionMenu(item: item)
-        if let url = item.url.flatMap(URL.init(string:)) {
+        if let url = item.webURL {
             Button("Open in Browser") { NSWorkspace.shared.open(url) }
             Button("Copy Link") {
                 NSPasteboard.general.clearContents()
@@ -597,7 +612,12 @@ struct GalleryView: View {
         loadingMore = true
         let (token, scope, unreadOnly) = (generation, scope, unreadOnly)
         Task {
-            let more = await model.galleryItems(scope, unreadOnly: unreadOnly, offset: entries.count, limit: Self.pageSize)
+            // Kept rows and posts resolved as no-media no longer occupy SQL results.
+            let offset = entries.count { entry in
+                media.set(for: entry)?.status != .noMedia &&
+                    (!unreadOnly || (!entry.item.read && !scrolledPast.contains(entry.id)))
+            }
+            let more = await model.galleryItems(scope, unreadOnly: unreadOnly, offset: offset, limit: Self.pageSize)
             loadingMore = false
             // A reload since then has its own idea of how far the list goes.
             guard token == generation else { return }

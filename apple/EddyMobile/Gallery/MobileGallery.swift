@@ -1,38 +1,78 @@
 import EddyKit
 import SwiftUI
 
-struct MobileGallery: View {
-    let engine: EddyEngine
-    let scope: GalleryScopeView
-    let unreadOnly: Bool
-    let rowHeight: CGFloat
-    let revision: Int
-    let changed: () -> Void
-
-    private struct Selection: Hashable {
+/// The compact and split grids occupy different branches. Retain one live
+/// listing and only lightweight positions for other gallery filters.
+@MainActor @Observable
+final class GalleryBrowser {
+    struct Selection: Hashable {
         let engine: ObjectIdentifier
         let scope: GalleryScopeView
         let unreadOnly: Bool
     }
 
-    var body: some View {
-        GalleryGrid(listing: GalleryListing(engine: engine, scope: scope, unreadOnly: unreadOnly, changed: changed),
-                    rowHeight: rowHeight, revision: revision)
-            .id(Selection(engine: ObjectIdentifier(engine), scope: scope, unreadOnly: unreadOnly))
+    @Observable final class Position {
+        var anchor: String?
+        var openedID: String?
+        var pages: [String: Int] = [:]
+        var tile: (id: String, frame: CGRect)?
+        var hideTile = false
+    }
+
+    struct Session: Identifiable {
+        let id: Selection
+        let listing: GalleryListing
+        let position: Position
+    }
+
+    @ObservationIgnored private var positions: [Selection: Position] = [:]
+    @ObservationIgnored private var current: Session?
+    var opened: Session? {
+        didSet {
+            guard let previous = oldValue, opened == nil else { return }
+            let position = previous.position
+            position.anchor = position.openedID
+            position.openedID = nil
+            position.tile = nil
+            position.hideTile = false
+            previous.listing.setViewing(false)
+        }
+    }
+
+    func session(engine: EddyEngine, scope: GalleryScopeView, unreadOnly: Bool, changed: @escaping () -> Void) -> Session {
+        let key = Selection(engine: ObjectIdentifier(engine), scope: scope, unreadOnly: unreadOnly)
+        if let current, current.id == key { return current }
+        let position = positions[key] ?? Position()
+        positions[key] = position
+        let listing = GalleryListing(engine: engine, scope: scope, unreadOnly: unreadOnly, changed: changed)
+        let session = Session(id: key, listing: listing, position: position)
+        current = session
+        return session
+    }
+
+    func open(_ id: String, in session: Session) {
+        session.listing.setViewing(true)
+        session.position.openedID = id
+        opened = session
+    }
+
+    func releaseLibrary() {
+        current = nil
+        opened = nil
+        positions.removeAll()
     }
 }
 
-private struct GalleryGrid: View {
-    @State var listing: GalleryListing
+struct MobileGallery: View {
+    let browser: GalleryBrowser
+    let session: GalleryBrowser.Session
+    private var listing: GalleryListing { session.listing }
+    private var position: GalleryBrowser.Position { session.position }
     let rowHeight: CGFloat
     let revision: Int
     @Environment(\.displayScale) private var scale
     @State private var viewport: CGFloat = 0
     @State private var rowsAbove = 0
-    @State private var opened: GalleryPost?
-    @State private var lastViewed: String?
-    @State private var tile: (id: String, frame: CGRect)?
-    @State private var hideTile = false
 
     var body: some View {
         let rows = listing.rows
@@ -44,16 +84,14 @@ private struct GalleryGrid: View {
                         HStack(spacing: GalleryRow.gap) {
                             ForEach(row.cells) { cell in
                                 GalleryTile(listing: listing, post: cell.post, pixels: pixels) {
-                                    listing.setViewing(true)
-                                    lastViewed = cell.id
-                                    opened = cell.post
+                                    browser.open(cell.id, in: session)
                                 }
                                 .frame(width: cell.width, height: row.height)
-                                .opacity(hideTile && cell.id == lastViewed ? 0 : 1)
+                                .opacity(position.hideTile && cell.id == position.openedID ? 0 : 1)
                                 .onGeometryChange(for: CGRect?.self) { geometry in
-                                    cell.id == lastViewed ? geometry.frame(in: .global) : nil
+                                    cell.id == position.openedID ? geometry.frame(in: .global) : nil
                                 } action: { frame in
-                                    if let frame, cell.id == lastViewed { tile = (cell.id, frame) }
+                                    if let frame, cell.id == position.openedID { position.tile = (cell.id, frame) }
                                 }
                             }
                         }
@@ -90,9 +128,11 @@ private struct GalleryGrid: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                 viewport = width
                 listing.resize(width: width, height: rowHeight)
-                if let lastViewed {
-                    DispatchQueue.main.async { reveal(lastViewed, proxy: proxy) }
-                }
+                restore(proxy)
+            }
+            .onChange(of: rows.isEmpty) { if !rows.isEmpty { restore(proxy) } }
+            .onChange(of: position.openedID) {
+                if let id = position.openedID ?? position.anchor { reveal(id, proxy: proxy) }
             }
             .onChange(of: rowHeight) {
                 let item = rows.indices.contains(rowsAbove) ? rows[rowsAbove].cells.first?.id : nil
@@ -108,31 +148,25 @@ private struct GalleryGrid: View {
                 GalleryRow.passed(rows, y: geometry.contentOffset.y + geometry.contentInsets.top)
             } action: { before, now in
                 rowsAbove = now
-                guard listing.scrolling, opened == nil, now > before else { return }
+                guard listing.scrolling, position.openedID == nil else { return }
+                if rows.indices.contains(now) { position.anchor = rows[now].id }
+                guard now > before else { return }
                 for row in rows.prefix(now).dropFirst(before) {
                     for cell in row.cells { listing.setRead(cell.post, true) }
                 }
             }
-            .fullScreenCover(item: $opened, onDismiss: {
-                listing.setViewing(false)
-                if let lastViewed { reveal(lastViewed, proxy: proxy) }
-                lastViewed = nil
-                tile = nil
-                hideTile = false
-            }) { first in
-                GalleryViewer(listing: listing, currentID: first.id, hideTile: $hideTile, destination: { id in
-                    tile?.id == id ? tile?.frame : nil
-                }) { id in
-                    guard lastViewed != id else { return }
-                    lastViewed = id
-                    reveal(id, proxy: proxy)
-                }
-            }
+            .onDisappear { listing.setScrolling(false) }
             .alert("Couldn’t Update Media", isPresented: Binding(
-                get: { opened == nil && listing.updateFailed },
+                get: { position.openedID == nil && listing.updateFailed },
                 set: { listing.updateFailed = $0 }
             )) {}
         }
+    }
+
+    private func restore(_ proxy: ScrollViewProxy) {
+        guard let id = position.openedID ?? position.anchor else { return }
+        let anchor: UnitPoint = position.openedID == nil ? .top : .center
+        DispatchQueue.main.async { reveal(id, proxy: proxy, anchor: anchor) }
     }
 
     private func reveal(_ id: String, proxy: ScrollViewProxy, anchor: UnitPoint? = nil) {
@@ -222,8 +256,7 @@ private struct GalleryTile: View {
 }
 
 func galleryWebURL(_ source: String?) -> URL? {
-    guard let source, let url = URL(string: source), let scheme = url.scheme?.lowercased(),
-          ["http", "https"].contains(scheme), url.host != nil else { return nil }
+    guard let source, let url = URL(string: source), BrowserLink(url) != nil else { return nil }
     return url
 }
 

@@ -175,6 +175,12 @@ impl std::fmt::Debug for ChatProvider {
 }
 
 impl ChatProvider {
+    /// Canonical HTTP(S) scheme, host and effective port. The URL parser
+    /// folds default ports and IDNA exactly as for actual requests.
+    pub fn origin(input: &str) -> Result<String, AiError> {
+        Ok(validate_url(input)?.origin().ascii_serialization())
+    }
+
     pub fn new(
         protocol: AiProtocol,
         base_url: &str,

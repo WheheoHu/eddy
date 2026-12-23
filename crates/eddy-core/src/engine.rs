@@ -23,6 +23,8 @@ pub struct EngineOptions {
     /// published as ops for clients, and client-side processing (full text,
     /// AI) is off.
     pub server_role: bool,
+    /// Only image and feed icon downloads use this policy.
+    pub media_egress_policy: crate::MediaEgressPolicy,
 }
 
 impl Default for EngineOptions {
@@ -30,6 +32,7 @@ impl Default for EngineOptions {
         EngineOptions {
             default_cache_limit: 2 * 1024 * 1024 * 1024,
             server_role: false,
+            media_egress_policy: Default::default(),
         }
     }
 }
@@ -44,6 +47,20 @@ pub enum Mode {
     Server,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncBlock {
+    UpgradePending { message: String },
+    UpgradeRequired { message: String },
+    Revoked { message: String },
+    Offline { message: String },
+}
+
+#[derive(Default)]
+pub(crate) struct HubHealth {
+    pub down_since: Option<std::time::Instant>,
+    block: Option<SyncBlock>,
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineStatus {
     pub mode: Mode,
@@ -53,6 +70,7 @@ pub struct EngineStatus {
     /// Server mode: false once a request failed to reach the server, until
     /// one gets through again. Always true in the other modes.
     pub server_online: bool,
+    pub sync_block: Option<SyncBlock>,
     /// Local changes waiting to be uploaded to the server.
     pub pending_uploads: u32,
     /// Changes the server refused for good (shown so they are not silent).
@@ -114,6 +132,7 @@ pub(crate) struct Inner {
     pub platform: Arc<dyn Platform>,
     pub clock: HlcClock,
     pub http: reqwest::Client,
+    pub media_http: reqwest::Client,
     pub upstream: RwLock<Option<Arc<dyn Upstream>>>,
     pub direct: RwLock<Option<Arc<DirectUpstream>>>,
     pub refresh_lock: tokio::sync::Mutex<()>,
@@ -124,10 +143,11 @@ pub(crate) struct Inner {
     pub pdf_reader: RwLock<Option<Arc<dyn crate::PdfReader>>>,
     pub progress_throttle:
         parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>>,
-    /// Items whose translation should stop after the batch in flight.
-    pub translation_cancels: parking_lot::Mutex<std::collections::HashSet<String>>,
+    pub translations: crate::routing::ActiveTranslations,
     /// Block being read per item; its translation batch goes first.
     pub translation_focus: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+    /// Serializes local AI configuration and keychain transactions. Never held across await.
+    pub ai_config: parking_lot::Mutex<()>,
     /// Caps concurrent translation requests; sized by `translation_provider`.
     pub translation_gate: parking_lot::Mutex<(usize, Arc<tokio::sync::Semaphore>)>,
     /// Caps concurrent summary/tagging requests; sized by `summary_provider`.
@@ -142,8 +162,7 @@ pub(crate) struct Inner {
     pub me: std::sync::Weak<Inner>,
     /// The live-sync task, if running.
     pub live: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// When the server last failed to answer; `None` while it is reachable.
-    pub hub_down_since: parking_lot::Mutex<Option<std::time::Instant>>,
+    pub hub_health: parking_lot::Mutex<HubHealth>,
     /// A background upload is waiting to run.
     pub push_scheduled: std::sync::atomic::AtomicBool,
     /// One upload to the server at a time.
@@ -201,6 +220,9 @@ impl Engine {
             ))
             .build()
             .map_err(|e| EngineError::Network(e.to_string()))?;
+        let media_http = crate::media_policy::client_builder()
+            .build()
+            .map_err(|e| EngineError::Network(e.without_url().to_string()))?;
         let fetcher = Fetcher::new(Default::default(), None)
             .map_err(|e| EngineError::Network(e.to_string()))?;
         let inner = Arc::new_cyclic(|me| Inner {
@@ -209,6 +231,7 @@ impl Engine {
             platform,
             clock: HlcClock::new(device_id),
             http,
+            media_http,
             upstream: RwLock::new(None),
             direct: RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -218,8 +241,9 @@ impl Engine {
             web_renderer: RwLock::new(None),
             pdf_reader: RwLock::new(None),
             progress_throttle: parking_lot::Mutex::new(Default::default()),
-            translation_cancels: parking_lot::Mutex::new(Default::default()),
+            translations: Default::default(),
             translation_focus: parking_lot::Mutex::new(Default::default()),
+            ai_config: parking_lot::Mutex::new(()),
             translation_gate: parking_lot::Mutex::new((
                 1,
                 Arc::new(tokio::sync::Semaphore::new(1)),
@@ -229,7 +253,7 @@ impl Engine {
             full_text_requests: Default::default(),
             search: eddy_search::SearchIndex::open(&data_dir.join("index")).ok(),
             live: parking_lot::Mutex::new(None),
-            hub_down_since: parking_lot::Mutex::new(None),
+            hub_health: Default::default(),
             push_scheduled: std::sync::atomic::AtomicBool::new(false),
             push_lock: tokio::sync::Mutex::new(()),
             change_listener: RwLock::new(None),
@@ -249,8 +273,12 @@ impl Engine {
             export_translating: parking_lot::Mutex::new(Default::default()),
         });
         let _ = inner.store.recover_interrupted_video_jobs(now_ms());
-        let _ = inner.migrate_ai_keys();
         inner.migrate_execution_settings()?;
+        if inner.migrate_ai_keys().is_err() {
+            inner
+                .platform
+                .log(LogLevel::Warn, "AI credential migration pending");
+        }
         inner.rebuild_fetcher()?;
         inner.store.upsert_source(&Source {
             id: ids::saved_source_id(),
@@ -328,8 +356,15 @@ impl Engine {
         } else {
             (0, 0)
         };
+        let (server_online, sync_block) = if mode == Mode::Server {
+            let health = inner.hub_health.lock();
+            (health.down_since.is_none(), health.block.clone())
+        } else {
+            (true, None)
+        };
         Ok(EngineStatus {
-            server_online: mode != Mode::Server || inner.hub_down_since.lock().is_none(),
+            server_online,
+            sync_block,
             pending_uploads,
             rejected_uploads,
             offline_refresh: mode == Mode::Server && account.is_some(),
@@ -393,7 +428,7 @@ impl Engine {
             if old.id != account.id {
                 self.inner
                     .platform
-                    .secret_delete(&account_secret_key(&old.id));
+                    .delete_secret(&account_secret_key(&old.id))?;
                 self.inner.store.delete_account(&old.id)?;
             }
         }
@@ -413,7 +448,7 @@ impl Engine {
         for account in self.inner.store.accounts()? {
             self.inner
                 .platform
-                .secret_delete(&account_secret_key(&account.id));
+                .delete_secret(&account_secret_key(&account.id))?;
             self.inner.store.delete_account(&account.id)?;
         }
         *self.inner.direct.write() = None;
@@ -434,7 +469,7 @@ impl Engine {
             .ok_or(EngineError::NotConfigured)?;
         let mut result = upstream.sync(inner).await;
         if upstream.kind() == "hub" {
-            inner.note_hub(&result);
+            inner.note_sync(&result);
             // The server is the usual way in for new articles; while it is
             // unreachable they come straight from FreshRSS.
             let direct = inner.direct.read().clone();
@@ -716,10 +751,42 @@ impl Inner {
 
     /// Records whether a request reached the server.
     pub(crate) fn note_hub<T>(&self, result: &Result<T>) {
-        let mut down = self.hub_down_since.lock();
-        match result {
-            Err(EngineError::Offline(_)) => *down = Some(std::time::Instant::now()),
-            _ => *down = None,
+        let mut health = self.hub_health.lock();
+        health.down_since = None;
+        health.block = match result {
+            Err(EngineError::Offline(message)) => {
+                health.down_since = Some(std::time::Instant::now());
+                Some(SyncBlock::Offline {
+                    message: message.clone(),
+                })
+            }
+            Err(e @ EngineError::Unauthorized) => Some(SyncBlock::Revoked {
+                message: e.to_string(),
+            }),
+            // Protocol 4 uses the same HTTP 426 for the administrative hold
+            // and an incompatible protocol. Only the former waits for peers.
+            Err(EngineError::UpgradeRequired(message))
+                if message.starts_with("Waiting for all paired devices to upgrade")
+                    || message.starts_with("Upgrade pending") =>
+            {
+                Some(SyncBlock::UpgradePending {
+                    message: message.clone(),
+                })
+            }
+            Err(EngineError::UpgradeRequired(message)) => Some(SyncBlock::UpgradeRequired {
+                message: message.clone(),
+            }),
+            // A successful auxiliary request only proves reachability.
+            _ if matches!(health.block, Some(SyncBlock::Offline { .. })) => None,
+            _ => return,
+        };
+    }
+
+    pub(crate) fn note_sync<T>(&self, result: &Result<T>) {
+        if result.is_ok() {
+            *self.hub_health.lock() = HubHealth::default();
+        } else {
+            self.note_hub(result);
         }
     }
 
@@ -748,7 +815,7 @@ impl Inner {
                     break;
                 };
                 let result = upstream.push(&inner).await;
-                inner.note_hub(&result);
+                inner.note_sync(&result);
                 let Err(e) = result else { break };
                 inner
                     .platform
@@ -842,6 +909,23 @@ impl Inner {
         Ok(())
     }
 
+    pub(crate) fn local_op(
+        &self,
+        entity: Entity,
+        entity_id: &str,
+        field: &str,
+        value: serde_json::Value,
+    ) -> Op {
+        Op {
+            op_id: ids::new_local_id(),
+            hlc: self.clock.now(),
+            entity,
+            entity_id: entity_id.to_string(),
+            field: field.to_string(),
+            value,
+        }
+    }
+
     /// Records a local change as an op and applies it.
     pub(crate) fn record(
         &self,
@@ -851,14 +935,7 @@ impl Inner {
         value: serde_json::Value,
         upstream_pending: bool,
     ) -> Result<()> {
-        let op = Op {
-            op_id: ids::new_local_id(),
-            hlc: self.clock.now(),
-            entity,
-            entity_id: entity_id.to_string(),
-            field: field.to_string(),
-            value,
-        };
+        let op = self.local_op(entity, entity_id, field, value);
         let direct = self
             .upstream
             .read()

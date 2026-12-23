@@ -306,3 +306,157 @@ pub(crate) fn detect_lang(doc: &Document) -> Option<String> {
     let info = whatlang::detect(&text)?;
     info.is_reliable().then(|| info.lang().code().to_string())
 }
+
+/// Authenticated pages must not contribute hidden text, metadata, script
+/// payloads (including Markdown scripts), or lazy data attributes to
+/// extraction. Keep selector hooks locally, then rebuild the extracted
+/// fragment a second time with only safe article markup.
+pub(crate) fn authenticated_article(
+    html: &str,
+    url: &str,
+    rule: Option<&eddy_fetch::SiteRule>,
+) -> Result<eddy_extract::Extracted> {
+    let local = article_markup(html, url, true)?;
+    let mut article = eddy_extract::extract(&local, url, rule)
+        .map_err(|e| EngineError::Invalid(e.to_string()))?;
+    article.content_html = sanitized_article_markup(&article.content_html, url)?;
+    Ok(article)
+}
+
+pub(crate) fn sanitized_article_markup(html: &str, url: &str) -> Result<String> {
+    article_markup(html, url, false)
+}
+
+fn article_markup(html: &str, url: &str, local: bool) -> Result<String> {
+    fn escape(value: &str, out: &mut String) {
+        for c in value.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(c),
+            }
+        }
+    }
+
+    fn hidden(el: scraper::ElementRef<'_>) -> bool {
+        el.attr("hidden").is_some()
+            || el.attr("inert").is_some()
+            || el
+                .attr("aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || el.attr("class").is_some_and(|v| {
+                v.split_whitespace().any(|class| {
+                    matches!(class, "hidden" | "sr-only" | "visually-hidden" | "d-none")
+                })
+            })
+            || el.attr("style").is_some_and(|v| {
+                let compact = v
+                    .split_whitespace()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                [
+                    "display:none",
+                    "visibility:hidden",
+                    "visibility:collapse",
+                    "content-visibility:hidden",
+                ]
+                .iter()
+                .any(|s| compact.contains(s))
+                    || compact
+                        .split(';')
+                        .any(|decl| decl.trim_end_matches("!important") == "opacity:0")
+            })
+    }
+
+    fn write(
+        el: scraper::ElementRef<'_>,
+        base: &url::Url,
+        local: bool,
+        depth: usize,
+        out: &mut String,
+    ) {
+        if depth >= 128 || hidden(el) {
+            return;
+        }
+        let tag = el.value().name();
+        let keep = match tag {
+            "script" | "style" | "meta" | "link" | "base" | "iframe" | "frame" | "noscript"
+            | "template" | "form" | "input" | "button" | "textarea" | "select" | "option"
+            | "fieldset" | "object" | "embed" | "canvas" | "svg" | "math" | "dialog" | "nav"
+            | "footer" | "aside" => return,
+            "html" | "head" | "body" | "title" => local,
+            "main" | "article" | "section" | "header" | "div" | "span" | "p" | "br" | "hr"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ol" | "ul" | "li" | "dl" | "dt" | "dd"
+            | "strong" | "b" | "em" | "i" | "s" | "u" | "del" | "sub" | "sup" | "small"
+            | "mark" | "code" | "pre" | "blockquote" | "q" | "cite" | "kbd" | "samp" | "a"
+            | "img" | "figure" | "figcaption" | "table" | "thead" | "tbody" | "tfoot" | "tr"
+            | "th" | "td" | "caption" => true,
+            _ => false, // Unwrap custom containers without copying attributes.
+        };
+        if keep {
+            out.push('<');
+            out.push_str(tag);
+            for (name, value) in el.value().attrs() {
+                let mut url;
+                let value = match (tag, name) {
+                    ("a", "href") | ("img", "src") => {
+                        let Ok(parsed) = base.join(value.trim()) else {
+                            continue;
+                        };
+                        if value.trim().is_empty()
+                            || !matches!(parsed.scheme(), "http" | "https")
+                            || !parsed.username().is_empty()
+                            || parsed.password().is_some()
+                        {
+                            continue;
+                        }
+                        // Query and fragment names are site-defined. A blacklist
+                        // cannot reliably distinguish a signature from a page ID.
+                        url = parsed;
+                        url.set_query(None);
+                        url.set_fragment(None);
+                        url.as_str()
+                    }
+                    ("img", "alt") => value,
+                    ("th" | "td", "colspan" | "rowspan") | ("ol", "start")
+                        if value.parse::<u16>().is_ok() =>
+                    {
+                        value
+                    }
+                    (_, "class" | "id") if local => value,
+                    _ => continue,
+                };
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                escape(value, out);
+                out.push('"');
+            }
+            out.push('>');
+            if matches!(tag, "br" | "hr" | "img") {
+                return;
+            }
+        }
+        for child in el.children() {
+            if let Some(el) = scraper::ElementRef::wrap(child) {
+                write(el, base, local, depth + 1, out);
+            } else if let Some(text) = child.value().as_text() {
+                escape(text, out);
+            }
+        }
+        if keep {
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+    }
+
+    let base =
+        url::Url::parse(url).map_err(|_| EngineError::Invalid("Invalid article URL.".into()))?;
+    let parsed = scraper::Html::parse_document(html);
+    let mut out = String::new();
+    write(parsed.root_element(), &base, local, 0, &mut out);
+    Ok(out)
+}
