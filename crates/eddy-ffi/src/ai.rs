@@ -139,14 +139,16 @@ pub struct AiSettingsSnapshotView {
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct AiSettingsView {
     pub translation_provider: Option<ProviderView>,
+    pub local_translation_enabled: bool,
     pub target_language: String,
     pub glossary: String,
     pub sync_translations: bool,
-    pub translation_daily_limit: u32,
+    pub translation_daily_limit: Option<u32>,
     pub summary_provider: Option<ProviderView>,
+    pub local_summary_enabled: bool,
     pub summary_language: String,
     pub sync_summaries: bool,
-    pub summary_daily_limit: u32,
+    pub summary_daily_limit: Option<u32>,
     pub rules: Vec<AutoRuleView>,
 }
 
@@ -154,11 +156,13 @@ impl From<core::AiSettings> for AiSettingsView {
     fn from(s: core::AiSettings) -> Self {
         AiSettingsView {
             translation_provider: s.translation_provider.map(Into::into),
+            local_translation_enabled: s.local_translation_enabled,
             target_language: s.target_language,
             glossary: s.glossary,
             sync_translations: s.sync_translations,
             translation_daily_limit: s.translation_daily_limit,
             summary_provider: s.summary_provider.map(Into::into),
+            local_summary_enabled: s.local_summary_enabled,
             summary_language: s.summary_language,
             sync_summaries: s.sync_summaries,
             summary_daily_limit: s.summary_daily_limit,
@@ -188,11 +192,13 @@ impl From<AiSettingsView> for core::AiSettings {
     fn from(s: AiSettingsView) -> Self {
         core::AiSettings {
             translation_provider: s.translation_provider.map(Into::into),
+            local_translation_enabled: s.local_translation_enabled,
             target_language: s.target_language,
             glossary: s.glossary,
             sync_translations: s.sync_translations,
             translation_daily_limit: s.translation_daily_limit,
             summary_provider: s.summary_provider.map(Into::into),
+            local_summary_enabled: s.local_summary_enabled,
             summary_language: s.summary_language,
             sync_summaries: s.sync_summaries,
             summary_daily_limit: s.summary_daily_limit,

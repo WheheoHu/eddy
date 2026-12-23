@@ -170,15 +170,23 @@ fn provider_key(p: &crate::ProviderSettings) -> String {
 
 impl AiPlan {
     /// Check the exact document and provider snapshot used by the batch loop.
-    pub(crate) fn validate(&self, hash: &str, settings: &AiSettings) -> Result<()> {
-        let provider = if self.summary {
-            &settings.summary_provider
+    pub(crate) fn validate(
+        &self,
+        hash: &str,
+        settings: &AiSettings,
+        server_role: bool,
+    ) -> Result<()> {
+        let role = if self.summary {
+            AiRole::Summary
         } else {
-            &settings.translation_provider
+            AiRole::Translation
         };
+        if !role.local_enabled(settings, server_role) {
+            return Err(role.disabled());
+        }
         if self.hash != hash
             || self.key != result_key(&self.item, hash, settings, self.summary)
-            || provider.as_ref().map(provider_key).as_ref() != Some(&self.provider)
+            || role.provider(settings).map(provider_key).as_ref() != Some(&self.provider)
         {
             return Err(EngineError::Invalid(
                 "Article or AI settings changed.".into(),
@@ -268,26 +276,29 @@ impl Engine {
             .ok_or(EngineError::NotFound)?;
         let hash = doc.version.hash;
         let key = result_key(id, &hash, &a, summary);
-        let (role, p, lang, limit, sync) = if summary {
-            (
-                AiRole::Summary,
-                a.summary_provider,
-                a.summary_language,
-                a.summary_daily_limit,
-                a.sync_summaries,
-            )
+        let role = if summary {
+            AiRole::Summary
+        } else {
+            AiRole::Translation
+        };
+        let p = role.provider(&a);
+        let ready = role.local_enabled(&a, self.inner.options.server_role)
+            && p.is_some()
+            && self.has_ai_role_key(role);
+        let provider = p.map(provider_key).unwrap_or_default();
+        let (lang, limit, sync) = if summary {
+            (a.summary_language, a.summary_daily_limit, a.sync_summaries)
         } else {
             (
-                AiRole::Translation,
-                a.translation_provider,
                 a.target_language,
                 a.translation_daily_limit,
                 a.sync_translations,
             )
         };
-        let ready = p.is_some() && self.has_ai_role_key(role);
-        let provider = p.as_ref().map(provider_key).unwrap_or_default();
-        let limited = self.ai_role_usage_today(role)? >= limit;
+        let limited = match limit {
+            Some(cap) => self.ai_role_usage_today(role)? >= cap,
+            None => false,
+        };
         let cached = self.inner.store.ai_artifact(&key)?.is_some();
         let partial = !cached
             && !summary
@@ -521,6 +532,12 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        if !p.ready
+            && opts.server != Some(true)
+            && !role.local_enabled(&self.ai_settings()?, self.inner.options.server_role)
+        {
+            return Err(role.disabled());
         }
         if opts.server == Some(true) || !p.ready {
             return Err(EngineError::Invalid("No available provider. Configure Local or sync this article with a configured server.".into()));

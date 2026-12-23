@@ -760,11 +760,11 @@ fn data_from_a_newer_version_is_refused_not_rewritten() {
 }
 
 #[test]
-fn historical_devices_block_until_verified_or_removed() {
+fn migration_13_preserves_old_devices_and_tracks_protocols_individually() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut conn = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
-        crate::schema::migrate_to(&mut conn, SCHEMA_VERSION - 1).unwrap();
+        crate::schema::migrate_to(&mut conn, 12).unwrap();
         for id in ["mac", "browser", "retired"] {
             conn.execute(
                 "INSERT INTO devices(id,name,token_hash,created_at) VALUES(?1,'Same name',?1,0)",
@@ -774,21 +774,34 @@ fn historical_devices_block_until_verified_or_removed() {
         }
     }
     let store = Store::open(dir.path()).unwrap();
-    assert!(store.upgrade_pending().unwrap());
+    let devices = store.devices().unwrap();
+    assert_eq!(devices.len(), 3);
+    assert!(devices.iter().all(|d| d.last_protocol.is_none()));
+    assert_eq!(
+        store.device_by_token("mac").unwrap().as_deref(),
+        Some("mac")
+    );
     store.confirm_device("browser", true).unwrap();
     store.confirm_device("mac", false).unwrap();
-    assert!(store.upgrade_pending().unwrap());
+    store.set_device_protocol("browser", 5).unwrap();
+    store.set_device_protocol("mac", 4).unwrap();
     drop(store);
+
     let store = Store::open(dir.path()).unwrap();
-    assert!(store.upgrade_pending().unwrap());
-    store.remove_device("retired").unwrap();
-    assert!(!store.upgrade_pending().unwrap());
+    let devices = store.devices().unwrap();
+    let device = |id: &str| devices.iter().find(|d| d.id == id).unwrap();
+    assert_eq!(device("browser").client_kind, "web");
+    assert_eq!(device("browser").last_protocol, Some(5));
+    assert_eq!(device("mac").client_kind, "native");
+    assert_eq!(device("mac").last_protocol, Some(4));
+    assert_eq!(device("retired").last_protocol, None);
+    store.set_device_protocol("mac", 5).unwrap();
     assert!(
         store
             .devices()
             .unwrap()
             .iter()
-            .any(|d| d.id == "browser" && d.client_kind == "web")
+            .any(|d| d.id == "mac" && d.last_protocol == Some(5))
     );
 }
 
@@ -1604,9 +1617,17 @@ fn migration_12_projects_legacy_states_and_replays_them_on_a_new_device() {
         ).unwrap();
     }
     let upgraded = Store::open(dir.path()).unwrap();
-    assert!(upgraded.upgrade_pending().unwrap());
-    upgraded.confirm_device("mac", false).unwrap();
-    assert!(!upgraded.upgrade_pending().unwrap());
+    let devices = upgraded.devices().unwrap();
+    assert!(
+        devices
+            .iter()
+            .any(|d| d.id == "mac" && d.client_kind == "pending")
+    );
+    assert!(
+        devices
+            .iter()
+            .any(|d| d.id == "web" && d.client_kind == "web")
+    );
     for (id, state, progress, last) in [
         ("top", Unread, 0.0, None),
         ("opened", Read, 1.0, None),

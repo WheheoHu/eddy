@@ -263,6 +263,20 @@ function renderSidebarAndOverview(s) {
   ]);
 }
 
+function deviceProtocol(d) {
+  const kind = d.client_kind === "web" ? "Web / PWA" : "Native";
+  const subtitle = el("div", { class: "muted small" }, kind + " · Protocol ");
+  if (d.last_protocol == null) {
+    subtitle.append("unknown");
+  } else {
+    subtitle.append("v" + d.last_protocol + " · ");
+    subtitle.append(d.protocol_status === "upgrade_required"
+      ? el("strong", { class: "error-text" }, "Upgrade required")
+      : "Compatible");
+  }
+  return subtitle;
+}
+
 function renderDevices(s) {
   const now = s.service.now;
   $("devices-meta").textContent = s.devices.length
@@ -290,7 +304,7 @@ function renderDevices(s) {
           "td",
           { class: "wrap" },
           d.name || "Unnamed",
-          el("div", {class:"muted small"}, d.client_kind === "pending" ? "Sync paused · Waiting for upgrade" : d.client_kind === "web" ? "Web / PWA" : "Upgraded"),
+          deviceProtocol(d),
           el("div", { class: "muted small mono", title: d.id }, d.id.slice(0, 8)),
         ),
         el("td", null, day(d.created_at)),
@@ -311,9 +325,6 @@ function renderDevices(s) {
         el(
           "td",
           null,
-          ...(d.client_kind === "pending" ? [el("button", {type:"button",class:"btn small",onclick: () => {
-            if (confirm("Identify this device as a browser? It will no longer block sync.")) act(() => api("POST", "devices/" + encodeURIComponent(d.id) + "/web"), "Browser identified.");
-          }}, "Mark as Web")] : []),
           el("button", { type: "button", class: "btn small danger", onclick: () => revokeDevice(d) }, "Revoke"),
         ),
       ),
