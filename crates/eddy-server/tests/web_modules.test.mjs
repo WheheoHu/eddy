@@ -33,8 +33,15 @@ import {
   touchReaderEdges,
 } from "../assets/web/layout.mjs";
 import {
+  itemReadingState,
+  pdfPosition,
+  pdfTextPosition,
+  readingMarks,
+  lightboxSwipe,
+  lightboxTransform,
   newArticleCount,
   orderedCollection,
+  readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
 } from "../assets/web/reading.mjs";
@@ -51,6 +58,7 @@ import {
   translationDisplayKey,
   translationAction,
   parseReadingState,
+  queryCachedItems,
   resolveRestoredSeriesChapter,
   searchCachedItems,
   selectionKey,
@@ -76,6 +84,34 @@ assertEq(hostOf("https://www.example.com/a/b"), "example.com", "hostOf");
 assertEq(readingMinutes(1600), "2 min read", "readingMinutes");
 assertEq(ago(1000, 1000 + 120_000), "2m ago", "ago minutes");
 assert(defaultDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605").includes("Safari"), "device name");
+
+{
+  for (const appearance of ["app", "light", "dark", "comfort"]) {
+    assertEq(readerAppearance(appearance), appearance, "reader appearance");
+  }
+  assertEq(readerAppearance("unknown"), "app", "invalid saved appearance follows app");
+
+  const bounds = { width: 400, height: 600, imageWidth: 400, imageHeight: 300 };
+  const fit = { scale: 1, x: 0, y: 0 };
+  const zoom = lightboxTransform(fit, 2, bounds, { x: 80, y: 30 });
+  assertEq(zoom.x, -80, "zoom stays under cursor");
+  assertEq(zoom.y, 0, "no vertical pan until taller than viewport");
+  const pinch = lightboxTransform(zoom, 4, bounds, { x: 20, y: 0 }, { x: 40, y: 60 });
+  assertEq(pinch.x, -160, "pinch follows moving midpoint");
+  assertEq(pinch.y, 60, "vertical pinch pan");
+  const edge = lightboxTransform({ scale: 3, x: -2000, y: 2000 }, 10, bounds);
+  assertEq(edge.scale, 5, "maximum zoom");
+  assertEq(edge.x, -800, "pan clamps to right edge");
+  assertEq(edge.y, 450, "pan clamps to top edge");
+  assertEq(JSON.stringify(lightboxTransform(edge, 0.5, bounds)), JSON.stringify(fit), "reset recenters");
+  assertEq(lightboxSwipe(0, 89, 500), null, "short pull springs back");
+  assertEq(lightboxSwipe(25, 90, 500), "dismiss", "downward pull");
+  assertEq(lightboxSwipe(0, 39, 58), "dismiss", "quick downward flick");
+  assertEq(lightboxSwipe(0, -120, 70), null, "upward swipe ignored");
+  assertEq(lightboxSwipe(4, 20, 15), null, "small tap drift ignored");
+  assertEq(lightboxSwipe(-150, 100, 300), "next", "horizontal dominates downward");
+  assertEq(lightboxSwipe(68, 10, 200), "previous", "right swipe");
+}
 
 // 2. UTF-16 code highlight slicing (including surrogate pair emoji and CJK)
 {
@@ -744,6 +780,60 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   );
 }
 
+// Reading state, including pre-v5 browser caches and book aggregates.
+{
+  const all = { type: "smart", smart: "all" };
+  const continuing = { type: "smart", smart: "continue" };
+  const rows = [
+    { id: "fresh", reading_state: "unread", read: true, last_read_at: 8 },
+    { id: "started", reading_state: "reading", progress: 0.001, last_read_at: 6 },
+    { id: "done", reading_state: "read", progress: 1, last_read_at: 9 },
+    { id: "old", progress: 0, last_read_at: 5 },
+    { id: "partial", progress: 0.5, read: true, starred: true, last_read_at: 7 },
+    { id: "finished", progress: 0.6, finished: true },
+    { id: "marked", read: true },
+  ];
+  const ids = list => list.map(i => i.id).join();
+  assertEq(ids(queryCachedItems(rows, all, "unread")), "fresh,old", "only unstarted");
+  assertEq(ids(queryCachedItems(rows, all, "reading")), "started,partial", "small progress and old cache");
+  assertEq(ids(queryCachedItems(rows, all, "starred")), "partial", "stars");
+  assertEq(ids(queryCachedItems(rows, all, "all")), ids(rows), "no filter");
+  assertEq(ids(queryCachedItems(rows, continuing, "starred")), "partial,started", "continue by recency");
+  assertEq(ids(queryCachedItems(rows, continuing, "all", [], new Set(["done"]))),
+    "done,partial,started", "keep current finish");
+  assertEq(selectionKey(all, "reading"), "smart:all|reading", "reading has a distinct cache");
+  assertEq(itemReadingState({ chapters: 3, finished: 1, progress: 1 / 3 }), "reading", "book in progress");
+  assertEq(itemReadingState({ chapters: 3, finished: 3 }), "read", "book finished");
+  assertEq(readingMarks(rows[0]).join(), "read", "unread menu");
+  assertEq(readingMarks(rows[1]).join(), "read,unread", "reading menu and shortcut");
+  assertEq(readingMarks(rows[2]).join(), "unread", "read menu overrides legacy flag");
+  const mark = mark => ({ type: "mark", itemId: "a", mark });
+  const scroll = progression => ({ type: "progress", itemId: "a", payload: { progression, block_id: "x" } });
+  const start = { id: "a", reading_state: "unread", progress: 0 };
+  const partial = applyOpToItem(start, scroll(0.001));
+  assertEq(partial.reading_state, "reading", "any movement");
+  assert(!partial.finished && !partial.read, "partial is not read");
+  assertEq(applyOpToItem(partial, mark("opened")).reading_state, "reading", "legacy open ignored");
+  assertEq(applyOpToItem(partial, scroll(0.979)).reading_state, "reading", "below finish");
+  for (const finish of [mark("read"), scroll(0.98), scroll(1)]) {
+    const done = applyOpToItem(partial, finish);
+    assertEq(done.reading_state, "read", "finish");
+    assert(done.finished && done.read && done.progress === 1, "complete projection");
+    const review = applyOpToItem(done, scroll(0.2));
+    assert(review.progress === 1 && review.finished && review.read, "review preserves completion");
+    const reset = applyOpToItem(review, mark("unread"));
+    assertEq(reset.reading_state, "unread", "reset");
+    assert(!reset.finished && !reset.read && reset.progress === 0 && reset.last_read_at === null, "reset projection");
+  }
+  assertEq(coalesceQueueOp([scroll(1)], scroll(0.3)).length, 2, "review replays finish first");
+  const doc = { pages: ["a", "b", "b"], blocks: [{ id: "a" }, { id: "b" }] };
+  assert(pdfPosition({ pages: ["a"] }, 0).at_end, "one-page PDF");
+  assertEq(pdfTextPosition(doc, "a", false).page, 0, "PDF first page");
+  assertEq(pdfTextPosition(doc, "a", true).page, 2, "PDF end visible");
+  assert(pdfTextPosition(doc, "b", false).at_end, "last page after blank page");
+  assertEq(pdfPosition(doc, 3), null, "no invalid pages");
+}
+
 // 10. Offline helpers, queue coalescing, state restore, series follow & offline search
 {
   assertEq(isNetworkError({httpStatus: 503}), true, "a pending upgrade preserves writes");
@@ -790,13 +880,12 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "read" });
   q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "star" });
   q = coalesceQueueOp(q, { type: "progress", itemId: "a", payload: { block_id: "b4", offset: 12, force: false } });
+  assertEq(q.at(-1).payload.block_id, "b4", "latest progress block");
+  assertEq(q.at(-1).payload.force, true, "force preserved across coalesced progress");
   q = coalesceQueueOp(q, { type: "mark", itemId: "a", mark: "unread" });
-  assertEq(q.length, 3, "coalesced queue keeps 1 star, 1 progress, 1 unread");
+  assertEq(q.length, 2, "reset discards superseded progress");
   assertEq(q[0].mark, "star", "star op retained");
-  assertEq(q[1].type, "progress", "latest progress retained");
-  assertEq(q[1].payload.block_id, "b4", "latest progress block");
-  assertEq(q[1].payload.force, true, "force flag preserved across coalesced progress");
-  assertEq(q[2].mark, "unread", "unread supersedes read");
+  assertEq(q[1].mark, "unread", "unread supersedes read");
 
   // Optimistic item & bundle updates
   const item = { id: "a", read: false, starred: false, finished: false, progress: 0 };
@@ -863,7 +952,7 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   // Last reading state round-trip & sanitization
   const encoded = serializeReadingState({
     selection: { type: "feed", feed: "f-9", title: "Rust Blog" },
-    listFilter: "unread",
+    listFilter: "reading",
     activeItemId: "item-123",
     activeEntryId: "entry-9",
     seriesId: "series-7",
@@ -874,7 +963,7 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   const parsed = parseReadingState(encoded);
   assertEq(parsed.selection.type, "feed", "restored selection type");
   assertEq(parsed.selection.feed, "f-9", "restored feed id");
-  assertEq(parsed.listFilter, "unread", "restored filter");
+  assertEq(parsed.listFilter, "reading", "restored filter");
   assertEq(parsed.activeItemId, "item-123", "restored activeItemId");
   assertEq(parsed.seriesId, "series-7", "restored seriesId");
   assertEq(parsed.place, "reader", "restored mobile place");
@@ -946,13 +1035,15 @@ assertEq(codeLanguageDisplayName("rust"), "Rust", "rust display name");
   assert(!renderBlocksHtml([blocks[0]]).includes("thread-controls"), "ordinary articles have no thread UI");
   const src = "https://example.invalid/image?a=1&b=2";
   const images = [
+    { id: "f", kind: { type: "image", src: src + "1", alt: "Photo" } },
     { id: "r", kind: { type: "paragraph", runs: [{ image: src, text: '"><script>' }] } },
     { id: "t", kind: { type: "table", rows: [{ cells: [{ runs: [{ text: "Frame" }], images: [{ src: src + "2", alt: "Bridge" }] }] }] } },
   ];
   const rich = renderBlocksHtml(images, { readingMode: "translation", segments: { "t#r0c0": "画面" }, pageUrl: "https://source.example" });
   assert(rich.includes("inline-image") && rich.includes("cell-image") && rich.includes("画面"), "translated cells keep images");
   assert(!rich.includes("<script>") && rich.includes("&amp;r=https"), "escape alternate text and proxy against the page");
-  assertEq(extractBundleImageUrls({ document: { blocks: images } }).length, 2, "inline and table media are cached");
+  assertEq((rich.match(/decoding="async"/g) || []).length, 3, "block, inline and table images decode asynchronously");
+  assertEq(extractBundleImageUrls({ document: { blocks: images } }).length, 3, "block, inline and table media are cached");
   const local = applyOpToBundle({ item: { id: "a" } }, { itemId: "a", type: "progress", payload: { block_id: "h4", offset: 0 } });
   assertEq(local.browserPosition.block_id, "h4", "browser keeps its last position");
   const reset = applyOpToBundle(local, { itemId: "a", type: "mark", mark: "unread" });
@@ -1267,20 +1358,22 @@ if (typeof process !== "undefined" && process.versions?.node) {
   const web = new URL("../assets/web/", import.meta.url);
   const source = (await readFile(new URL("app.mjs", web), "utf8"))
     .replaceAll('from "./', 'from "' + web.href)
-    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, markOpenedFeed, refreshUpdatedApp };");
+    .replace(/\nboot\(\);\s*$/, "\nexport { state, markItemState, flushProgress, signOut, restoreSession, retryLogout, loadList, applyReaderAI, prefetchSingleItem, populateAiForm, checkInitialProgress, recordProgress, readingMenuItems, markCollectionEntry, refreshUpdatedApp, setRemoteResume, showResumeBanner, dismissResumeBanner };");
   const app = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
       id, style: {}, dataset: {}, children: [], value: "",
       scrollHeight: 100, clientHeight: 50, scrollTop: 50,
-      classList: { toggle() {}, remove() {}, contains: () => false },
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
       getBoundingClientRect: () => ({ top: 0, bottom: 100 }),
-      focus() {}, removeAttribute() {}, replaceChildren() {}, querySelector: () => null,
+      focus() {}, removeAttribute() {}, replaceChildren() {}, querySelector: () => null, matches: () => false,
       get lastElementChild() { return { remove: () => this.children.pop() }; },
       querySelectorAll: () => id === "doc-body" ? [element("p")] : [],
       insertAdjacentHTML(_, html) {
-        for (const match of html.matchAll(/data-item-id="([^"]+)"/g)) this.children.push(element(match[1]));
+        for (const match of html.matchAll(/data-(?:item-id|coll-entry)="([^"]+)"|<div class="list-group-heading/g)) {
+          this.children.push(element(match[1] || "heading"));
+        }
       },
     });
     return elements.get(id);
@@ -1353,26 +1446,105 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await offline.flushOfflineQueue(() => {});
   });
 
-  test("opening a subscription offline preserves progress and replays opened", async t => {
-    const previous = globalThis.CSS;
-    globalThis.CSS = { escape: id => id };
-    t.after(() => { globalThis.CSS = previous; state.isOffline = false; state.pendingOpsCount = 0; });
+  test("opening a long article at zero queues nothing, short articles finish without scrolling", async t => {
+    const scroller = element("reader-scroll");
+    const prevFrame = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = callback => callback();
+    t.after(() => {
+      globalThis.requestAnimationFrame = prevFrame;
+      state.isOffline = false;
+      state.pendingOpsCount = 0;
+      state.session = null;
+      state.reader = null;
+      state.items = [];
+      scroller.scrollTop = 50;
+      element("doc-body").getBoundingClientRect = () => ({ top: 0, bottom: 100 });
+      element("doc-body").querySelectorAll = () => [element("p")];
+    });
+    state.session = session;
+    state.activeItemId = "feed";
     state.reader = bundle("feed");
-    state.reader.document.blocks = [{}];
-    Object.assign(state.reader.item, { kind: "feed", read: false, finished: false });
+    state.reader.document.blocks = [{ id: "p" }];
+    Object.assign(state.reader.item, { kind: "feed", reading_state: "unread", read: false, finished: false, progress: 0 });
+    state.items = [{ ...state.reader.item }];
     state.isOffline = true;
-    await app.markOpenedFeed();
+    nav.onLine = false;
+    t.after(() => { nav.onLine = true; clearTimeout(state.retryTimer); });
+    element("doc-body").querySelectorAll = query => query === "img" ? [] : [element("p")];
+    scroller.scrollTop = 0;
+    element("doc-body").getBoundingClientRect = () => ({ bottom: 800 });
+    app.checkInitialProgress();
+    await app.flushProgress(true);
+    assert.deepEqual(await offline.loadOfflineQueue(), []);
+    assert.equal(state.reader.item.reading_state, "unread");
+    Object.assign(state.reader.item, { reading_state: "reading", progress: 0.3 });
+    await app.flushProgress(true);
+    assert.equal(state.reader.item.progress, 0.3, "switching without moving preserves a missing locator");
+    assert.deepEqual(await offline.loadOfflineQueue(), []);
+    Object.assign(state.reader.item, { reading_state: "unread", progress: 0 });
+    element("doc-body").getBoundingClientRect = () => ({ bottom: 90 });
+    app.checkInitialProgress();
     const [op] = await offline.loadOfflineQueue();
-    assert.equal(op.mark, "opened");
-    const opened = applyOpToBundle(bundle("feed"), op);
-    assert.equal(opened.item.read, true);
-    assert.equal(opened.item.progress, 0.5);
-    assert.equal(state.reader.item.finished, false);
-    assert.equal(applyOpToItem(opened.item, mark("feed", "read")).finished, true);
-    assert.deepEqual(coalesceQueueOp([mark("feed", "unread")], op).map(m => m.mark), ["unread", "opened"]);
-    const replay = [];
-    await offline.flushOfflineQueue(change => replay.push(change.mark));
-    assert.deepEqual(replay, ["opened"]);
+    assert.equal(op.payload.at_end, true);
+    assert.equal(state.reader.item.reading_state, "read");
+    assert.equal(state.items[0].progress, 1);
+    assert.equal(element("btn-read").title, "Mark as unread (m)");
+    await offline.flushOfflineQueue(() => {});
+  });
+
+  test("a single-page PDF and the last page report page locators even offline", async t => {
+    const before = { ...state };
+    const frame = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = callback => callback();
+    nav.onLine = false;
+    t.after(() => {
+      Object.assign(state, before);
+      globalThis.requestAnimationFrame = frame;
+      nav.onLine = true;
+    });
+    for (const count of [1, 3]) {
+      const item = { id: "paper", format: "pdf", reading_state: "unread", progress: 0 };
+      const document = { pages: Array.from({ length: count }, (_, i) => "p" + i) };
+      Object.assign(state, { session, reader: { item, document }, items: [{ ...item }],
+        activeItemId: "paper", isOffline: true, pdfMode: "pdf" });
+      app.checkInitialProgress();
+      if (count > 1) {
+        assert.deepEqual(await offline.loadOfflineQueue(), []);
+        await app.recordProgress(pdfPosition(document, 1), true);
+        assert.equal(state.reader.item.reading_state, "reading");
+        assert.equal(state.reader.item.progress, 1 / count);
+        await app.recordProgress(pdfPosition(document, count - 1), true);
+      }
+      const [op] = await offline.loadOfflineQueue();
+      assert.equal(op.payload.page_count, count);
+      assert.equal(op.payload.page, count - 1);
+      assert.equal(state.reader.resume.page, count - 1);
+      assert.equal(state.reader.item.reading_state, "read");
+      assert.equal(state.items[0].progress, 1);
+      await offline.flushOfflineQueue(() => {});
+    }
+  });
+
+  test("the reader, list, counters and cache reconcile optimistic progress with the server locator", async t => {
+    const before = { ...state };
+    t.after(() => Object.assign(state, before));
+    const item = { id: "progress", feed_id: "f", reading_state: "unread", progress: 0 };
+    Object.assign(state, { session, activeItemId: item.id, reader: { item }, items: [{ ...item }],
+      feeds: [{ id: "f", title: "Feed", unread: 1 }], continueCount: 0, isOffline: false });
+    await offline.saveListCache("progress", [item], 1);
+    const response = deferred();
+    t.mock.method(globalThis, "fetch", () => response.promise);
+    const write = app.recordProgress({ block_id: "p", offset: 4, at_end: false }, true);
+    assert.equal(state.reader.item.reading_state, "read", "scroll estimate reaches 100%");
+    assert.equal(state.items[0].progress, 1);
+    assert.equal(state.feeds[0].unread, 0);
+    response.resolve(Response.json({ reading_state: "reading", progress: 0.65, read: false, finished: false }));
+    await write;
+    assert.equal(state.reader.item.reading_state, "reading");
+    assert.equal(state.continueCount, 1);
+    assert.equal(state.feeds[0].unread, 0);
+    assert.equal(state.items[0].progress, 0.65);
+    assert.equal((await offline.loadListCache("progress")).items[0].progress, 0.65);
   });
 
   test("prefetch prepares only missing chapters and never pins an upgrade placeholder", async t => {
@@ -1381,7 +1553,7 @@ if (typeof process !== "undefined" && process.versions?.node) {
     t.mock.method(globalThis, "fetch", async (url, options) => {
       calls.push([url, options.method]);
       if (url.endsWith("/prepare")) {
-        assert.equal(options.headers["x-eddy-web"], "4");
+        assert.equal(options.headers["x-eddy-web"], "5");
         if (blocked) return Response.json({}, { status: 503 });
         return Response.json(bundle("chapter"));
       }
@@ -1396,12 +1568,94 @@ if (typeof process !== "undefined" && process.versions?.node) {
     assert.deepEqual(calls.slice(2), [["/api/reader/chapter", "GET"], ["/api/reader/chapter/prepare", "POST"]]);
   });
 
+  test("offline chapter and whole-book marks update the reader, TOC, shelf, and cached copies", async t => {
+    const before = { ...state };
+    t.after(() => {
+      Object.assign(state, before);
+    });
+    const chapters = [
+      { id: "one", reading_state: "reading", progress: 0.25 },
+      { id: "two", reading_state: "unread", progress: 0 },
+    ];
+    const series = { id: "book", title: "Book", chapters };
+    const entry = { id: "book", series_id: "book", next_item_id: "one", kind: "book",
+      title: "Book", chapters: 2, finished: 0, progress: 0.125 };
+    for (const item of chapters) await offline.saveReaderCache(item.id, { item, series });
+    await offline.saveListCache("chapters", chapters, 2);
+    Object.assign(state, {
+      isOffline: true, activeItemId: "one", selection: { type: "saved" },
+      reader: { item: chapters[0], series }, collection: [entry], continueCount: 1,
+    });
+    assert.deepEqual(app.readingMenuItems(entry).map(i => i.label), ["Mark as Read", "Mark as Unread"]);
+    await app.readingMenuItems(chapters[0])[0].action();
+    assert.equal(state.reader.item.progress, 1);
+    assert.equal(state.reader.series.chapters[0].reading_state, "read");
+    assert.equal(state.continueCount, 0);
+    assert.equal(entry.progress, 0.5);
+    assert.equal(entry.finished, 1);
+    assert.equal(entry.next_item_id, "two");
+    assert.equal((await offline.loadReaderCache("two")).bundle.series.chapters[0].progress, 1);
+    assert.equal((await offline.loadCachedSeries({ ...entry, next_item_id: "missing" })).chapters[0].progress, 1);
+    await app.markCollectionEntry(entry, "read");
+    assert.equal(entry.reading_state, "read");
+    assert.equal(entry.finished, 2);
+    assert.equal(entry.progress, 1);
+    assert.equal((await offline.loadReaderCache("one")).bundle.series.chapters[1].reading_state, "read");
+    await app.markCollectionEntry(entry, "unread");
+    assert.equal(state.reader.item.progress, 0);
+    assert.equal(state.reader.resume, null);
+    assert.equal(entry.progress, 0);
+    assert.equal(entry.finished, 0);
+    assert.equal(entry.reading_state, "unread");
+    const cached = await offline.loadListCache("chapters");
+    assert(cached.items.every(i => i.reading_state === "unread" && !i.finished && !i.read));
+    assert.deepEqual((await offline.loadOfflineQueue()).map(op => op.mark), ["unread", "unread"]);
+    await offline.flushOfflineQueue(() => {});
+  });
+
+  test("continue keeps finished rows only for this visit and pages past matching items", async t => {
+    const before = { ...state };
+    const started = { id: "resume", reading_state: "reading", progress: 0.01 };
+    const done = { id: "kept", reading_state: "reading", progress: 0.5 };
+    const selection = { type: "smart", smart: "continue" };
+    Object.assign(state, {
+      selection, items: [started, done], listFilter: "starred", isOffline: true,
+      readHere: new Map(), continueCount: 2, autoPrefetch: false,
+    });
+    t.after(() => Object.assign(state, before));
+    await offline.saveListCache(selectionKey(selection), state.items, 2);
+    await app.markItemState(done.id, "read");
+    assert.equal(state.continueCount, 1);
+    await app.loadList();
+    assert.equal(state.items.find(i => i.id === done.id).progress, 1);
+    await offline.flushOfflineQueue(() => {});
+    const queries = [];
+    t.mock.method(globalThis, "fetch", async (_, opts) => {
+      const { args } = JSON.parse(opts.body);
+      queries.push(args);
+      return Response.json({ total: 1, items: args.offset ? [] : [started] });
+    });
+    state.isOffline = false;
+    await app.loadList();
+    assert.deepEqual(state.items.map(i => i.id), ["resume", "kept"]);
+    await app.loadList(false);
+    assert.equal(queries.at(-1).scope, "continue");
+    assert.equal(queries.at(-1).reading_state, "reading");
+    assert.equal(queries.at(-1).offset, 1);
+    state.readHere.clear();
+    await app.loadList();
+    assert.deepEqual(state.items.map(i => i.id), ["resume"]);
+    state.isOffline = true;
+    await app.loadList();
+    assert(!state.items.some(i => i.id === done.id));
+  });
+
   test("EPUB export posts original mode and returns the named Blob", async t => {
     const { exportEpub } = await import("../assets/web/api.mjs");
     t.mock.method(globalThis, "fetch", async (url, options) => {
       assert.equal(url, "/api/export/chapter/epub");
       assert.equal(options.method, "POST");
-      assert.equal(options.headers["x-eddy-web"], "4");
+      assert.equal(options.headers["x-eddy-web"], "5");
       assert.deepEqual(JSON.parse(options.body), { from_reader: true, mode: "original", include_summary: false });
       return new Response("PK", { headers: { "content-disposition": "attachment; filename*=UTF-8''book%201.epub" } });
     });
@@ -1439,6 +1693,52 @@ if (typeof process !== "undefined" && process.versions?.node) {
     await assert.rejects(offline.cacheMediaUrls(["/abort"]), { name: "AbortError" });
     cache.put = async () => { throw new DOMException("Full", "QuotaExceededError"); };
     await assert.rejects(offline.cacheMediaUrls(["/full"]), { name: "QuotaExceededError" });
+  });
+
+  test("fading or dismissing remote resume leaves the local fallback and progress guard intact", async t => {
+    const timers = new Map();
+    t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+      timers.set(fn, delay);
+      return fn;
+    });
+    t.mock.method(globalThis, "clearTimeout", id => timers.delete(id));
+    const fetch = t.mock.method(globalThis, "fetch", () => Response.json({}));
+    const previous = { block_id: "local", offset: 11 };
+    const remote = { block_id: "p", offset: 7, progression: 0.6, from_other_device: true };
+    state.session = session;
+    state.activeItemId = "a";
+    state.reader = { ...bundle(), resume: remote, browserPosition: previous };
+    state.restoredPoint = { block_id: "p", offset: 7 };
+    state.lastReaderScrollTop = element("reader-scroll").scrollTop;
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const timer = state.resumeTimer;
+    assert.equal(timers.get(timer), 6000);
+    app.showResumeBanner();
+    assert.equal(state.resumeTimer, timer, "re-render does not extend the timer");
+    assert.equal(element("resume-banner").hidden, false);
+    timer();
+    state.resumeTimer(); // fade completed
+    app.showResumeBanner();
+    assert.equal(element("resume-banner").hidden, true);
+    assert.equal(element("more-back-local").hidden, false);
+    assert.deepEqual(state.remoteResume.previous, previous);
+    await app.flushProgress(true, true);
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const manual = state.resumeTimer;
+    app.dismissResumeBanner();
+    assert.equal(timers.has(manual), false);
+    assert.deepEqual(state.remoteResume.previous, previous);
+    await app.flushProgress(true);
+    assert.equal(fetch.mock.callCount(), 0);
+    app.setRemoteResume(state.reader);
+    app.showResumeBanner();
+    const pending = state.resumeTimer;
+    app.setRemoteResume(bundle("b"));
+    assert.equal(timers.has(pending), false);
+    assert.equal(element("resume-banner").hidden, true);
+    assert.equal(element("more-back-local").hidden, true);
   });
 
   test("failed direct progress writes retain the displayed hash and client timestamp", async t => {
@@ -1505,9 +1805,11 @@ if (typeof process !== "undefined" && process.versions?.node) {
     state.selection = { type: "feed", feed: "target" };
     state.listFilter = "starred";
     const offsets = [];
+    const queries = [];
     t.mock.method(globalThis, "fetch", async (_, opts) => {
       const { args } = JSON.parse(opts.body);
       offsets.push(args.offset);
+      queries.push(args);
       const items = args.offset === 0
         ? Array.from({ length: 200 }, (_, i) => ({ id: String(i), feed_id: "other" }))
         : [{ id: "match", feed_id: "target" }];
@@ -1520,6 +1822,13 @@ if (typeof process !== "undefined" && process.versions?.node) {
     state.items.push({ id: "retained", read: true });
     await app.loadList(false);
     assert.equal(offsets.at(-1), 1);
+    assert.equal(queries.at(-1).reading_state, "unread");
+    state.listFilter = "reading";
+    await app.loadList();
+    assert.equal(queries.at(-1).reading_state, "reading");
+    state.listFilter = "all";
+    await app.loadList();
+    assert(!("reading_state" in queries.at(-1)));
   });
 
   test("a slow search cannot overwrite a newly selected search", async t => {

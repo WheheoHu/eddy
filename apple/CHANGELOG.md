@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Comfort reading appearance is now available on Mac as well as iPhone and iPad, and automatically switches to a dimmed warm-paper palette (without switching to a dark background) when the app is in Dark Mode.
+- Click or tap article and table images on Mac, iPhone and iPad to view them fullscreen with zoom, pan, multi-image switching, captions and animated GIF playback. Press Esc on Mac or iPad keyboards, or swipe down on iPhone and iPad, to close.
+- Explicit Unread, Reading and Read states on Mac, iPhone and iPad: adds a Reading filter alongside Starred, Unread and All, keeps opened unread articles unread until you scroll or finish single-screen items, and sets progress to 100% when marked Read.
+- On iPhone Duo in half-fold portrait, pulling past the top or bottom of an article on the trackpad shows the same glass pull indicator with haptic feedback to switch to the previous or next article.
+
 - Read side by side on iPhone Duo, switch to a focused article, or browse a book's chapters alongside the text. Reader controls sit below the status icons in the same side bar, leaving the full reading width available.
 - On an unfolded iPhone Duo in landscape, swipe right from a focused article to show the list. Swipe right again on the list to fill the screen with the sidebar and list. Swipe left to close one pane at a time.
 - Drag the iPhone Duo divider to preview a new list width with both panes blurred. Release to reflow the text, or drag past the minimum width and release for full-screen reading. Reopening the list restores its previous width.
@@ -80,6 +85,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- On iPhone Duo in half-fold portrait, the screen now stays in top-and-bottom split with the reader above the hinge and three horizontal panes below (sidebar, middle list and trackpad); swipe horizontally on the bottom middle pane or tap its sidebar button to animate between Sidebar + List and List + Trackpad.
+- On an unfolded iPhone Duo in landscape, dragging the middle-pane divider past minimum width now adds rubber-band resistance, haptic detents and a floating cue showing whether releasing reflows at minimum width or enters full-screen reading.
+- On iPhone and iPad, Gallery images now support pinch-to-zoom, panning while zoomed, animated GIF playback and Esc to close.
+- On iPhone Duo in half-fold portrait, the reading progress scrubber moves to a vertical bar on the right side of the trackpad filling top to bottom without numeric labels, with a compact completion indicator below it (hold to Mark as Read). Entering or leaving half-fold portrait now transitions smoothly behind a Gaussian blur veil.
+- On an unfolded iPhone Duo in portrait, the article list controls and title and the reader's top controls sit on the same top row to the left of the status icons instead of occupying a separate row below them.
+- On a folded iPhone Duo, reader side-rail icons stay expanded while scrolling just as they do when unfolded.
+- On Mac, the Video2Book sidebar status badge only appears when jobs are active, failed, or newly finished and unviewed; on iPhone and iPad, finished video jobs no longer show a progress bar and can be dismissed.
+
 - The mobile list title stays large as you scroll, with the sidebar button at the top left. On iOS and iPadOS 26 or later, rows fade beneath the title using the system scroll edge effect.
 - List headings and article titles now use lighter weights and slightly smaller type on iPhone and iPad. Article titles and excerpts share up to three lines.
 - In the mobile reader’s Typography settings, the selected Chinese font name stays on one line.
@@ -145,6 +158,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- On iPhone and iPad, Saved Media items now open and play inline (images, animated GIFs, videos and embeds) from Feeds and Library with fullscreen zoom, article video posters and direct media links play natively on tap, and local-network HTTP media and web content work on physical devices.
+- Saved Web and other standalone collection entries now step through their surrounding list or shelf order on Mac (Three-Pane and Library) and iPhone/iPad instead of showing "End of article" on every item.
+- On Mac, iPhone and iPad, opening links or original web pages inside Eddy while Comfort mode is active now matches the app’s light or dark appearance instead of framing the embedded browser in Comfort colors.
+- On Mac, already-completed Video2Book jobs no longer pop up completion notices on app launch or when reconnecting to the sync server.
+- On Mac, iPhone and iPad, the "Continued from another device" banner now dismisses automatically after 6 seconds or as soon as you scroll, while keeping "Back to This Device’s Position" available in the reader menu.
+- On iPhone and iPad, multi-image article scrolling is smoother with bounded image decoding, reduced layout invalidation and throttled scroll reporting, and small standalone images/emojis no longer stretch to full column width.
+- On iPhone Duo, returning from the reader to the article list on the cover display is no longer sluggish, and middle-pane buttons in unfolded side-by-side mode stay inside visible bounds across pane widths and orientations.
 - On Mac, iPhone and iPad, translations no longer repeat the original paragraph on a separate line. This also applies to saved translations.
 
 - Unfolding iPhone Duo into landscape with the sidebar open shows it alongside the article list at the saved width. Folding again keeps the list on the cover display, even when an article is open behind it.

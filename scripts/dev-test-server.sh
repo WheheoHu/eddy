@@ -20,22 +20,94 @@ FILES_DIR="$TEST_DIR/files"
 ENV_FILE="$TEST_DIR/.env"
 SERVER_PORT="${EDDY_TEST_SERVER_PORT:-8788}"
 MEDIA_PORT="${EDDY_TEST_MEDIA_PORT:-8789}"
-MEDIA_BASE="http://127.0.0.1:${MEDIA_PORT}"
+SERVER_BIND="${EDDY_TEST_SERVER_BIND:-0.0.0.0:${SERVER_PORT}}"
+MEDIA_BIND="${EDDY_TEST_MEDIA_BIND:-0.0.0.0:${MEDIA_PORT}}"
+
+detect_lan_host() {
+  if [[ -n "${EDDY_TEST_LAN_HOST:-}" ]]; then
+    printf '%s\n' "$EDDY_TEST_LAN_HOST"
+    return
+  fi
+  if command -v ipconfig >/dev/null 2>&1; then
+    local iface ip
+    for iface in en0 en1 en2 en3 en4 en5 en6 en7 en8 en9; do
+      ip="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
+      if [[ -n "$ip" && "$ip" != 169.254.* ]]; then
+        printf '%s\n' "$ip"
+        return
+      fi
+    done
+  elif command -v hostname >/dev/null 2>&1; then
+    local ip
+    ip="$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i !~ /^127\./ && $i !~ /^169\.254\./ && $i !~ /:/) {print $i; exit}}' || true)"
+    if [[ -n "$ip" ]]; then
+      printf '%s\n' "$ip"
+      return
+    fi
+  fi
+  printf '127.0.0.1\n'
+}
+
+LAN_HOST="$(detect_lan_host)"
+MEDIA_BASE="http://${LAN_HOST}:${MEDIA_PORT}"
+if [[ "$LAN_HOST" == "127.0.0.1" ]]; then
+  ALLOWED_MEDIA_ORIGINS="$MEDIA_BASE"
+else
+  ALLOWED_MEDIA_ORIGINS="http://127.0.0.1:${MEDIA_PORT},${MEDIA_BASE}"
+fi
+MEDIA_BASE_FILE="$TEST_DIR/.media-base"
 
 ensure_env() {
   mkdir -p "$DATA_DIR" "$MEDIA_DIR" "$FILES_DIR"
   if [[ ! -f "$ENV_FILE" ]]; then
     umask 077
-    printf 'EDDY_DATA_DIR=%s\nEDDY_BIND=127.0.0.1:%s\nEDDY_MASTER_KEY=%s\nEDDY_ADMIN_PASSWORD=%s\nEDDY_REFRESH_MINUTES=15\nEDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=%s\n' \
+    printf 'EDDY_DATA_DIR=%s\nEDDY_BIND=%s\nEDDY_MASTER_KEY=%s\nEDDY_ADMIN_PASSWORD=%s\nEDDY_REFRESH_MINUTES=15\nEDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=%s\n' \
       "$DATA_DIR" \
-      "$SERVER_PORT" \
+      "$SERVER_BIND" \
       "$(openssl rand -base64 32)" \
       "$(openssl rand -hex 12)" \
-      "$MEDIA_BASE" \
+      "$ALLOWED_MEDIA_ORIGINS" \
       >"$ENV_FILE"
     chmod 600 "$ENV_FILE"
-  elif ! grep -q '^EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=' "$ENV_FILE"; then
-    printf 'EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=%s\n' "$MEDIA_BASE" >>"$ENV_FILE"
+  else
+    python3 - "$ENV_FILE" "$SERVER_BIND" "$ALLOWED_MEDIA_ORIGINS" "$SERVER_PORT" <<'PY'
+import pathlib, sys
+
+env_path = pathlib.Path(sys.argv[1])
+server_bind = sys.argv[2]
+wanted_origins = [o.strip() for o in sys.argv[3].split(",") if o.strip()]
+server_port = sys.argv[4]
+
+lines = env_path.read_text().splitlines()
+out = []
+saw_bind = False
+saw_origins = False
+for line in lines:
+    if line.startswith("EDDY_BIND="):
+        saw_bind = True
+        current = line.split("=", 1)[1].strip()
+        if current == f"127.0.0.1:{server_port}":
+            out.append(f"EDDY_BIND={server_bind}")
+        else:
+            out.append(line)
+    elif line.startswith("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS="):
+        saw_origins = True
+        existing = [o.strip() for o in line.split("=", 1)[1].split(",") if o.strip()]
+        for origin in wanted_origins:
+            if origin not in existing:
+                existing.append(origin)
+        out.append("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=" + ",".join(existing))
+    else:
+        out.append(line)
+
+if not saw_bind:
+    out.append(f"EDDY_BIND={server_bind}")
+if not saw_origins:
+    out.append("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS=" + ",".join(wanted_origins))
+
+env_path.write_text("\n".join(out) + "\n")
+PY
+    chmod 600 "$ENV_FILE"
   fi
 }
 
@@ -396,11 +468,12 @@ seed_db() {
   ensure_env
   generate_fixtures
   cargo build --locked -q -p eddy-server --example seed_qa
-  "$ROOT/target/debug/examples/seed_qa" media-serve "$MEDIA_DIR" "127.0.0.1:${MEDIA_PORT}" >/dev/null 2>&1 &
+  "$ROOT/target/debug/examples/seed_qa" media-serve "$MEDIA_DIR" "$MEDIA_BIND" >/dev/null 2>&1 &
   local media_pid=$!
   trap 'kill "$media_pid" 2>/dev/null || true' RETURN
-  curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "${MEDIA_BASE}/health" >/dev/null 2>&1
+  curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://127.0.0.1:${MEDIA_PORT}/health" >/dev/null 2>&1
   "$ROOT/target/debug/examples/seed_qa" seed "$DATA_DIR" "$MEDIA_BASE" "$FILES_DIR"
+  printf '%s\n' "$MEDIA_BASE" >"$MEDIA_BASE_FILE"
   kill "$media_pid" 2>/dev/null || true
   wait "$media_pid" 2>/dev/null || true
   trap - RETURN
@@ -417,7 +490,17 @@ serve_all() {
   source "$ENV_FILE"
   set +a
 
-  "$ROOT/target/debug/examples/seed_qa" media-serve "$MEDIA_DIR" "127.0.0.1:${MEDIA_PORT}" &
+  echo "Eddy QA server:  http://${LAN_HOST}:${SERVER_PORT} (local: http://127.0.0.1:${SERVER_PORT}, bind: ${EDDY_BIND})"
+  echo "QA media server: ${MEDIA_BASE} (bind: ${MEDIA_BIND})"
+  if [[ -f "$MEDIA_BASE_FILE" ]]; then
+    local seeded_base
+    seeded_base="$(cat "$MEDIA_BASE_FILE")"
+    if [[ "$seeded_base" != "$MEDIA_BASE" ]]; then
+      echo "Note: seeded fixtures point to ${seeded_base}; run 'scripts/dev-test-server.sh reset' to re-seed for ${MEDIA_BASE}."
+    fi
+  fi
+
+  "$ROOT/target/debug/examples/seed_qa" media-serve "$MEDIA_DIR" "$MEDIA_BIND" &
   MEDIA_PID=$!
   trap 'kill "$MEDIA_PID" 2>/dev/null || true' EXIT INT TERM
   "$ROOT/target/debug/eddy-server" serve

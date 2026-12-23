@@ -34,7 +34,7 @@ async function checkHttp(res, pairing = false) {
 }
 
 async function request(method, path, body, options = {}) {
-  const headers = { "x-eddy-web": "4" };
+  const headers = { "x-eddy-web": "5" };
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
@@ -136,7 +136,7 @@ export async function exportEpub(id, fromReader = false) {
   const response = await fetch("/api/export/" + encodeURIComponent(id) + "/epub", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "x-eddy-web": "4", "content-type": "application/json" },
+    headers: { "x-eddy-web": "5", "content-type": "application/json" },
     body: JSON.stringify({ from_reader: fromReader, mode: "original", include_summary: false }),
     signal,
   });
@@ -209,7 +209,7 @@ export async function streamItemTranslation(
       method: "POST",
       credentials: "same-origin",
       headers: {
-        "x-eddy-web": "4",
+        "x-eddy-web": "5",
         "content-type": "application/json",
       },
       body: JSON.stringify({

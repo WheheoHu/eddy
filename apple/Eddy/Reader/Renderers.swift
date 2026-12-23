@@ -80,6 +80,7 @@ struct WebPageView: NSViewRepresentable {
     /// Pages that style themselves for dark mode follow it; nil inherits
     /// the app's appearance.
     var appearance: NSAppearance?
+    let palette: ReaderPalette
     /// Translates the page in place when a translation is asked for.
     var translator: WebTranslator?
     /// Takes the links the user clicks to other pages; nil follows them in
@@ -103,7 +104,6 @@ struct WebPageView: NSViewRepresentable {
         view.observePage()
         let container = GestureContainer(content: view)
         view.tracker = container.tracker
-        view.show(url)
         return container
     }
 
@@ -118,7 +118,11 @@ struct WebPageView: NSViewRepresentable {
         view.translator = translator
         view.onNavigation = onNavigation
         view.wantsFocus = focused
+        // Apply the app's appearance and both overscroll colors before
+        // the first navigation, including when replacing a Comfort article.
         if view.appearance?.name != appearance?.name { view.appearance = appearance }
+        container.gapColor = palette.overscroll
+        if view.underPageBackgroundColor != palette.overscroll { view.underPageBackgroundColor = palette.overscroll }
         // Only another item's page is loaded: a page that redirected or
         // rewrote its own address stays, however often the view updates.
         if view.shown != url { view.show(url) }

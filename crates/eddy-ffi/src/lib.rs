@@ -368,6 +368,7 @@ impl EddyEngine {
                 continue_reading: self.engine.item_count(&eddy_core::ItemQuery {
                     filter: eddy_core::ItemFilter::ContinueReading,
                     unread_only: false,
+                    reading_state: None,
                     keep: Vec::new(),
                     limit: 0,
                     offset: 0,
@@ -459,6 +460,8 @@ impl EddyEngine {
             .collect()
     }
 
+    /// Explicitly complete or reset an item. Report opening and scrolling
+    /// through the progress methods instead.
     pub async fn set_read(&self, item_id: String, read: bool) -> R<()> {
         Ok(self.engine.set_read(&item_id, read).await?)
     }

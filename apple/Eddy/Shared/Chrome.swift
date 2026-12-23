@@ -221,6 +221,7 @@ struct AddMenu: View {
             Button("Save Page…") { model.savingURL = true }
             Button("Add Feed…") { model.addingFeed = AddFeedRequest() }
             Button("Convert Video to Book…") { model.requestVideoConvert() }
+            Button("Video2Book Jobs…") { model.showingVideoHistory = true }
             Button("Import EPUB, PDF, or Video…") { model.importing = true }
         }
     }

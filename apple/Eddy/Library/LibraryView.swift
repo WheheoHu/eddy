@@ -37,6 +37,12 @@ struct Book: Identifiable, Equatable {
     var entry: CollectionEntryView? {
         if case let .entry(entry) = kind { entry } else { nil }
     }
+
+    var readingState: ReadingState {
+        if let entry { return entry.readingState }
+        if progress == 1 { return .read }
+        return progress > 0 ? .reading : .unread
+    }
 }
 
 enum ShelfSort: String, CaseIterable, Identifiable {
@@ -111,14 +117,14 @@ enum LibraryFilter: Hashable, RawRepresentable {
     }
 
     /// The name over the shelf.
-    var title: Text {
+    var title: String {
         switch self {
-        case .all: Text("Library")
-        case .continueReading: Text("Continue Reading")
-        case .saved: Text("Saved")
-        case let .kind(kind): Text(kind.title)
-        case .subscriptions: Text("All Subscriptions")
-        case let .category(name): Text(verbatim: name)
+        case .all: String(localized: "Library")
+        case .continueReading: String(localized: "Continue Reading")
+        case .saved: String(localized: "Saved")
+        case let .kind(kind): kind.pluralName
+        case .subscriptions: String(localized: "All Subscriptions")
+        case let .category(name): name
         }
     }
 
@@ -162,6 +168,8 @@ struct LibraryView: View {
     @State private var tableSelection: Set<Book.ID> = []
     @State private var query = ""
     @State private var open: Book?
+    /// Freeze the order at open so reading progress cannot reshuffle the sequence.
+    @State private var shelfEntryIDs: [String] = []
     /// The open book was being read in another mode before this one.
     @State private var openedBySwitch = false
     /// Scrolled back into view when the shelf returns.
@@ -177,8 +185,13 @@ struct LibraryView: View {
     var body: some View {
         Group {
             if let open {
-                LibraryReader(book: open, mode: $mode, dock: dock, startsInContents: openedBySwitch, close: close)
-                    .id(open.id)
+                LibraryReader(
+                    book: open, mode: $mode, dock: dock, startsInContents: openedBySwitch,
+                    shelfEntryIDs: shelfEntryIDs,
+                    shelfTitle: filter == .kind(.webPage) ? String(localized: "Saved Web") : filter.title,
+                    onEntryChange: { lastOpened = "entry:\($0)" }, close: close
+                )
+                .id(open.id)
             } else {
                 shelf
             }
@@ -200,7 +213,6 @@ struct LibraryView: View {
             if let book = allBooks.first(where: { $0.entry?.id == revealed }) { show(book) }
         }
         .onChange(of: model.revision) {
-            if let entry = open?.entry, model.entry(entry.id) == nil { open = nil }
             // A subscription unsubscribed from while it was open.
             if case let .feed(sourceID) = open?.kind, !model.feeds.contains(where: { $0.id == sourceID }) { open = nil }
         }
@@ -232,7 +244,7 @@ struct LibraryView: View {
 
     private var shelf: some View {
         LeadingColumn(
-            dock: dock, beside: $showSidebar, width: PaneTier.sidebarWidth, gesturesEnabled: !model.overlayVisible,
+            dock: dock, beside: $showSidebar, width: PaneTier.sidebarWidth, gesturesEnabled: !model.overlayVisible && model.mediaRequest == nil,
             onShown: { shown in if !shown, focus == .sidebar { focus = .list } }
         ) {
             SidebarColumn(dock: dock, beside: $showSidebar) {
@@ -265,7 +277,7 @@ struct LibraryView: View {
                     )
                     .padding(.leading, 4)
                 }
-                ColumnTitle(title: filter.title, note: Text("^[\(books.count) Item](inflect: true)"))
+                ColumnTitle(title: Text(filter.title), note: Text("^[\(books.count) Item](inflect: true)"))
                 if layout == .list {
                     table(books)
                 } else {
@@ -365,12 +377,11 @@ struct LibraryView: View {
         return .handled
     }
 
-    private func table(_ books: [Book]) -> some View {
-        let rows = books.sorted(using: tableSort)
-        return ScrollViewReader { proxy in
+    private func table(_ rows: [Book]) -> some View {
+        ScrollViewReader { proxy in
             Table(rows, selection: $tableSelection, sortOrder: $tableSort, columnCustomization: $columns) {
                 TableColumn("Title", value: \.title) { book in
-                    Label { Text(book.title).lineLimit(1) } icon: {
+                    Label { Text(book.title).lineLimit(1).foregroundStyle(book.readingState == .read ? Theme.text2 : Theme.text1) } icon: {
                         // A subscription's own icon, once it has one.
                         FeedIcon(sourceID: book.feedID, size: 15) { Image(systemName: book.symbol).foregroundStyle(.secondary) }
                     }
@@ -487,6 +498,14 @@ struct LibraryView: View {
     /// here; not when it is only this mode catching up with what was being
     /// read there.
     private func show(_ book: Book, mirrored: Bool = true) {
+        if book.entry?.isSeries == false {
+            shelfEntryIDs = shelfBooks.compactMap { sibling in
+                guard let entry = sibling.entry, !entry.isSeries else { return nil }
+                return entry.id
+            }
+        } else {
+            shelfEntryIDs = []
+        }
         lastOpened = book.id
         openedBySwitch = !mirrored
         open = book
@@ -564,7 +583,7 @@ struct LibraryView: View {
         if dock.over, sidebarShows {
             withAnimation(.easeOut(duration: 0.24)) { model.sidebarPulled = false }
         }
-        let books = layout == .list ? shelfBooks.sorted(using: tableSort) : shelfBooks
+        let books = shelfBooks
         let pick = books.first { $0.id == lastOpened }?.id ?? books.first?.id
         selectedBook = pick
         tableSelection = pick.map { [$0] } ?? []
@@ -598,10 +617,12 @@ struct LibraryView: View {
     private var allBooks: [Book] {
         _ = model.revision
         var books: [Book] = []
-        let reading = model.readingArticles
+        let reading = model.libraryReading
         for feed in model.feeds {
             let s = model.stats[feed.id]
             let total = Int(s?.total ?? 0)
+            let partial = reading.feeds[feed.id] ?? (count: 0, progress: 0)
+            let finished = max(0, total - Int(feed.unread) - partial.count)
             books.append(Book(
                 id: "feed:\(feed.id)", kind: .feed(sourceID: feed.id), title: feed.title,
                 byline: feed.category ?? feed.siteUrl.flatMap { URL(string: $0)?.host() } ?? "",
@@ -609,11 +630,12 @@ struct LibraryView: View {
                 detail: feed.unread > 0 ? String(localized: "\(feed.unread) unread") : String(localized: "\(total) articles"),
                 symbol: "dot.radiowaves.up.forward",
                 updated: s?.latestPublishedAt ?? 0, lastRead: s?.lastReadAt ?? 0, added: 0, unread: Int(feed.unread),
-                progress: total > 0 ? 1 - Double(feed.unread) / Double(total) : 0,
-                reading: reading[feed.id] ?? 0
+                progress: total > 0 ? min(1, (Double(finished) + partial.progress) / Double(total)) : 0,
+                reading: partial.count
             ))
         }
         for entry in model.collection {
+            let partial = entry.isSeries ? reading.chapters[entry.id, default: 0] : (entry.inProgress ? 1 : 0)
             books.append(Book(
                 id: "entry:\(entry.id)", kind: .entry(entry), title: entry.title,
                 subtitle: entry.kind == .book || entry.kind == .pdf ? entry.author : nil,
@@ -622,7 +644,7 @@ struct LibraryView: View {
                 coverItemID: entry.kind == .webPage ? entry.id : nil, coverURL: entry.cover,
                 pdfItemID: entry.kind == .pdf ? entry.id : nil,
                 updated: entry.updatedAt, lastRead: entry.lastReadAt ?? 0, added: entry.addedAt,
-                unread: Int(entry.chapters) - Int(entry.finished), progress: entry.progress
+                unread: max(0, Int(entry.chapters) - Int(entry.finished) - partial), progress: entry.progress
             ))
         }
         return books
@@ -643,7 +665,7 @@ struct LibraryView: View {
         case .unread: books.sort { ($0.unread, $0.updated) > ($1.unread, $1.updated) }
         case .progress: books.sort { ($0.progress, $0.lastRead) > ($1.progress, $1.lastRead) }
         }
-        return books
+        return layout == .list ? books.sorted(using: tableSort) : books
     }
 }
 
@@ -661,7 +683,7 @@ private struct LibrarySidebar: View {
         List(selection: Binding(get: { selection }, set: { if let new = $0 { selection = new } })) {
             SideHeading(title: "Library", first: true)
             row(.all, "books.vertical", Text("All"))
-            row(.continueReading, "book", Text("Continue Reading"), model.collection.filter(\.inProgress).count + model.readingArticles.count)
+            row(.continueReading, "book", Text("Continue Reading"), model.collection.filter(\.inProgress).count + model.libraryReading.feeds.count)
             row(.saved, "bookmark", Text("Saved"), model.collection.count)
             let kinds = CollectionKindView.all.filter { kind in model.collection.contains { $0.kind == kind } }
             if !kinds.isEmpty {
@@ -757,7 +779,7 @@ private struct BookTile: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if book.progress > 0.01, book.progress < 0.995 {
+                    if book.readingState == .reading {
                         GeometryReader { geo in
                             Rectangle().fill(Color.white.opacity(0.9)).frame(width: geo.size.width * book.progress, height: 3)
                         }
@@ -769,7 +791,7 @@ private struct BookTile: View {
                 }
                 .scaleEffect(hovering ? 1.03 : 1)
                 .animation(.easeOut(duration: 0.15), value: hovering)
-            Text(book.title).font(.caption.weight(.semibold)).lineLimit(2)
+            Text(book.title).font(.caption.weight(.semibold)).foregroundStyle(book.readingState == .read ? Theme.text2 : Theme.text1).lineLimit(2)
             Text(book.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())

@@ -42,16 +42,19 @@ struct PaneControlTransition: ViewModifier, Animatable {
 }
 
 struct DockIconButtonStyle: ButtonStyle {
+    var size = Theme.paneControlSize
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 19, weight: .medium))
-            .frame(width: Theme.paneControlSize, height: Theme.paneControlSize)
+            .frame(width: size, height: size)
             .contentShape(Circle())
     }
 }
 
 struct PaneDock<Content: View>: View, Animatable {
     @Environment(\.paneInsets) private var insets
+    @Environment(\.duoSplit) private var split
     var side: CGFloat = 0
     @ViewBuilder let content: (CGFloat) -> Content
 
@@ -66,14 +69,16 @@ struct PaneDock<Content: View>: View, Animatable {
             .labelStyle(.iconOnly)
             .frame(maxWidth: 432)
             .frame(height: Theme.paneControlSize)
-            .padding(.horizontal, 12)
-            .padding(.bottom, insets.bottom + 6)
+            .padding(.horizontal, split ? 18 : 12)
+            .padding(.bottom, split ? max(18, insets.bottom + 6) : insets.bottom + 6)
     }
 }
 
 struct PaneColumnBars: ViewModifier {
     @Environment(\.paneControlsOnRail) private var onRail
     @Environment(\.readerTrackpad) private var trackpad
+    @Environment(\.duoSplit) private var split
+    @Environment(\.duoStatusWidth) private var statusWidth
     @Environment(\.paneInsets) private var insets
     let title: String
     let visible: Bool
@@ -83,35 +88,39 @@ struct PaneColumnBars: ViewModifier {
     var toggleSearch: (() -> Void)?
 
     func body(content: Content) -> some View {
+        let compact = statusWidth > 0 && !trackpad
+        let showButtons = !onRail || trackpad
+        let hasDock = !onRail && !(trackpad && isList)
+        let top = compact ? max(6, (insets.top - 46) / 2) : (trackpad ? 6 : max(split ? 18 : 6, insets.top + 6))
         content
             .paneBar(edge: .top, pinnedTitle: isList) {
                 HStack(spacing: 12) {
-                    if !onRail, let onSidebar {
+                    if showButtons, let onSidebar {
                         Button("Sidebar", systemImage: "sidebar.left", action: onSidebar)
                             .labelStyle(.iconOnly)
                             .paneButton(scale: 0.92)
                     }
                     Text(title)
-                        .font(.system(size: isList ? 32 : 28, weight: isList ? .semibold : .bold))
+                        .font(.system(size: compact ? 23 : (isList ? 32 : 28), weight: isList || compact ? .semibold : .bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .accessibilityAddTraits(.isHeader)
                         .frame(maxWidth: .infinity, minHeight: isList ? 46 : 40, alignment: .leading)
-                    if !onRail, let toggleSearch {
+                    if showButtons, let toggleSearch {
                         Button(searching ? "Close Search" : "Search", systemImage: searching ? "xmark" : "magnifyingglass", action: toggleSearch)
                             .labelStyle(.iconOnly)
                             .paneButton(scale: 0.92)
                     }
                 }
-                .padding(.leading, onRail || onSidebar == nil ? 20 : 12)
-                .padding(.trailing, 16)
+                .padding(.leading, !showButtons || onSidebar == nil ? 20 : (compact || split ? 18 : 12))
+                .padding(.trailing, compact && isList ? statusWidth : 16)
                 .accessibilityHidden(!visible)
-                .padding(.top, (trackpad ? 0 : insets.top) + 6)
-                .padding(.bottom, isList ? 12 : 4)
+                .padding(.top, top)
+                .padding(.bottom, isList && !compact ? 12 : 4)
             }
             // Reserve the same scroll clearance with a shared or per-column dock.
             .paneBar(edge: .bottom) {
-                Color.clear.frame(height: insets.bottom + (onRail ? 0 : Theme.paneControlSize + 12))
+                Color.clear.frame(height: insets.bottom + (hasDock ? Theme.paneControlSize + (split ? 24 : 12) : 0))
                     .allowsHitTesting(false)
             }
     }

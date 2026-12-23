@@ -21,6 +21,7 @@ struct PDFReaderView: NSViewRepresentable {
     var onEscape: (() -> Void)?
     /// The area around the pages; nil inherits the app's appearance.
     var appearance: NSAppearance?
+    let palette: ReaderPalette
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -41,6 +42,8 @@ struct PDFReaderView: NSViewRepresentable {
         view.onEscape = onEscape
         view.wantsFocus = focused
         if view.appearance?.name != appearance?.name { view.appearance = appearance }
+        let background = palette.isComfort ? palette.page : NSColor.underPageBackgroundColor
+        if view.backgroundColor != background { view.backgroundColor = background }
         if c.url != url {
             c.url = url
             c.settling = true
@@ -50,8 +53,12 @@ struct PDFReaderView: NSViewRepresentable {
             c.lastTarget = target
             // Jump after the first layout; page changes until then are not reading.
             DispatchQueue.main.async {
+                guard view.document === document else { return }
                 if let initial, let page = document?.page(at: initial.page) { view.go(to: page) }
                 c.settling = false
+                // A single page is already the last one. PDFKit has no
+                // subsequent page change to report for this document.
+                if document?.pageCount == 1, view.window != nil { c.onPage?(0, 1) }
             }
         } else if let target, target != c.lastTarget, let page = view.document?.page(at: target.page) {
             c.lastTarget = target
@@ -73,7 +80,7 @@ struct PDFReaderView: NSViewRepresentable {
         @objc func pageChanged(_ note: Notification) {
             guard !settling, let view = note.object as? PDFView, let document = view.document, let page = view.currentPage else { return }
             // Layout passes while the view is detached or collapsed move the page too.
-            guard view.window != nil, view.visibleRect.height > 100 else { return }
+            guard document.pageCount > 1, view.window != nil, view.visibleRect.height > 100 else { return }
             onPage?(document.index(for: page), document.pageCount)
         }
     }

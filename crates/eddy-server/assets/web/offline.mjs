@@ -1,4 +1,5 @@
 import { imageProxyUrl } from "./doc-render.mjs";
+import { itemReadingState } from "./reading.mjs";
 
 export const DB_NAME = "eddy-web-offline";
 export const DB_VERSION = 1;
@@ -14,7 +15,8 @@ export const AUTO_PREFETCH_KEY = "eddy.web.autoPrefetch";
 export const MAX_UNPINNED_READERS = 250;
 
 const VALID_SMARTS = new Set(["all", "unread", "starred", "continue"]);
-const VALID_FILTERS = new Set(["starred", "unread", "all"]);
+export const LIST_FILTERS = ["starred", "unread", "reading", "all"];
+const VALID_FILTERS = new Set(LIST_FILTERS);
 const VALID_PLACES = new Set(["sidebar", "list", "reader"]);
 const VALID_PDF_MODES = new Set(["pdf", "text"]);
 
@@ -62,6 +64,39 @@ export function selectionKey(selection, listFilter = "all") {
   return `${base}|${f}`;
 }
 
+export function readingFilter(selection, filter) {
+  if (selection.type === "smart") {
+    if (selection.smart === "continue") return "reading";
+    if (selection.smart === "unread") return "unread";
+  }
+  return filter === "reading" || filter === "unread" ? filter : undefined;
+}
+
+// Recheck even exact cache hits. Marks and progress can change membership
+// without fetching a new page, and retained rows only live in this visit.
+export function queryCachedItems(items, selection, filter, feeds = [], keep = new Map()) {
+  const reading = readingFilter(selection, filter);
+  const smart = selection.type === "smart" && selection.smart;
+  const stars = smart === "starred" || (!["continue", "unread"].includes(smart) && filter === "starred");
+  const folder = selection.type === "folder" &&
+    new Set(feeds.filter(f => f.folder === selection.folder).map(f => f.id));
+  const time = smart === "continue"
+    ? item => item.last_read_at || 0
+    : item => item.published_at || item.added_at || 0;
+  return items.filter(item => {
+    if (!item || (stars && !item.starred)) return false;
+    if (smart && smart !== "continue" && !stars && item.kind === "chapter") return false;
+    if (selection.type === "feed" && item.feed_id !== selection.feed) return false;
+    if (folder && !folder.has(item.feed_id)) return false;
+    if (selection.type === "tag" && !item.tags?.includes(selection.tag)) return false;
+    return !reading || itemReadingState(item) === reading || keep.has(item.id);
+  }).sort((a, b) => time(b) - time(a));
+}
+
+function finishes(op) {
+  return op.payload?.at_end || op.payload?.progression >= 0.98;
+}
+
 export function coalesceQueueOp(existingOps, newOp) {
   const ops = Array.isArray(existingOps) ? existingOps.slice() : [];
   if (!newOp || !newOp.itemId || !newOp.type) return ops;
@@ -70,6 +105,8 @@ export function coalesceQueueOp(existingOps, newOp) {
     let prevForce = false;
     const filtered = ops.filter((op) => {
       if (op.type === "progress" && op.itemId === newOp.itemId) {
+        // A later review moves the locator, but the finish must replay first.
+        if (finishes(op) && !finishes(newOp)) return true;
         if (op.payload?.force) prevForce = true;
         return false;
       }
@@ -89,8 +126,9 @@ export function coalesceQueueOp(existingOps, newOp) {
     const isReadGroup = newOp.mark === "read" || newOp.mark === "unread";
     const isStarGroup = newOp.mark === "star" || newOp.mark === "unstar";
     const filtered = ops.filter((op) => {
-      if (op.type !== "mark" || op.itemId !== newOp.itemId) return true;
-      // Opening preserves a preceding unread reset or explicit finish.
+      if (op.itemId !== newOp.itemId) return true;
+      if (op.type === "progress") return newOp.mark !== "unread";
+      if (op.type !== "mark") return true;
       if (op.mark === "opened" && (isReadGroup || newOp.mark === "opened")) return false;
       if (isReadGroup && (op.mark === "read" || op.mark === "unread")) return false;
       if (isStarGroup && (op.mark === "star" || op.mark === "unstar")) return false;
@@ -108,75 +146,69 @@ export function applyOpToItem(item, op) {
   if (!item || !op || item.id !== op.itemId) return item;
   const next = { ...item };
   if (op.type === "mark") {
-    if (op.mark === "opened" || op.mark === "read") {
-      next.read = true;
-      if (op.mark === "read") next.finished = true;
-    } else if (op.mark === "unread") {
-      next.read = false;
-      next.finished = false;
-      next.progress = 0;
-      next.last_read_at = null;
-    } else if (op.mark === "star") {
-      next.starred = true;
-    } else if (op.mark === "unstar") {
-      next.starred = false;
-    }
+    if (op.mark === "star" || op.mark === "unstar") return { ...item, starred: op.mark === "star" };
+    if (op.mark !== "read" && op.mark !== "unread") return item;
+    next.reading_state = op.mark;
   } else if (op.type === "progress") {
-    next.last_read_at = op.createdAt || Date.now();
-    if (op.payload?.at_end) {
-      next.finished = true;
-      next.read = true;
-      next.progress = 1;
-    } else if (typeof op.payload?.progression === "number") {
-      next.progress = Math.max(0, Math.min(1, op.payload.progression));
+    const progression = op.payload?.progression;
+    if (finishes(op) || itemReadingState(item) === "read") {
+      next.reading_state = "read";
+    } else if (progression > 0) {
+      next.reading_state = "reading";
+      next.progress = progression;
+    } else if (progression === 0) {
+      next.reading_state = "unread";
+    } else {
+      return item;
     }
+    next.last_read_at = op.createdAt || Date.now();
+    // The server measures the actual block locator, not our scroll estimate.
+    if (op.result?.reading_state) {
+      next.reading_state = op.result.reading_state;
+      next.progress = op.result.progress;
+    }
+  } else return item;
+  next.read = next.finished = next.reading_state === "read";
+  if (next.read) next.progress = 1;
+  if (next.reading_state === "unread") {
+    next.progress = 0;
+    next.last_read_at = null;
   }
   return next;
 }
 
 export function applyOpToBundle(bundle, op) {
   if (!bundle || !op) return bundle;
+  return applyOpsToBundle(bundle, new Map([[op.itemId, op]]));
+}
+
+// A book-wide mark must update the TOC even when the open chapter is
+// unchanged. The reader's own position belongs to its chapter alone.
+export function applyOpsToBundle(bundle, byId) {
+  const op = byId.get(bundle.item?.id);
   const next = {
     ...bundle,
     item: applyOpToItem(bundle.item, op),
   };
-  if (bundle.item?.id === op.itemId && op.type === "progress" && op.payload?.block_id) {
-    const prevProg = bundle.resume?.progression ?? bundle.item?.progress ?? 0;
-    const prog = op.payload.at_end
-      ? 1
-      : typeof op.payload.progression === "number"
-        ? op.payload.progression
-        : prevProg;
+  if (op?.type === "progress" &&
+      (op.payload?.block_id || op.payload?.page != null)) {
+    const prog = finishes(op) ? 1 : op.payload.progression ?? bundle.resume?.progression ?? 0;
     next.resume = {
-      block_id: op.payload.block_id,
+      block_id: op.payload.block_id ?? null,
       offset: op.payload.offset || 0,
-      page: null,
-      progression: prog,
+      page: op.payload.page ?? null,
+      progression: next.item.reading_state === "reading" ? next.item.progress : prog,
       updated_at: op.createdAt || Date.now(),
       from_other_device: false,
     };
     next.browserPosition = next.resume;
-  } else if (bundle.item?.id === op.itemId && op.type === "mark" && op.mark === "unread") {
+  } else if (op?.type === "mark" && op.mark === "unread") {
     next.resume = null;
     delete next.browserPosition;
   }
-  if (bundle.series && Array.isArray(bundle.series.chapters)) {
-    const idx = bundle.series.chapters.findIndex((c) => c.id === op.itemId);
-    if (idx >= 0) {
-      const chapters = bundle.series.chapters.slice();
-      const ch = { ...chapters[idx] };
-      if (op.type === "mark" && op.mark === "unread") {
-        ch.finished = false;
-        ch.progress = 0;
-      } else if (op.type === "mark" && op.mark === "read") {
-        ch.finished = true;
-      } else if (op.type === "progress" && op.payload?.at_end) {
-        ch.finished = true;
-        ch.progress = 1;
-      }
-      chapters[idx] = ch;
-      next.series = { ...bundle.series, chapters };
-    }
+  if (bundle.series?.chapters) {
+    const chapters = bundle.series.chapters.map(ch => applyOpToItem(ch, byId.get(ch.id)));
+    next.series = { ...bundle.series, chapters };
   }
   return next;
 }
@@ -203,7 +235,7 @@ export function sameReaderVersion(a, b) {
 export function mergeCachedResume(bundle, cached) {
   if (!sameReaderVersion(bundle, cached)) return bundle;
   // A cleared locator and last_read_at mean "start over" on the server.
-  if (!bundle.resume && !bundle.item.last_read_at && !bundle.item.progress && !bundle.item.finished) return bundle;
+  if (!bundle.resume && itemReadingState(bundle.item) === "unread") return bundle;
   return {
     ...bundle,
     resume: mergeResumePoints(bundle.resume, cached.resume),
@@ -630,30 +662,47 @@ export async function getAllCachedItems() {
   return [...map.values()];
 }
 
-function patchCaches(tx, read, op) {
+// Each cached chapter contains the full TOC. The next chapter to read
+// may not itself have been prefetched when the device went offline.
+export async function loadCachedSeries(entry) {
+  const next = await loadReaderCache(entry.next_item_id);
+  if (next?.bundle.series?.id === entry.series_id) return next.bundle.series;
+  const rows = await txRun("readers", "readonly", store => store.getAll());
+  const sibling = rows?.find(row => row.bundle?.series?.id === entry.series_id);
+  return sibling ? (await loadReaderCache(sibling.id))?.bundle.series : null;
+}
+
+function patchCaches(tx, read, ops) {
   const readers = tx.objectStore("readers");
   const lists = tx.objectStore("lists");
-  read(readers.get(op.itemId), row => {
-    if (!row?.bundle) return;
-    if (op.payload?.content_hash && row.bundle.content_hash !== op.payload.content_hash) return;
-    row.bundle = applyOpToBundle(row.bundle, op);
-    row.updatedAt = Date.now();
-    row.revision = (row.revision || 0) + 1;
-    readers.put(row);
-  });
+  const byId = new Map(ops.map(op => [op.itemId, op]));
+  for (const op of ops) {
+    read(readers.get(op.itemId), row => {
+      if (!row?.bundle) return;
+      if (op.payload?.content_hash && row.bundle.content_hash !== op.payload.content_hash) return;
+      row.bundle = applyOpsToBundle(row.bundle, byId);
+      row.updatedAt = Date.now();
+      row.revision = (row.revision || 0) + 1;
+      readers.put(row);
+    });
+  }
   read(lists.getAll(), rows => {
     for (const row of rows) {
-      const item = row.items?.find(it => it.id === op.itemId);
-      if (!item) continue;
-      Object.assign(item, applyOpToItem(item, op));
-      lists.put(row);
+      let changed = false;
+      for (const item of row.items || []) {
+        const op = byId.get(item.id);
+        if (!op) continue;
+        Object.assign(item, applyOpToItem(item, op));
+        changed = true;
+      }
+      if (changed) lists.put(row);
     }
   });
 }
 
-export function applyOpAcrossCaches(op) {
-  if (!op?.itemId) return;
-  return txRun(["readers", "lists"], "readwrite", (_, tx, read) => patchCaches(tx, read, op));
+export function applyOpAcrossCaches(change) {
+  const ops = Array.isArray(change) ? change : [change];
+  return txRun(["readers", "lists"], "readwrite", (_, tx, read) => patchCaches(tx, read, ops));
 }
 
 /* Reader bundle store */
@@ -680,7 +729,8 @@ export async function saveReaderCache(id, bundle, opts = {}) {
       row.revision = (row.revision || 0) + 1;
       read(tx.objectStore("queue").getAll(), ops => {
         for (const op of ops) {
-          if (op.itemId !== id || (op.payload?.content_hash && op.payload.content_hash !== row.bundle.content_hash)) continue;
+          if (op.itemId !== id && !row.bundle.series) continue;
+          if (op.itemId === id && op.payload?.content_hash && op.payload.content_hash !== row.bundle.content_hash) continue;
           row.bundle = applyOpToBundle(row.bundle, op);
         }
         if (row.pinned) row.mediaUrls = extractBundleImageUrls(row.bundle);
@@ -695,7 +745,7 @@ export async function saveReaderCache(id, bundle, opts = {}) {
 
 export async function loadReaderCache(id) {
   if (!id) return null;
-  return txRun("readers", "readwrite", (store, _, read) => {
+  return txRun(["readers", "queue"], "readwrite", (store, tx, read) => {
     read(store.get(id), row => {
       if (!row?.bundle) return null;
       row.lastAccessedAt = Date.now();
@@ -703,6 +753,15 @@ export async function loadReaderCache(id) {
       row.revision ??= 0;
       if (row.pinned) row.mediaUrls ??= extractBundleImageUrls(row.bundle);
       store.put(row);
+      if (row.bundle.series) {
+        // Sibling chapters cache their own copy of the TOC.
+        read(tx.objectStore("queue").getAll(), ops => {
+          for (const op of ops) {
+            if (op.itemId !== id) row.bundle = applyOpToBundle(row.bundle, op);
+          }
+          return row;
+        });
+      }
       return row;
     });
   });
@@ -742,19 +801,22 @@ export async function loadOfflineQueue() {
   return (await txRun("queue", "readonly", store => store.getAll())) || [];
 }
 
-export async function enqueueOfflineOp(op) {
-  if (!op?.itemId || !["mark", "progress"].includes(op.type)) throw new Error("Invalid offline change.");
-  const next = { ...op, createdAt: op.createdAt || Date.now() };
-  // The existing auto-increment primary key is also the immutable revision.
-  // Coalescing always appends a new key. Retained entries keep theirs.
-  delete next.seq;
+export async function enqueueOfflineOp(change) {
+  const changes = Array.isArray(change) ? change : [change];
+  const batch = changes.map(op => {
+    if (!op?.itemId || !["mark", "progress"].includes(op.type)) throw new Error("Invalid offline change.");
+    const next = { ...op, createdAt: op.createdAt || Date.now() };
+    // Auto-increment keys are immutable revisions, including replacements.
+    delete next.seq;
+    return next;
+  });
   return txRun(["queue", "readers", "lists"], "readwrite", (store, tx, read) => {
     read(store.getAll(), rows => {
-      const ops = coalesceQueueOp(rows, next);
+      const ops = batch.reduce(coalesceQueueOp, rows);
       const kept = new Set(ops.map(entry => entry.seq));
       for (const row of rows) if (!kept.has(row.seq)) store.delete(row.seq);
-      store.add(ops.at(-1));
-      patchCaches(tx, read, next);
+      for (const op of ops) if (op.seq === undefined) store.add(op);
+      patchCaches(tx, read, batch);
       return ops.length;
     });
   });

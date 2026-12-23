@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 use eddy_doc::{locator_at, remap_locator};
 use eddy_extract::{ChapterLink, SeriesProposal, detect_series};
 use eddy_model::{
-    ContentOrigin, Entity, Item, ItemKind, Locator, PDF_MIME, Position, TextQuote, fields, ids,
-    now_ms,
+    ContentOrigin, Entity, Item, ItemKind, Locator, PDF_MIME, Position, ReadingState, TextQuote,
+    fields, ids, now_ms,
 };
-use eddy_store::{ItemFilter, ItemQuery, ItemRow};
+use eddy_store::{ItemFilter, ItemQuery, ItemRow, ReadingGuard};
 
 use crate::engine::{Engine, Inner};
 use crate::fulltext::PAGE_MIME;
@@ -66,6 +66,7 @@ impl Inner {
         Ok(self.store.items(&ItemQuery {
             filter: ItemFilter::Series(series_id.into()),
             unread_only: false,
+            reading_state: None,
             keep: Vec::new(),
             limit: 10_000,
             offset: 0,
@@ -191,14 +192,14 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if at_end || doc.document.blocks.last().is_some_and(|b| b.id == block_id) {
-            locator.progression = locator.progression.max(FINISHED_AT);
+        if at_end {
+            locator.progression = 1.0;
         }
         inner.record_locator(item_id, locator, force)
     }
 
     /// Records the page a PDF view shows (0-based). Reaching the last page
-    /// of a multi-page document finishes it.
+    /// finishes it, including a one-page document.
     pub fn record_page_progress(
         &self,
         item_id: &str,
@@ -216,8 +217,8 @@ impl Engine {
         };
         let page = page.min(page_count - 1);
         let mut progression = page as f64 / page_count as f64;
-        if page_count > 1 && page + 1 == page_count {
-            progression = progression.max(FINISHED_AT);
+        if page + 1 == page_count {
+            progression = 1.0;
         }
         let locator = Locator {
             content_hash,
@@ -234,21 +235,35 @@ impl Engine {
 
 impl Inner {
     fn record_locator(
-        &self,
+        self: &std::sync::Arc<Self>,
         item_id: &str,
-        locator: Locator,
+        mut locator: Locator,
         force: bool,
     ) -> Result<Option<Locator>> {
         let row = self.store.item(item_id)?.ok_or(EngineError::NotFound)?;
         if row.item.current_version.as_deref() != Some(&locator.content_hash) {
             return Ok(None);
         }
-        let finishes = locator.progression >= FINISHED_AT && !row.item.finished;
+        if locator.progression >= FINISHED_AT {
+            locator.progression = 1.0;
+        }
+        let next = if row.item.reading_state == ReadingState::Read || locator.progression == 1.0 {
+            ReadingState::Read
+        } else if locator.progression > 0.0 {
+            ReadingState::Reading
+        } else {
+            ReadingState::Unread
+        };
+        let changed = next != row.item.reading_state;
+        // Opening at the top is not a reading event or a sync change.
+        if !changed && next == ReadingState::Unread {
+            return Ok(Some(locator));
+        }
         {
             let last = self.progress_throttle.lock();
             if let Some((when, progression)) = last.get(item_id)
                 && !force
-                && !finishes
+                && !changed
                 && when.elapsed() < PROGRESS_INTERVAL
                 && (progression - locator.progression).abs() < 0.2
             {
@@ -261,93 +276,130 @@ impl Inner {
             fields::LOCATOR,
             serde_json::to_value(&locator)?,
         );
-        let finish =
-            finishes.then(|| self.local_op(Entity::Item, item_id, fields::FINISHED, true.into()));
-        if !self
-            .store
-            .record_local_progress(&locator.content_hash, &progress, finish.as_ref())?
-        {
+        let state = changed.then(|| {
+            self.local_op(
+                Entity::Item,
+                item_id,
+                fields::READING_STATE,
+                next.as_str().into(),
+            )
+        });
+        let pending = changed && row.item.upstream_id.is_some() && !self.is_hub();
+        if !self.store.record_local_reading(
+            ReadingGuard::Renderer {
+                version: &locator.content_hash,
+                state: row.item.reading_state,
+            },
+            Some(&progress),
+            state.as_ref(),
+            pending,
+        )? {
             return Ok(None);
         }
         self.progress_throttle
             .lock()
             .insert(item_id.to_string(), (Instant::now(), locator.progression));
-        self.schedule_push();
+        if pending {
+            self.push_in_background();
+        } else {
+            self.schedule_push();
+        }
         Ok(Some(locator))
+    }
+
+    /// Manual marks and authoritative FreshRSS changes share the same reset
+    /// semantics. Only a user action should echo a change to FreshRSS.
+    pub(crate) fn set_reading_state(
+        &self,
+        id: &str,
+        state: ReadingState,
+        guard: ReadingGuard<'_>,
+    ) -> Result<bool> {
+        let item = self.store.item(id)?.ok_or(EngineError::NotFound)?.item;
+        let reset = state == ReadingState::Unread
+            && self
+                .store
+                .progress(id)?
+                .is_some_and(|p| !p.is_not_started());
+        if !reset && item.reading_state == state {
+            return Ok(false);
+        }
+        let pending =
+            guard != ReadingGuard::FreshRss && item.upstream_id.is_some() && !self.is_hub();
+        let progress = if reset {
+            let locator = Locator::not_started(item.current_version.as_deref().unwrap_or_default());
+            Some(self.local_op(
+                Entity::Progress,
+                id,
+                fields::LOCATOR,
+                serde_json::to_value(locator)?,
+            ))
+        } else {
+            None
+        };
+        let mark = self.local_op(
+            Entity::Item,
+            id,
+            fields::READING_STATE,
+            state.as_str().into(),
+        );
+        let applied =
+            self.store
+                .record_local_reading(guard, progress.as_ref(), Some(&mark), pending)?;
+        if applied {
+            self.progress_throttle.lock().remove(id);
+            self.schedule_push();
+        }
+        Ok(applied)
     }
 }
 
 impl Engine {
     pub fn set_finished(&self, item_id: &str, finished: bool) -> Result<()> {
-        self.inner.record(
-            Entity::Item,
-            item_id,
-            fields::FINISHED,
-            finished.into(),
-            false,
-        )
+        let state = if finished {
+            ReadingState::Read
+        } else if self
+            .inner
+            .store
+            .progress(item_id)?
+            .is_some_and(|p| p.progression > 0.0)
+        {
+            ReadingState::Reading
+        } else {
+            ReadingState::Unread
+        };
+        self.mark_items(&[item_id.to_owned()], state, ReadingGuard::Manual)
+            .map(|_| ())
     }
 
-    /// Read and done with, by hand: read (on FreshRSS too) and finished, so
-    /// out of Continue Reading. The reading position stays where it was.
-    /// Opening an item only marks it read (`set_read`).
+    /// Completes an item while preserving its locator for later review.
     pub fn mark_read(&self, item_ids: &[String]) -> Result<()> {
-        let inner = &self.inner;
-        let mut upstream = false;
-        for id in item_ids {
-            let row = inner.store.item(id)?.ok_or(EngineError::NotFound)?;
-            if !row.item.read {
-                let pending = row.item.upstream_id.is_some();
-                upstream |= pending;
-                inner.record(Entity::Item, id, fields::READ, true.into(), pending)?;
-            }
-            if !row.item.finished {
-                inner.record(Entity::Item, id, fields::FINISHED, true.into(), false)?;
-            }
-        }
-        if upstream {
-            inner.push_in_background();
-        }
-        Ok(())
+        self.mark_items(item_ids, ReadingState::Read, ReadingGuard::Manual)
+            .map(|_| ())
     }
 
-    /// Back to unread and never started: not read (on FreshRSS too), not
-    /// finished, no reading position, out of Continue Reading and recently
-    /// read lists.
+    /// Reset to never started, including the cross-device resume position.
     pub fn mark_unread(&self, item_ids: &[String]) -> Result<()> {
-        let inner = &self.inner;
-        let mut upstream = false;
+        self.mark_items(item_ids, ReadingState::Unread, ReadingGuard::Manual)
+            .map(|_| ())
+    }
+
+    pub(crate) fn mark_items(
+        &self,
+        item_ids: &[String],
+        state: ReadingState,
+        guard: ReadingGuard<'_>,
+    ) -> Result<u32> {
+        let mut changed = 0;
         for id in item_ids {
-            let row = inner.store.item(id)?.ok_or(EngineError::NotFound)?;
-            if row.item.read {
-                let pending = row.item.upstream_id.is_some();
-                upstream |= pending;
-                inner.record(Entity::Item, id, fields::READ, false.into(), pending)?;
-            }
-            if row.item.finished {
-                inner.record(Entity::Item, id, fields::FINISHED, false.into(), false)?;
-            }
-            if row.item.progress > 0.0 || row.item.last_read_at.is_some() {
-                let hash = row.item.current_version.clone().unwrap_or_default();
-                let locator = Locator::not_started(&hash);
-                inner.progress_throttle.lock().remove(id);
-                inner.record(
-                    Entity::Progress,
-                    id,
-                    fields::LOCATOR,
-                    serde_json::to_value(&locator)?,
-                    false,
-                )?;
-                inner.store.meta_set(
-                    &format!("local_progress:{id}"),
-                    &serde_json::to_string(&locator)?,
-                )?;
+            if self.inner.set_reading_state(id, state, guard)? {
+                changed += 1;
             }
         }
-        if upstream {
-            inner.push_in_background();
+        if changed > 0 {
+            self.inner.push_in_background();
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Where to resume reading, re-anchored to the current content version
@@ -355,6 +407,14 @@ impl Engine {
     /// device).
     pub fn resume_point(&self, item_id: &str) -> Result<Option<ResumePoint>> {
         let inner = &self.inner;
+        // A reset can arrive before its locator on a separate sync page.
+        if inner
+            .store
+            .item(item_id)?
+            .is_some_and(|r| r.item.reading_state == ReadingState::Unread)
+        {
+            return Ok(None);
+        }
         let Some(stored) = inner
             .store
             .progress(item_id)?
@@ -479,6 +539,7 @@ impl Engine {
                         author: None,
                         published_at: now,
                         added_at: now,
+                        reading_state: ReadingState::Unread,
                         read: false,
                         starred: false,
                         series_id: None,

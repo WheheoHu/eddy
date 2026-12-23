@@ -28,10 +28,14 @@ struct ArticleTextView: NSViewRepresentable {
     let version: String
     let style: ReaderStyle
     let scrollTarget: ScrollTarget?
-    let loadImage: (String) async -> NSImage?
+    let loadImage: (String, Int) async -> NSImage?
+    let reportsProgress: Bool
     /// The block at the top of the view, and whether the end of the text is
     /// on screen.
     let onPosition: (_ blockID: String, _ offset: Int, _ atEnd: Bool) -> Void
+    /// User input, independent of progress reports caused by restore or reflow.
+    let onUserScroll: () -> Void
+    let openPicture: (Int) -> Void
     /// Links inside an imported book (`epub://`); others open in the browser.
     var onBookLink: (URL) -> Void = { _ in }
     /// Videos of the article (`eddy-media:` links), for the media viewer.
@@ -52,6 +56,7 @@ struct ArticleTextView: NSViewRepresentable {
     var onFocus: (() -> Void)?
     /// The content's own appearance; nil inherits the app's.
     var appearance: NSAppearance?
+    let palette: ReaderPalette
     /// Languages the code block menu offers.
     var codeLanguages: [String] = []
     /// A language picked for a code block from the label in its corner;
@@ -72,7 +77,6 @@ struct ArticleTextView: NSViewRepresentable {
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
         textView.isAutomaticLinkDetectionEnabled = false
@@ -82,7 +86,6 @@ struct ArticleTextView: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 0
         textView.maxWidth = style.maxWidth
-        textView.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
         textView.textLayoutManager?.delegate = context.coordinator
         textView.delegate = context.coordinator
         // A layer of its own, for the arrival to play on.
@@ -92,7 +95,6 @@ struct ArticleTextView: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = true
-        scroll.backgroundColor = .textBackgroundColor
         scroll.documentView = textView
         scroll.contentView.postsBoundsChangedNotifications = true
         let container = GestureContainer(content: scroll)
@@ -102,13 +104,18 @@ struct ArticleTextView: NSViewRepresentable {
         textView.onReflow = { [weak coordinator = context.coordinator] done in
             if done { coordinator?.reflowed() } else { coordinator?.willReflow() }
         }
-        textView.onPlaced = { [weak coordinator = context.coordinator] in coordinator?.settle() }
+        textView.onPlaced = { [weak coordinator = context.coordinator] in
+            coordinator?.settle()
+            coordinator?.publish(onlyAtEnd: true)
+        }
         return container
     }
 
     func updateNSView(_ container: GestureContainer, context: Context) {
         let c = context.coordinator
-        c.onPosition = onPosition
+        let startsReporting = reportsProgress && c.onPosition == nil
+        c.onPosition = reportsProgress ? onPosition : nil
+        c.openPicture = openPicture
         c.loadImage = loadImage
         c.onBookLink = onBookLink
         c.onMediaLink = onMediaLink
@@ -116,9 +123,17 @@ struct ArticleTextView: NSViewRepresentable {
         container.tracker.gestures = gestures
         if container.appearance?.name != appearance?.name { container.appearance = appearance }
         guard let scroll = c.scroll, let textView = scroll.documentView as? ReaderTextView else { return }
+        if c.palette != palette {
+            c.palette = palette
+            container.gapColor = palette.overscroll
+            textView.backgroundColor = palette.page
+            scroll.backgroundColor = palette.page
+            textView.linkTextAttributes = [.foregroundColor: palette.link, .cursor: NSCursor.pointingHand]
+        }
         // With somewhere to go, the article itself follows a pull past the
         // ends instead of the system's bounce.
         scroll.verticalScrollElasticity = gestures.pullTarget != nil ? .none : .automatic
+        textView.onUserScroll = onUserScroll
         textView.onStep = onStep
         textView.onEscape = onEscape
         textView.onLeft = onLeft
@@ -133,7 +148,8 @@ struct ArticleTextView: NSViewRepresentable {
             textView.maxWidth = style.maxWidth
             textView.updateInsets()
         }
-        if c.version != version {
+        let changedDocument = c.version != version
+        if changedDocument {
             // The item's first text: it arrives. Text rebuilt after (a
             // translation, a style, the full text) replaces it in place.
             if c.version == nil, arriving?.claim() == true { textView.arrive(from: arrival) }
@@ -149,6 +165,11 @@ struct ArticleTextView: NSViewRepresentable {
                 c.scroll(to: target, animated: animated)
             }
         }
+        // Text can also arrive after the view is in its window. Check for
+        // a one-screen article after layout without waiting for a scroll.
+        if reportsProgress, startsReporting || changedDocument, textView.window != nil {
+            DispatchQueue.main.async { [weak c] in c?.publish(onlyAtEnd: true) }
+        }
     }
 
     static func dismantleNSView(_ container: GestureContainer, coordinator: Coordinator) {
@@ -163,15 +184,18 @@ struct ArticleTextView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTextLayoutManagerDelegate, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextLayoutManagerDelegate, NSTextViewDelegate, NSGestureRecognizerDelegate {
         weak var scroll: NSScrollView?
         weak var textView: ReaderTextView?
+        var palette: ReaderPalette?
         var article: BuiltArticle?
         var version: String?
         var lastTarget: ScrollTarget?
         var hasShown = false
         var onPosition: ((String, Int, Bool) -> Void)?
-        var loadImage: ((String) async -> NSImage?)?
+        var openPicture: ((Int) -> Void)?
+        private var pictureDown: (page: Int, point: NSPoint)?
+        var loadImage: ((String, Int) async -> NSImage?)?
         var onBookLink: ((URL) -> Void)?
         var onMediaLink: ((URL) -> Void)?
         var onWebLink: ((URL) -> Void)?
@@ -180,8 +204,9 @@ struct ArticleTextView: NSViewRepresentable {
         private var imageTasks: [Task<Void, Never>] = []
         private var pendingImages: [ImageAttachment] = []
         private var imageRanges: [ObjectIdentifier: NSRange] = [:]
-        /// Images loaded for the document being shown, by URL.
-        private var loadedImages: [String: NSImage] = [:]
+        /// Attachments hold their own strong references even after NSCache
+        /// evicts them. Share roughly 48 megapixels across a long article.
+        private var imagePixels = 1800
         private let imageConcurrency = 2
         /// Position set by the app (resume, outline jump, the end of a
         /// previous chapter) that images loading above must not disturb,
@@ -201,8 +226,32 @@ struct ArticleTextView: NSViewRepresentable {
 
         func attach(scroll: NSScrollView, textView: ReaderTextView) {
             self.scroll = scroll
+            NotificationCenter.default.addObserver(self, selector: #selector(userScrolled), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
             self.textView = textView
+            let click = NSClickGestureRecognizer(target: self, action: #selector(clickedPicture(_:)))
+            click.delegate = self
+            textView.addGestureRecognizer(click)
             NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        }
+
+        // Only delay delivery to NSTextView for a candidate image click.
+        // NSClickGestureRecognizer fails on a drag, returning it to text selection.
+        func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+            guard event.type == .leftMouseDown else { return true }
+            guard event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control]).isEmpty,
+                  let textView, let page = textView.picturePage(at: textView.convert(event.locationInWindow, from: nil))
+            else { return false }
+            pictureDown = (page, event.locationInWindow)
+            return true
+        }
+
+        @objc private func clickedPicture(_ click: NSClickGestureRecognizer) {
+            defer { pictureDown = nil }
+            guard click.state == .ended, let textView, let down = pictureDown else { return }
+            let point = click.location(in: nil)
+            guard hypot(point.x - down.point.x, point.y - down.point.y) <= 4,
+                  textView.picturePage(at: click.location(in: textView)) == down.page else { return }
+            openPicture?(down.page)
         }
 
         func detach() {
@@ -214,6 +263,8 @@ struct ArticleTextView: NSViewRepresentable {
             reportTask?.cancel()
             reportTask = nil
             onPosition = nil
+            openPicture = nil
+            textView?.onUserScroll = nil
             loadImage = nil
             textView?.onPlaced = nil
             textView?.onReflow = nil
@@ -231,6 +282,9 @@ struct ArticleTextView: NSViewRepresentable {
                 anchor = nil
                 anchorPending = false
             }
+            let previous = keepPosition ? self.article?.images ?? [] : []
+            let blocks = article.images.lazy.filter { $0.inlineHeight == nil }.count
+            imagePixels = min(1800, max(384, Int(sqrt(48_000_000 / Double(max(blocks, 1))))))
             self.article = article
             self.version = version
             imageTasks.forEach { $0.cancel() }
@@ -238,12 +292,16 @@ struct ArticleTextView: NSViewRepresentable {
             // comes with fresh attachments; the images already shown go
             // straight back in at their size, so nothing above the reader
             // changes height after the position is put back.
-            if !keepPosition { loadedImages = [:] }
-            for attachment in article.images where !attachment.isLoaded {
+            var loadedImages: [String: NSImage] = [:]
+            for image in previous where image.isLoaded && image.inlineHeight == nil {
+                loadedImages[image.url] = image.image
+            }
+            for attachment in article.images where !attachment.isLoaded && attachment.inlineHeight == nil {
                 if let image = loadedImages[attachment.url] { attachment.loaded(image) }
             }
             for table in article.tables {
-                table.loadImage = loadImage
+                table.loadImage = { [weak self] url in await self?.loadImage?(url, 600) }
+                table.openPicture = { [weak self] in self?.openPicture?($0) }
             }
             textView.textStorage?.setAttributedString(article.text)
             textView.needsLayout = true
@@ -384,7 +442,7 @@ struct ArticleTextView: NSViewRepresentable {
 
         private func loadNextImages() async {
             while !Task.isCancelled, let loadImage, let attachment = nextImage() {
-                let image = await loadImage(attachment.url)
+                let image = await loadImage(attachment.url, attachment.inlineHeight == nil ? imagePixels : 160)
                 if Task.isCancelled { return }
                 if let image { replaceImage(attachment, with: image) }
             }
@@ -423,7 +481,6 @@ struct ArticleTextView: NSViewRepresentable {
             let lineWidth = textView.textContainer?.size.width ?? textView.bounds.width
             let before = attachment.displayHeight(forLineWidth: lineWidth)
             attachment.loaded(image)
-            loadedImages[attachment.url] = image
             let after = attachment.displayHeight(forLineWidth: lineWidth)
             let origin = textView.textContainerOrigin
             let location = tlm.location(tlm.documentRange.location, offsetBy: range.location)
@@ -462,6 +519,8 @@ struct ArticleTextView: NSViewRepresentable {
             return article.block(at: start + (line?.characterRange.location ?? 0))
         }
 
+        @objc private func userScrolled() { textView?.onUserScroll?() }
+
         @objc func scrolled() {
             if article?.tables.isEmpty == false { textView?.needsLayout = true }
             if !scrollingProgrammatically {
@@ -489,20 +548,24 @@ struct ArticleTextView: NSViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !Task.isCancelled else { return }
                 self.reportTask = nil
-                guard !self.anchorPending else { return }
-                // Where the app put the view is the position until the
-                // reader scrolls: the block it was asked to show, not the
-                // one whose last line is still in view above it, or every
-                // opening would save a place a paragraph further back.
-                let placed = self.anchor.flatMap { $0.toEnd ? nil : ($0.blockID, $0.offset) }
-                guard let position = placed ?? self.currentPosition() else { return }
-                let atEnd = self.atEnd
-                if onlyAtEnd, !atEnd { return }
-                if self.anchor == nil { self.lastTarget?.lastPosition = position }
-                if let last = self.lastReported, last.0 == position.0, last.1 == position.1, last.2 == atEnd { return }
-                self.lastReported = (position.0, position.1, atEnd)
-                self.onPosition?(position.0, position.1, atEnd)
+                self.publish(onlyAtEnd: onlyAtEnd)
             }
+        }
+
+        func publish(onlyAtEnd: Bool) {
+            guard let onPosition, !anchorPending, let scroll, let textView,
+                  textView.window != nil, !scroll.contentView.bounds.isEmpty, !textView.frame.isEmpty else { return }
+            let end = atEnd
+            if onlyAtEnd, !end { return }
+            // Until the user scrolls, retain the block the app placed on
+            // screen. At the top the article header has no block of its own.
+            let placed = anchor.flatMap { $0.toEnd ? nil : ($0.blockID, $0.offset) }
+            let first = article?.blocks.first.map { ($0.id, 0) }
+            guard let position = placed ?? currentPosition() ?? (end ? first : nil) else { return }
+            if anchor == nil { lastTarget?.lastPosition = position }
+            if let last = lastReported, last.0 == position.0, last.1 == position.1, last.2 == end { return }
+            lastReported = (position.0, position.1, end)
+            onPosition(position.0, position.1, end)
         }
 
         func scroll(to target: ScrollTarget, animated: Bool, report: Bool = true, settling: Bool = false) {
@@ -586,6 +649,7 @@ struct ArticleTextView: NSViewRepresentable {
                 let commentMark = attrs[.eddyCommentHeader] as? CommentHeaderMark
                 if attrs[.eddyCode] != nil || quote > 0 || commentDepth >= 2 || commentMark != nil {
                     let f = DecoratedFragment(textElement: textElement, range: textElement.elementRange)
+                    f.palette = MainActor.assumeIsolated { palette ?? .standard }
                     f.kind = attrs[.eddyCode].map { .code($0 as? CodeBlockMark) } ?? .plain
                     f.quoteDepth = quote
                     f.nextQuoteDepth = attrs[.eddyQuoteNext] as? Int ?? 0
@@ -630,6 +694,7 @@ final class ReaderScrollView: NSScrollView {
             momentum.stop()
             return
         }
+        if event.scrollingDeltaY != 0 { (documentView as? ReaderTextView)?.onUserScroll?() }
         if momentum.handle(event, in: self) { return }
         super.scrollWheel(with: event)
     }
@@ -646,6 +711,7 @@ final class ReaderScrollView: NSScrollView {
 /// and Cmd+Right go there at once.
 final class ReaderTextView: NSTextView {
     private lazy var tables = VisibleTables()
+    var onUserScroll: (() -> Void)?
 
     func updateTables() {
         tables.update(in: self, manager: textLayoutManager, origin: textContainerOrigin)
@@ -699,6 +765,20 @@ final class ReaderTextView: NSTextView {
         guard let mark = sender.representedObject as? CodeBlockMark else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(mark.source, forType: .string)
+    }
+
+    /// Block images occupy the first character of their own paragraph.
+    /// Test the actual attachment frame, excluding margins and linked posters.
+    func picturePage(at point: NSPoint) -> Int? {
+        let local = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        guard let fragment = textLayoutManager?.textLayoutFragment(for: local),
+              let paragraph = fragment.textElement as? NSTextParagraph,
+              paragraph.attributedString.length > 0 else { return nil }
+        let attrs = paragraph.attributedString.attributes(at: 0, effectiveRange: nil)
+        guard let image = attrs[.attachment] as? ImageAttachment, image.inlineHeight == nil, attrs[.link] == nil else { return nil }
+        let frame = fragment.layoutFragmentFrame
+        let rect = fragment.frameForTextAttachment(at: fragment.rangeInElement.location)
+        return rect.offsetBy(dx: frame.minX, dy: frame.minY).contains(local) ? image.page : nil
     }
 
     // MARK: Code block languages
@@ -927,6 +1007,7 @@ final class ReaderTextView: NSTextView {
                 scrollBy(-page, animated: true)
             }
         } else {
+            if [.pageDown, .pageUp, .home, .end].contains(key) { onUserScroll?() }
             super.keyDown(with: event)
         }
     }
@@ -949,6 +1030,7 @@ final class ReaderTextView: NSTextView {
     }
 
     private func scrollBy(_ dy: CGFloat, animated: Bool) {
+        onUserScroll?()
         guard let scroll = enclosingScrollView else { return }
         let clip = scroll.contentView
         let top = -scroll.contentInsets.top

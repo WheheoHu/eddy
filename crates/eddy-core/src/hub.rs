@@ -248,10 +248,9 @@ impl HubUpstream {
             let Some(row) = inner.store.item(&version.item_id).ok().flatten() else {
                 continue;
             };
-            let keep = !row.item.read
+            let keep = row.item.reading_state != eddy_model::ReadingState::Read
                 || row.item.starred
-                || row.item.kind != eddy_model::ItemKind::Feed
-                || (row.item.progress > 0.0 && !row.item.finished);
+                || row.item.kind != eddy_model::ItemKind::Feed;
             if !keep || row.item.current_version.as_deref() != Some(hash.as_str()) {
                 continue;
             }
@@ -437,7 +436,11 @@ impl Upstream for HubUpstream {
                     (Entity::Item, fields::VERSION) if applied => {
                         versions.push(op.value.as_str().unwrap_or_default().to_string())
                     }
-                    (Entity::Item, fields::READ | fields::STARRED) if applied => state_changes += 1,
+                    (Entity::Item, fields::READING_STATE | fields::READ | fields::STARRED)
+                        if applied =>
+                    {
+                        state_changes += 1
+                    }
                     (Entity::Item, fields::DELETED) if applied && op.value == true => {
                         deleted.push(op.entity_id.clone())
                     }
@@ -799,6 +802,7 @@ impl Engine {
                 let rows = self.inner.store.items(&eddy_store::ItemQuery {
                     filter: eddy_store::ItemFilter::Ids(ids),
                     unread_only: false,
+                    reading_state: None,
                     keep: Vec::new(),
                     limit: limit.max(1),
                     offset: 0,

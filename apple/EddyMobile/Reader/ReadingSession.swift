@@ -13,6 +13,7 @@ struct ReadingTarget {
     var offset = 0
     /// Used only for local reflow. Only original UTF-16 offsets are synced.
     var translationOffset: Int?
+    var resetting = false
     let token = UUID()
 }
 
@@ -39,6 +40,8 @@ final class ReadingSession {
     private let changed: () -> Void
     private(set) var document: DocumentView?
     private(set) var pdf: PDFDocument?
+    private(set) var mediaSet: MediaSetView?
+    private(set) var resolvingMedia = false
     private(set) var page = 0
     private(set) var pageTarget: PageTarget?
     private(set) var textTarget: ReadingTarget?
@@ -52,11 +55,11 @@ final class ReadingSession {
     private(set) var savingStar = false
     private(set) var savingRead = false
     var starred: Bool
-    var read: Bool
+    var readingState: ReadingState
     var message: String?
     var browser: BrowserLink?
     var progress: Double
-    var finished: Bool { progress >= 1 }
+    var finished: Bool { readingState == .read }
     var pull: ReadingPull?
     var atTextEnd = false
     var reflow = false
@@ -105,7 +108,7 @@ final class ReadingSession {
     var thread = ThreadViewOptions()
     var findRequest = 0
     var localPosition: ReadingTarget?
-    var resumedRemotely = false
+    var showRemoteResumeBanner = false
     var codeMenu: String?
 
     func saveSelection(_ text: String) async {
@@ -130,7 +133,7 @@ final class ReadingSession {
         guard let localPosition else { return }
         thread = ThreadViewOptions()
         textTarget = ReadingTarget(block: localPosition.block, offset: localPosition.offset)
-        resumedRemotely = false
+        showRemoteResumeBanner = false
         // The viewport may still point at the remote block until TextKit
         // finishes rebuilding. Do not let a pending write save that instead.
         atTextEnd = false
@@ -147,6 +150,8 @@ final class ReadingSession {
     private(set) var translationRevision = 0
     var showsPDF: Bool { pdf != nil && !reflow }
     var hasText: Bool { document?.blocks.isEmpty == false }
+    var isMedia: Bool { isMediaLink || mediaSet != nil }
+    var hasMedia: Bool { mediaSet?.items.isEmpty == false }
     var canTranslate: Bool { hasText && (canGenerateTranslation || translation?.segments.isEmpty == false) }
     var canSummarize: Bool { summary != nil || (hasText && canGenerateSummary) }
     var sourceURL: URL? {
@@ -169,6 +174,7 @@ final class ReadingSession {
     private let itemURL: URL?
     private let isPDF: Bool
     private let isFeed: Bool
+    private let isMediaLink: Bool
     @ObservationIgnored private var active = false
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -184,6 +190,7 @@ final class ReadingSession {
     @ObservationIgnored private var lastBlock: (id: String, offset: Int, atEnd: Bool)?
     @ObservationIgnored private var pendingWrite: Task<Void, Never>?
     @ObservationIgnored private var positionChanged = false
+    @ObservationIgnored private var measuredInitialPage = false
 
     init(engine: EddyEngine, item: ItemView, changed: @escaping () -> Void) {
         self.engine = engine
@@ -191,8 +198,9 @@ final class ReadingSession {
         self.itemURL = item.url.flatMap(URL.init(string:))
         self.isPDF = item.format == .pdf
         self.isFeed = item.kind == .feed
+        self.isMediaLink = item.url.map(isMediaUrl(url:)) == true
         self.starred = item.starred
-        self.read = item.read
+        self.readingState = item.readingState
         self.progress = item.progress
         self.changed = changed
     }
@@ -211,8 +219,15 @@ final class ReadingSession {
 
     func open() async {
         active = true
+        guard !resolvingMedia else { return }
         generation += 1
         let visit = generation
+        if isMedia {
+            // A forced refresh may have been interrupted by closing the pane.
+            loading = mediaSet == nil
+            if mediaSet == nil { await loadMedia(force: false, visit: visit) }
+            return
+        }
         if document == nil && pdf == nil {
             loading = true
             failure = nil
@@ -237,19 +252,25 @@ final class ReadingSession {
                 canRecoverFullText = isFeed && !isPDF && sourceURL != nil
                 failure = "The document could not be loaded. Check your connection and try again."
             }
-            loading = false
             pdf = file
             guard body?.blocks.isEmpty == false || file != nil else {
                 // A link-only feed still has a valid version. Run its rules
                 // before deciding there's nothing to read, even on older items.
                 if canRecoverFullText {
+                    loading = false
                     emptyFeedVersion = body?.origin == .feed
                     await applyRules()
-                } else if failure == nil {
-                    failure = "This item has no readable content on this device yet."
+                } else {
+                    // A saved page may resolve to an album even when its URL
+                    // isn't itself a recognizable media link.
+                    if !isPDF { await loadMedia(force: false, visit: visit) }
+                    guard current(visit), !isMedia else { return }
+                    loading = false
+                    if failure == nil { failure = "This item has no readable content on this device yet." }
                 }
                 return
             }
+            loading = false
             install(body)
         } else {
             // A feed can have acquired a new version while the list was
@@ -264,13 +285,41 @@ final class ReadingSession {
                 refreshAI()
             }
         }
-        if !read && !savingRead { await setRead(true) }
         guard current(visit) else { return }
         await applyRules()
     }
 
+    func reloadMedia(force: Bool = true) async {
+        guard active, isMedia, !resolvingMedia else { return }
+        await loadMedia(force: force, visit: generation)
+    }
+
+    private func loadMedia(force: Bool, visit: Int) async {
+        resolvingMedia = true
+        loading = true
+        defer {
+            if generation == visit {
+                resolvingMedia = false
+                loading = false
+            }
+        }
+        let resolved = try? await engine.resolveMedia(itemId: itemID, force: force)
+        guard current(visit) else { return }
+        guard let resolved, resolved.status == .ready, !resolved.items.isEmpty else {
+            // Preserve document errors for unsuccessful speculative lookups.
+            if isMedia {
+                mediaSet = resolved ?? MediaSetView(status: .failed, items: [], thumbnail: nil)
+            }
+            return
+        }
+        mediaSet = resolved
+        failure = nil
+        loading = false
+        if !finished { _ = await markRead() }
+    }
+
     func applyRules() async {
-        guard active, !isPDF, hasText || canRecoverFullText, !manualSwitch else { return }
+        guard active, !isPDF, !isMedia, hasText || canRecoverFullText, !manualSwitch else { return }
         let visit = generation
         let hash = document?.contentHash
         // This hint only controls the spinner. A background fetch could
@@ -294,10 +343,8 @@ final class ReadingSession {
             return
         }
         if let full = rules.document, !full.blocks.isEmpty, full.contentHash != hash {
-            let firstBody = !hasText
             install(full)
             changed()
-            if firstBody && !read { await setRead(true) }
         } else if !hasText {
             if rules.fullTextError != nil { failure = Self.fetchFailed }
             return
@@ -313,6 +360,7 @@ final class ReadingSession {
 
     func close(erased: Bool = false) {
         active = false
+        resolvingMedia = false
         opening?.cancel()
         opening = nil
         pull = nil
@@ -339,6 +387,7 @@ final class ReadingSession {
         pull = nil
         atTextEnd = false
         canRecoverFullText = false
+        measuredInitialPage = false
         failure = nil
         thread = ThreadViewOptions()
         language = .original
@@ -352,7 +401,7 @@ final class ReadingSession {
             emptyFeedVersion = (try? engine.hasFeedContent(itemId: itemID)) != true
         }
         let resume = try? engine.resumePoint(itemId: itemID)
-        resumedRemotely = pdf == nil && resume?.fromOtherDevice == true && resume?.blockId != nil
+        showRemoteResumeBanner = pdf == nil && resume?.fromOtherDevice == true && resume?.blockId != nil
         localPosition = resume?.localBlockId.flatMap { id in
             guard body?.blocks.contains(where: { $0.id == id }) == true else { return nil }
             return ReadingTarget(block: id, offset: Int(resume?.localOffset ?? 0))
@@ -360,7 +409,8 @@ final class ReadingSession {
         if let pdf {
             page = min(pdf.pageCount - 1, Int(resume?.page ?? 0))
             pageTarget = PageTarget(page: page)
-            progress = Double(page + 1) / Double(pdf.pageCount)
+            progress = pageFraction(page, count: pdf.pageCount)
+            if pdf.pageCount == 1 && !finished { write(force: true) }
         } else if let block = resume?.blockId {
             textTarget = ReadingTarget(block: block, offset: Int(resume?.offset ?? 0))
         } else {
@@ -431,7 +481,6 @@ final class ReadingSession {
         }
         install(body)
         changed()
-        if !read { await setRead(true) }
         if current(visit) { await applyRules() }
     }
 
@@ -491,30 +540,50 @@ final class ReadingSession {
         }
     }
 
-    func setRead(_ value: Bool) async {
-        guard active, !savingRead, read != value else { return }
-        savingRead = true
-        defer { savingRead = false }
-        do {
-            try await engine.setRead(itemId: itemID, read: value)
-            read = value
-            changed()
-        } catch {
-            if active { message = "Could not update the read status." }
-        }
+    func markRead() async -> Bool {
+        await mark(.read)
     }
 
-    /// Opening already sets the subscription read flag. Explicit completion
-    /// also finishes the chapter or article, keeping its exact resume position.
-    func markRead() -> Bool {
+    func markUnread() async -> Bool {
+        await mark(.unread)
+    }
+
+    // Preserve a pending locator on completion. A reset must run after all
+    // older writes and discard any still-debounced position.
+    private func mark(_ state: ReadingState) async -> Bool {
         guard active, !savingRead else { return false }
+        savingRead = true
+        defer { savingRead = false }
+        if state == .read {
+            flush()
+        } else {
+            pendingWrite?.cancel()
+            pendingWrite = nil
+            positionChanged = false
+            lastBlock = nil
+        }
+        await writing?.value
         do {
-            try engine.markRead(itemIds: [itemID])
-            read = true
+            try await Task.detached(priority: .userInitiated) { [engine, itemID] in
+                if state == .read { try engine.markRead(itemIds: [itemID]) }
+                else { try engine.markUnread(itemIds: [itemID]) }
+            }.value
+            readingState = state
+            progress = state == .read ? 1 : 0
+            if state == .unread {
+                showRemoteResumeBanner = false
+                localPosition = nil
+                if showsPDF {
+                    page = 0
+                    pageTarget = PageTarget(page: 0)
+                } else if let first = document?.blocks.first {
+                    textTarget = ReadingTarget(block: first.id, resetting: true)
+                }
+            }
             changed()
             return true
         } catch {
-            message = "Could not mark this item as read."
+            if active { message = "Could not update the read status." }
             return false
         }
     }
@@ -543,12 +612,16 @@ final class ReadingSession {
         }
     }
 
+    private func pageFraction(_ page: Int, count: Int) -> Double {
+        page == count - 1 ? 1 : Double(page) / Double(count)
+    }
+
     func report(page index: Int) {
-        guard active, let pdf, index >= 0, index < pdf.pageCount else { return }
-        progress = Double(index + 1) / Double(pdf.pageCount)
+        guard active, !savingRead, let pdf, index >= 0, index < pdf.pageCount else { return }
+        progress = pageFraction(index, count: pdf.pageCount)
         guard index != page else { return }
         page = index
-        scheduleWrite()
+        scheduleWrite(atEnd: index == pdf.pageCount - 1)
     }
 
     // Reflow, late illustrations and rotation can move the end of the text
@@ -560,6 +633,16 @@ final class ReadingSession {
         if progress != fraction { progress = fraction }
     }
 
+    // Only the initial viewport can finish an article without a gesture.
+    // Reflowing a finished page or resetting it to unread is not a new visit.
+    func reportInitialViewport() {
+        guard !measuredInitialPage, !switching, let first = document?.blocks.first else { return }
+        measuredInitialPage = true
+        if atTextEnd && !finished {
+            report(block: textTarget?.block ?? first.id, offset: textTarget?.offset ?? 0)
+        }
+    }
+
     func report(block: String, offset: Int) {
         guard active else { return }
         if translating, translationFocus != block {
@@ -568,17 +651,21 @@ final class ReadingSession {
         }
         // The original PDF page is authoritative. Reading reflowed text must
         // never overwrite a page locator with an article position.
-        guard !isPDF, !switching else { return }
+        guard !isPDF, !switching, !savingRead else { return }
         // Reaching the last source block also finishes an item in the engine.
         // A collapsed view can put it on screen before any of the replies are read.
         if (thread.opOnly || !thread.collapsed.isEmpty) && (atTextEnd || block == document?.blocks.last?.id) { return }
         if lastBlock?.id == block, lastBlock?.offset == offset, lastBlock?.atEnd == atTextEnd { return }
         lastBlock = (block, offset, atTextEnd)
-        scheduleWrite()
+        scheduleWrite(atEnd: atTextEnd)
     }
 
-    private func scheduleWrite() {
+    private func scheduleWrite(atEnd: Bool) {
         positionChanged = true
+        if atEnd && !finished {
+            flush()
+            return
+        }
         guard pendingWrite == nil else { return }
         pendingWrite = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
@@ -592,23 +679,38 @@ final class ReadingSession {
         pendingWrite?.cancel()
         pendingWrite = nil
         guard positionChanged else { return }
-        write(force: true)
         positionChanged = false
-        changed()
+        write(force: true)
     }
 
+    // Snapshot UIKit state here. Serialize the immutable writes off the UI
+    // thread so a delayed scroll sample cannot overtake the final position.
+    @ObservationIgnored private(set) var writing: Task<Void, Never>?
+
     private func write(force: Bool) {
-        do {
-            if let pdf {
-                _ = try engine.recordPageProgress(itemId: itemID, page: UInt32(page),
-                                                  pageCount: UInt32(pdf.pageCount), force: force)
-            } else if let lastBlock, let hash = document?.contentHash {
-                _ = try engine.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: lastBlock.id,
-                                                       offset: UInt32(clamping: lastBlock.offset),
-                                                       atEnd: lastBlock.atEnd, force: force)
+        let count = pdf?.pageCount
+        let hash = document?.contentHash
+        let previous = writing
+        writing = Task { [engine, itemID, page, lastBlock] in
+            await previous?.value
+            do {
+                let value = try await Task.detached(priority: .utility) { () throws -> Double? in
+                    if let count {
+                        return try engine.recordPageProgress(itemId: itemID, page: UInt32(page),
+                                                             pageCount: UInt32(count), force: force)
+                    }
+                    guard let lastBlock, let hash else { return nil }
+                    return try engine.recordProgressVersioned(itemId: itemID, expectedHash: hash, blockId: lastBlock.id,
+                                                               offset: UInt32(clamping: lastBlock.offset),
+                                                               atEnd: lastBlock.atEnd, force: force)
+                }.value
+                guard let value else { return }
+                let old = readingState
+                if !finished { readingState = value >= 1 ? .read : (value > 0 ? .reading : .unread) }
+                if force || readingState != old { changed() }
+            } catch {
+                if active { message = "Unable to save your reading position." }
             }
-        } catch {
-            if active { message = "Unable to save your reading position." }
         }
     }
 

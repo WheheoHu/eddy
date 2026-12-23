@@ -58,6 +58,8 @@ struct ArticleTextView: UIViewRepresentable {
     let onTap: () -> Void
     let onScroll: (Bool) -> Void
     let onPositioned: (UIView) -> Void
+    var onOpenImage: ((ArticleImageGallery) -> Void)? = nil
+    var onOpenMedia: ((URL) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -70,18 +72,38 @@ struct ArticleTextView: UIViewRepresentable {
         private var lastLimit: CGFloat?
         private lazy var tables = VisibleTables()
         private var tableUpdateScheduled = false
+        private var tableViewport: NSTextRange?
+        private var tableContentSize = CGSize.zero
+        private var tableInsets = UIEdgeInsets.zero
+        var hasTables = false {
+            didSet {
+                tableViewport = nil
+                if oldValue && !hasTables {
+                    subviews.compactMap { $0 as? TableScrollView }.forEach { $0.removeFromSuperview() }
+                    tables = VisibleTables()
+                }
+            }
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
             guard window != nil, bounds.width > 0,
                   bounds.height > 80, contentSize.height > 0 else { return }
             // UIKit can defer viewport layout until after layoutSubviews.
-            if !tableUpdateScheduled {
+            if hasTables && !tableUpdateScheduled {
                 tableUpdateScheduled = true
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     tableUpdateScheduled = false
-                    tables.update(in: self, manager: textLayoutManager,
+                    guard hasTables, let manager = textLayoutManager,
+                          let viewport = manager.textViewportLayoutController.viewportRange else { return }
+                    if let previous = tableViewport, previous.location.compare(viewport.location) == .orderedSame,
+                       previous.endLocation.compare(viewport.endLocation) == .orderedSame,
+                       tableContentSize == contentSize, tableInsets == textContainerInset { return }
+                    tableViewport = viewport
+                    tableContentSize = contentSize
+                    tableInsets = textContainerInset
+                    tables.update(in: self, manager: manager,
                                   origin: CGPoint(x: textContainerInset.left, y: textContainerInset.top))
                 }
             }
@@ -146,10 +168,12 @@ struct ArticleTextView: UIViewRepresentable {
         if resize { text.textContainerInset = insets }
         if rebuild {
             let builder = MobileArticleBuilder(engine: session.engine, item: item, style: style,
-                                               translation: session.translation, illustrations: coordinator.illustrations)
+                                               translation: session.translation, illustrations: coordinator.illustrations,
+                                               displayScale: context.environment.displayScale)
             MobilePerformance.measure("Build article text") {
-                let article = builder.build(document)
+                let article = builder.build(document) { [weak coordinator] index in coordinator?.openImage(index) }
                 coordinator.article = article
+                coordinator.textView?.hasTables = article.hasTables
                 text.attributedText = article.text
             }
         }
@@ -168,6 +192,9 @@ struct ArticleTextView: UIViewRepresentable {
         private var positioning = false
         private(set) var pendingAnchor: ReadingTarget?
         private(set) var stableAnchor: ReadingTarget?
+        private var anchorY: CGFloat?
+        private var lastMeasure: CFTimeInterval = 0
+        private var measureScheduled = false
         private var tapStart = CGPoint.zero
         private var travel = ReadingTravel()
         private var lastY: CGFloat = 0
@@ -201,12 +228,28 @@ struct ArticleTextView: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // A table photo has its own tap recognizer. Do not toggle the dock too.
+            if touch.view is UIImageView, touch.view?.superview?.superview is TableScrollView { return false }
             tapStart = touch.location(in: nil)
             return true
         }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             !(other is UIPanGestureRecognizer)
+        }
+
+        func openImage(_ index: Int) {
+            guard owner.visible, let article, article.images.indices.contains(index) else { return }
+            owner.onOpenImage?(ArticleImageGallery(images: article.images, initialIndex: index, pageURL: owner.item.url))
+        }
+
+        // TextKit may return an empty attachment frame during relayout.
+        // Block illustrations are centered, with tappable margins left clear.
+        static func hitRect(_ raw: CGRect, in fragment: CGRect, measured: CGSize) -> CGRect {
+            if !raw.isEmpty { return raw.offsetBy(dx: fragment.minX, dy: fragment.minY) }
+            if measured == .zero { return fragment }
+            return CGRect(x: fragment.midX - measured.width / 2, y: fragment.midY - measured.height / 2,
+                          width: measured.width, height: measured.height)
         }
 
         @objc func tap(_ tap: UITapGestureRecognizer) {
@@ -220,6 +263,21 @@ struct ArticleTextView: UIViewRepresentable {
                     let start = manager.offset(from: manager.documentRange.location, to: frag.rangeInElement.location)
                     if start >= 0, start < view.textStorage.length {
                         let attrs = view.textStorage.attributes(at: start, effectiveRange: nil)
+                        if let picture = attrs[.attachment] as? ReaderIllustration, picture.inlineSize == nil {
+                            let raw = frag.frameForTextAttachment(at: frag.rangeInElement.location)
+                            let frame = Self.hitRect(raw, in: frag.layoutFragmentFrame, measured: picture.lastMeasuredSize)
+                            if frame.contains(local) {
+                                if let index = picture.imageIndex, owner.onOpenImage != nil {
+                                    openImage(index)
+                                    return
+                                }
+                                if let src = picture.mediaSource, let url = URL(string: src), let link = BrowserLink(url) {
+                                    if let openMedia = owner.onOpenMedia { openMedia(url) }
+                                    else { owner.session.browser = link }
+                                    return
+                                }
+                            }
+                        }
                         if let id = attrs[.readerReply] as? String {
                             owner.session.thread.toggle(id)
                             return
@@ -241,6 +299,9 @@ struct ArticleTextView: UIViewRepresentable {
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
             guard case let .link(url) = textItem.content else { return defaultAction }
+            if isDirectPlayableMedia(url), let openMedia = owner.onOpenMedia {
+                return UIAction(title: "Play Media") { _ in openMedia(url) }
+            }
             if let link = BrowserLink(url) {
                 return UIAction(title: "Open in Eddy") { [weak self] _ in self?.owner.session.browser = link }
             }
@@ -321,10 +382,13 @@ struct ArticleTextView: UIViewRepresentable {
         private func didPosition(_ view: UITextView, target: ReadingTarget?, userJump: Bool) {
             pendingAnchor = nil
             stableAnchor = target
+            anchorY = nil
             positioning = false
-            measure()
-            if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
-                report(view)
+            if userJump && target?.resetting != true {
+                report(view, force: true)
+            } else {
+                measure(force: true)
+                if owner.visible { owner.session.reportInitialViewport() }
             }
             owner.onPositioned(view)
         }
@@ -355,22 +419,40 @@ struct ArticleTextView: UIViewRepresentable {
             view.setContentOffset(CGPoint(x: 0, y: min(max(0, desired), limit)), animated: false)
         }
 
-        func measure() {
+        func measure(force: Bool = false) {
             guard let view = textView, !positioning, view.window != nil,
                   view.bounds.height > 80, view.contentSize.height > 0 else { return }
-            owner.session.updateViewport(offset: view.contentOffset.y, limit: view.contentSize.height - view.bounds.height)
+            let y = view.contentOffset.y
+            let limit = view.contentSize.height - view.bounds.height
+            let now = CACurrentMediaTime()
+            let remaining = lastMeasure + 1.0 / 30 - now
+            // Always publish both edges immediately. A trailing sample also
+            // catches the end of trackpad inertia, which has no delegate event.
+            if !force, remaining > 0, y > 0, y < limit - 1, !owner.session.atTextEnd, owner.session.progress > 0 {
+                if !measureScheduled {
+                    measureScheduled = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                        self?.measureScheduled = false
+                        self?.measure()
+                    }
+                }
+                return
+            }
+            lastMeasure = now
+            owner.session.updateViewport(offset: y, limit: limit)
         }
 
         // Trackpad-driven changes don't set isDragging or isDecelerating.
-        func report(_ view: UITextView) {
+        func report(_ view: UITextView, force: Bool = false) {
             guard owner.visible, !positioning, view.window != nil, view.bounds.height > 80, view.contentSize.height > 0,
                   let first = article?.blocks.first else { return }
-            measure()
-            let anchor = position() ?? ReadingTarget(block: first.id)
+            measure(force: force)
+            let anchor = (anchorY == view.contentOffset.y ? stableAnchor : position()) ?? ReadingTarget(block: first.id)
             owner.session.report(block: anchor.block, offset: anchor.offset)
         }
 
         func scrollViewWillBeginDragging(_ scroll: UIScrollView) {
+            owner.session.showRemoteResumeBanner = false
             owner.session.pull = nil
             lastY = scroll.contentOffset.y
             travel = ReadingTravel()
@@ -379,6 +461,7 @@ struct ArticleTextView: UIViewRepresentable {
         func scrollViewDidScroll(_ scroll: UIScrollView) {
             if !positioning, abs(scroll.bounds.width - owner.width) < 1 {
                 stableAnchor = position()
+                anchorY = scroll.contentOffset.y
             }
             guard owner.visible, !positioning, let view = textView, scroll.isDragging || scroll.isDecelerating else { return }
             report(view)
@@ -401,12 +484,17 @@ struct ArticleTextView: UIViewRepresentable {
         }
 
         func scrollViewDidEndDragging(_ scroll: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate, let textView { report(textView, force: true) }
             let pull = owner.session.pull
             owner.session.pull = nil
             guard owner.visible, let pull, pull.armed, let id = pull.targetID,
                   scroll.panGestureRecognizer.state != .cancelled,
                   id == (pull.next ? owner.next : owner.previous)?.id else { return }
             owner.navigate(id)
+        }
+
+        func scrollViewDidEndDecelerating(_ scroll: UIScrollView) {
+            if let textView { report(textView, force: true) }
         }
     }
 }
@@ -433,8 +521,8 @@ private final class ReplyFragment: NSTextLayoutFragment {
 
     override func draw(at point: CGPoint, in context: CGContext) {
         context.saveGState()
-        let ink = color ?? .label
-        context.setFillColor(ink.withAlphaComponent(0.22).cgColor)
+        context.setFillColor((color ?? .label).cgColor)
+        context.setAlpha(0.22)
         let frame = layoutFragmentFrame
         let left = point.x - frame.minX
         if divider {
@@ -443,7 +531,7 @@ private final class ReplyFragment: NSTextLayoutFragment {
         for i in 0..<level {
             context.fill(CGRect(x: left + CGFloat(i * 12 + 1), y: point.y, width: 1, height: frame.height))
         }
-        context.setFillColor(ink.withAlphaComponent(0.65).cgColor)
+        context.setAlpha(0.65)
         for i in 0..<quotes {
             context.fill(CGRect(x: left + CGFloat((level + i) * 12 + 1), y: point.y, width: 3, height: frame.height))
         }

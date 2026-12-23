@@ -662,7 +662,7 @@ private struct ShortcutsSettings: View {
         Shortcut("Fold or unfold a folder", ["Space"]),
         Shortcut("Next and previous article", ["J"], ["K"]),
         Shortcut("Star", ["S"]),
-        Shortcut("Mark as read or unread", ["M"]),
+        Shortcut("Mark as read (100%) or unread (0%)", ["M"]),
         Shortcut("Delete from the collection", ["⌘", "⌫"]),
     ]
 
@@ -675,14 +675,21 @@ private struct ShortcutsSettings: View {
         Shortcut("Back to the text from the web page", ["Hold ←"]),
         Shortcut("Show or hide the contents", ["⌘", "B"]),
         Shortcut("Translate", ["⌥", "A"]),
-        Shortcut("Mark as read or unread", ["⇧", "⌘", "U"]),
-        Shortcut("Mark all as read", ["⇧", "⌘", "K"]),
+        Shortcut("Mark as read (100%) or unread (0%)", ["⇧", "⌘", "U"]),
+        Shortcut("Mark all unread articles as read", ["⇧", "⌘", "K"]),
     ]
 
     private static let library = [
         Shortcut("Open a book, or read from the contents", ["Return"]),
         Shortcut("Back to the contents, or the shelf", ["Esc"]),
         Shortcut("Along the shelf", ["←"], ["→"], ["↑"], ["↓"]),
+    ]
+
+    private static let pictures = [
+        Shortcut("Previous or next picture", ["←"], ["→"]),
+        Shortcut("Zoom in or out", ["+"], ["−"]),
+        Shortcut("Fit picture to window", ["0"]),
+        Shortcut("Close the viewer", ["Esc"]),
     ]
 
     private static let gallery = [
@@ -704,6 +711,7 @@ private struct ShortcutsSettings: View {
             section("Three-Pane", Self.threePane)
             section("Reading", Self.reading)
             section("Library", Self.library)
+            section("Image Viewer", Self.pictures)
             Section {
                 rows(Self.gallery)
             } header: {
@@ -1021,7 +1029,7 @@ private struct ReadingSettings: View {
             Section {
                 SettingsChoice("Content appearance", selection: $appearance, options: ReaderAppearance.allCases.map { ($0, String(localized: String.LocalizationValue($0.rawValue))) })
             } footer: {
-                Text("Articles, pages and PDFs can stay light or dark whatever the rest of Eddy uses.").foregroundStyle(.secondary)
+                Text("Follow the app or keep content light or dark. Comfort uses warm paper for articles and dims it when Eddy is dark.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Open links in Eddy", isOn: $openLinksInApp)

@@ -9,34 +9,39 @@ enum MathRenderer {
 
     /// Drawn in the current drawing appearance, which the key includes:
     /// the formula's color is baked into the image.
-    static func attachment(_ tex: String, size: CGFloat, display: Bool) -> MathAttachment {
-        if let (image, descent) = image(tex, size: size, display: display) {
+    static func attachment(_ tex: String, size: CGFloat, display: Bool, color: NSColor = .labelColor, fallback: NSColor = .secondaryLabelColor) -> MathAttachment {
+        if let (image, descent) = image(tex, size: size, display: display, color: color) {
             return MathAttachment(tex: tex, image: image, descent: descent, display: display)
         }
         // Unparseable TeX: show the source.
-        let text = NSAttributedString(string: tex, attributes: [.font: NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor])
+        let text = NSAttributedString(string: tex, attributes: [.font: NSFont.monospacedSystemFont(ofSize: size * 0.85, weight: .regular), .foregroundColor: fallback])
         let image = NSImage(size: text.size(), flipped: false) { rect in text.draw(in: rect); return true }
         return MathAttachment(tex: tex, image: image, descent: 0, display: display)
     }
 
-    static func image(_ tex: String, size: CGFloat, display: Bool, appearance: NSAppearance? = nil) -> (NSImage, CGFloat)? {
+    static func image(_ tex: String, size: CGFloat, display: Bool, appearance: NSAppearance? = nil, color: NSColor = .labelColor) -> (NSImage, CGFloat)? {
         let drawing = appearance ?? NSAppearance.currentDrawing()
-        let key = "\(drawing.name.rawValue)|\(display)|\(size)|\(tex)"
-        if let cached = cache[key] { return cached }
         var rendered: (NSImage, CGFloat)?
         drawing.performAsCurrentDrawingAppearance {
-            rendered = render(tex, fontSize: size * 2, display: display)
+            let ink = color.usingColorSpace(.sRGB) ?? .black
+            let rgba = "\(ink.redComponent),\(ink.greenComponent),\(ink.blueComponent),\(ink.alphaComponent)"
+            let key = "\(drawing.name.rawValue)|\(rgba)|\(display)|\(size)|\(tex)"
+            if let cached = cache[key] {
+                rendered = cached
+            } else {
+                rendered = render(tex, fontSize: size * 2, display: display, color: ink)
+                if let rendered { cache[key] = rendered }
+            }
         }
-        if let rendered { cache[key] = rendered }
         return rendered
     }
 
-    private static func render(_ tex: String, fontSize: CGFloat, display: Bool) -> (NSImage, CGFloat)? {
+    private static func render(_ tex: String, fontSize: CGFloat, display: Bool, color: NSColor) -> (NSImage, CGFloat)? {
         let label = MTMathUILabel()
         label.font = MathFont.latinModernFont.mtfont(size: fontSize)
         label.labelMode = display ? .display : .text
         label.textAlignment = .center
-        label.textColor = .labelColor
+        label.textColor = color
         label.latex = MathSource.normalized(tex)
         guard label.error == nil, let mathList = label.mathList else { return nil }
         MathSource.sanitize(mathList)
@@ -169,12 +174,14 @@ final class ImageAttachment: NSTextAttachment {
     let url: String
     let alt: String
     let inlineHeight: CGFloat?
+    let page: Int?
     private(set) var naturalSize: CGSize
 
-    init(url: String, alt: String, width: CGFloat?, height: CGFloat?, inlineHeight: CGFloat? = nil) {
+    init(url: String, alt: String, width: CGFloat?, height: CGFloat?, inlineHeight: CGFloat? = nil, page: Int? = nil) {
         self.url = url
         self.alt = alt
         self.inlineHeight = inlineHeight
+        self.page = page
         if let inlineHeight {
             naturalSize = CGSize(width: inlineHeight, height: inlineHeight)
         } else if let width, let height, width > 0, height > 0 {
@@ -255,13 +262,27 @@ final class ImageAttachment: NSTextAttachment {
 final class TableAttachment: NSTextAttachment {
     let rows: [TableRowView]
     let style: ReaderStyle
+    let palette: ReaderPalette
+    private let firstPages: [[Int]]
+    var openPicture: ((Int) -> Void)?
     var loadImage: ((String) async -> NSImage?)?
 
     private var availableWidth: CGFloat = 0
 
-    init(rows: [TableRowView], style: ReaderStyle) {
+    init(rows: [TableRowView], style: ReaderStyle, palette: ReaderPalette, pictures: inout [ArticlePicture]) {
         self.rows = rows
         self.style = style
+        self.palette = palette
+        firstPages = rows.map { row in
+            row.cells.map { cell in
+                let start = pictures.count
+                let caption = cell.runs.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                for image in cell.images {
+                    pictures.append(ArticlePicture(url: image.src, caption: caption.isEmpty ? image.alt : caption))
+                }
+                return start
+            }
+        }
         super.init(data: nil, ofType: nil)
     }
 
@@ -273,7 +294,10 @@ final class TableAttachment: NSTextAttachment {
 
     /// Natural size of the exact `TableGrid` with zero extra padding.
     private lazy var naturalSize: CGSize = {
-        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: 0, loadImage: nil))
+        let host = NSHostingView(rootView: TableGrid(
+            rows: rows, style: style, palette: palette, firstPages: firstPages,
+            extraColPadding: 0, loadImage: nil, openPicture: nil
+        ))
         let fit = host.fittingSize
         // Vertical scrolling belongs to the article, so reserve every row.
         return CGSize(width: ceil(fit.width), height: ceil(fit.height))
@@ -288,7 +312,10 @@ final class TableAttachment: NSTextAttachment {
     func makeView() -> NSView {
         let boxWidth = availableWidth > 0 ? availableWidth : max(naturalSize.width + 2, 100)
         let extra = extraColPadding(for: boxWidth)
-        let host = NSHostingView(rootView: TableGrid(rows: rows, style: style, extraColPadding: extra, loadImage: loadImage))
+        let host = NSHostingView(rootView: TableGrid(
+            rows: rows, style: style, palette: palette, firstPages: firstPages,
+            extraColPadding: extra, loadImage: loadImage, openPicture: openPicture
+        ))
         let fit = host.fittingSize
         let docSize = CGSize(
             width: max(ceil(fit.width), boxWidth - 2),
@@ -314,8 +341,8 @@ final class TableAttachment: NSTextAttachment {
         box.titlePosition = .noTitle
         box.cornerRadius = Theme.Radius.panel
         box.borderWidth = 1
-        box.borderColor = NSColor(Theme.outline)
-        box.fillColor = NSColor(Theme.page)
+        box.borderColor = palette.outline
+        box.fillColor = palette.page
         box.contentViewMargins = .zero
         box.wantsLayer = true
         box.layer?.cornerRadius = Theme.Radius.panel
@@ -350,8 +377,11 @@ private struct TableHeaderHeightKey: PreferenceKey {
 private struct TableGrid: View {
     let rows: [TableRowView]
     let style: ReaderStyle
+    let palette: ReaderPalette
+    let firstPages: [[Int]]
     let extraColPadding: CGFloat
     let loadImage: ((String) async -> NSImage?)?
+    let openPicture: ((Int) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     @State private var headerHeight: CGFloat = 0
 
@@ -464,7 +494,7 @@ private struct TableGrid: View {
                             }
                             return nil
                         }()
-                        cellContent(cell, isHeaderRow: isHeaderRow, alignment: hAlign, maxTextWidth: colCap)
+                        cellContent(cell, firstPage: firstPages[rIdx][cIdx], isHeaderRow: isHeaderRow, alignment: hAlign, maxTextWidth: colCap)
                             .padding(.horizontal, hPad)
                             .padding(.vertical, isHeaderRow ? 8 : (rowHasImages ? 8 : 7))
                             .gridCellAnchor(UnitPoint(
@@ -477,7 +507,7 @@ private struct TableGrid: View {
                 if rIdx < rows.count - 1 {
                     let afterHeader = headerCount > 0 && rIdx == headerCount - 1
                     Rectangle()
-                        .fill(afterHeader ? Theme.outline : Theme.line)
+                        .fill(Color(nsColor: afterHeader ? palette.outline : palette.line))
                         .frame(height: 1)
                         .gridCellUnsizedAxes(.horizontal)
                         .background {
@@ -496,25 +526,32 @@ private struct TableGrid: View {
         .coordinateSpace(name: "tableGrid")
         .background(alignment: .top) {
             if headerHeight > 0 {
-                Theme.list.frame(height: headerHeight)
+                Color(nsColor: palette.codeBackground).frame(height: headerHeight)
             }
         }
         .onPreferenceChange(TableHeaderHeightKey.self) { headerHeight = $0 }
     }
 
     @ViewBuilder
-    private func cellContent(_ cell: TableCellView, isHeaderRow: Bool, alignment: HorizontalAlignment, maxTextWidth: CGFloat?) -> some View {
+    private func cellContent(_ cell: TableCellView, firstPage: Int, isHeaderRow: Bool, alignment: HorizontalAlignment, maxTextWidth: CGFloat?) -> some View {
         let textAlign: TextAlignment = alignment == .center ? .center : .leading
         if !cell.images.isEmpty {
             VStack(alignment: alignment, spacing: 5) {
-                ForEach(Array(cell.images.enumerated()), id: \.offset) { _, img in
-                    CellImageView(image: img, size: cellImageSize(img), loadImage: loadImage)
+                ForEach(Array(cell.images.enumerated()), id: \.offset) { index, img in
+                    Button { openPicture?(firstPage + index) } label: {
+                        CellImageView(image: img, size: cellImageSize(img), palette: palette, loadImage: loadImage)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(img.alt.isEmpty ? "View image" : img.alt)
+                    .onHover { hovering in
+                        (hovering ? NSCursor.pointingHand : NSCursor.arrow).set()
+                    }
                 }
                 if !cell.runs.isEmpty {
                     let capSize = style.fontSize * 0.70
                     cellText(cell.runs, size: capSize, bold: false)
                         .font(.system(size: capSize))
-                        .foregroundStyle(Theme.text2)
+                        .foregroundStyle(Color(nsColor: palette.secondary))
                         .multilineTextAlignment(textAlign)
                         .frame(width: maxTextWidth ?? 120, alignment: Alignment(horizontal: alignment, vertical: .top))
                         .fixedSize(horizontal: false, vertical: true)
@@ -527,7 +564,7 @@ private struct TableGrid: View {
             let text = cellText(cell.runs, size: size, bold: bold)
                 .font(.system(size: size, weight: bold ? .semibold : .regular))
                 .monospacedDigit()
-                .foregroundStyle(Theme.text1)
+                .foregroundStyle(Color(nsColor: palette.ink))
                 .multilineTextAlignment(textAlign)
                 .textSelection(.enabled)
             if let maxTextWidth {
@@ -583,7 +620,7 @@ private struct TableGrid: View {
     private func cellText(_ runs: [RunView], size: CGFloat, bold: Bool) -> Text {
         let appearance = colorScheme.drawingAppearance
         return runs.reduce(Text("")) { acc, run in
-            if run.math, let (image, descent) = MathRenderer.image(run.text, size: size, display: false, appearance: appearance) {
+            if run.math, let (image, descent) = MathRenderer.image(run.text, size: size, display: false, appearance: appearance, color: palette.ink) {
                 return acc + Text(Image(nsImage: image)).baselineOffset(-descent)
             }
             var piece = Text(run.text)
@@ -605,6 +642,7 @@ private struct TableGrid: View {
 private struct CellImageView: View {
     let image: TableImageView
     let size: CGSize
+    let palette: ReaderPalette
     let loadImage: ((String) async -> NSImage?)?
     @State private var loaded: NSImage?
 
@@ -617,14 +655,14 @@ private struct CellImageView: View {
                     .aspectRatio(contentMode: .fit)
             } else {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Theme.track)
+                    .fill(Color(nsColor: palette.codeBackground))
             }
         }
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(Theme.line, lineWidth: 0.5)
+                .strokeBorder(Color(nsColor: palette.line), lineWidth: 0.5)
         )
         .task(id: image.src) {
             guard loaded == nil, let loadImage else { return }
@@ -716,6 +754,7 @@ final class CommentHeaderMark: NSObject {
 final class DecoratedFragment: NSTextLayoutFragment {
     enum Kind { case code(CodeBlockMark?), plain }
     var kind: Kind = .plain
+    var palette = ReaderPalette.standard
     /// Block quotes the paragraph is inside; each gets a bar.
     var quoteDepth = 0
     /// The same for the paragraph after this one.
@@ -794,13 +833,13 @@ final class DecoratedFragment: NSTextLayoutFragment {
     override func draw(at point: CGPoint, in context: CGContext) {
         if let divider = commentDivider {
             context.saveGState()
-            context.setFillColor(NSColor(Theme.line).cgColor)
+            context.setFillColor(palette.line.cgColor)
             context.fill(divider.offsetBy(dx: point.x, dy: point.y))
             context.restoreGState()
         }
         if threadNest > 0 {
             context.saveGState()
-            context.setFillColor(NSColor(Theme.outline).cgColor)
+            context.setFillColor(palette.outline.cgColor)
             for level in 0..<threadNest {
                 let bar = threadBar(level).offsetBy(dx: point.x, dy: point.y)
                 if bar.height > 0 { context.fill(bar) }
@@ -809,7 +848,7 @@ final class DecoratedFragment: NSTextLayoutFragment {
         }
         if quoteDepth > 0 {
             context.saveGState()
-            context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)
+            context.setFillColor(palette.accent.withAlphaComponent(0.55).cgColor)
             for level in 0..<quoteDepth { context.fill(quoteBar(level).offsetBy(dx: point.x, dy: point.y)) }
             context.restoreGState()
         }
@@ -817,7 +856,7 @@ final class DecoratedFragment: NSTextLayoutFragment {
         case let .code(mark):
             let rect = codeBox.offsetBy(dx: point.x, dy: point.y)
             context.saveGState()
-            context.setFillColor(NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor)
+            context.setFillColor(palette.codeBackground.cgColor)
             context.addPath(CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil))
             context.fillPath()
             context.restoreGState()
@@ -863,7 +902,7 @@ final class DecoratedFragment: NSTextLayoutFragment {
         let text = CodeBlockMark.displayName(mark?.language) + " ▾"
         let label = NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: palette.secondary,
         ])
         let size = label.size()
         let origin = CGPoint(x: rect.maxX - 12 - size.width, y: rect.minY + (CodeBlockMark.stripHeight - size.height) / 2 + 2)

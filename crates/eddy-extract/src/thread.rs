@@ -450,24 +450,29 @@ fn render_nga_img(el: ElementRef, base_url: &str) -> Option<String> {
     }
     let resolved = resolve_url(base_url, src);
     let alt = el.value().attr("alt").unwrap_or("").trim();
-    let is_smiley = el
-        .value()
-        .classes()
-        .any(|c| c.starts_with("smile_") || c == "emoji")
-        || resolved.contains("/post/smile/");
-    if is_smiley {
-        Some(format!(
-            "<img data-eddy-inline=\"1\" src=\"{}\" alt=\"{}\">",
-            escape_attr(&resolved),
-            escape_attr(alt)
-        ))
+    let mut tag = format!(
+        "<img src=\"{}\" alt=\"{}\"",
+        escape_attr(&resolved),
+        escape_attr(alt)
+    );
+    let marker = if el.attr("data-eddy-inline").is_some() || resolved.contains("/post/smile/") {
+        Some("data-eddy-inline")
     } else {
-        Some(format!(
-            "<img src=\"{}\" alt=\"{}\">",
-            escape_attr(&resolved),
-            escape_attr(alt)
-        ))
+        eddy_doc::inline_image_marker(
+            el.attr("class").unwrap_or(""),
+            el.attr("style").unwrap_or(""),
+        )
+    };
+    if let Some(marker) = marker {
+        tag.push_str(&format!(" {marker}=\"1\""));
     }
+    for dimension in ["width", "height"] {
+        if let Some(value) = el.attr(dimension) {
+            tag.push_str(&format!(" {dimension}=\"{}\"", escape_attr(value)));
+        }
+    }
+    tag.push('>');
+    Some(tag)
 }
 
 fn strip_nga_title_suffix(title: String) -> String {

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use eddy_model::{
     Block, BlockKind, Document, EPUB_SCHEME, HighlightSpan, MediaKind, PDF_SCHEME, Run, TableCell,
     TableImage, TableRow, ids::sha256_hex, style,
 };
+use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use url::Url;
 
@@ -65,6 +67,7 @@ struct Converter {
     lists: Vec<ListCtx>,
     item: Option<ItemCtx>,
     in_pre: bool,
+    in_captioned_figure: bool,
     /// Inside a table used for layout: its cells are blocks of their own.
     in_layout_table: u8,
 }
@@ -93,6 +96,7 @@ impl Converter {
             lists: Vec::new(),
             item: None,
             in_pre: false,
+            in_captioned_figure: false,
             in_layout_table: 0,
         }
     }
@@ -145,11 +149,11 @@ impl Converter {
                 self.flush();
                 self.emit(BlockKind::Rule);
             }
-            "img" => self.image(el, Vec::new()),
+            "img" => self.image(el),
             "svg" => self.svg(el),
             "picture" => {
                 if let Some(img) = first_descendant(el, "img") {
-                    self.image(img, Vec::new());
+                    self.image(img);
                 }
             }
             "figure" => self.figure(el),
@@ -478,7 +482,7 @@ impl Converter {
         self.item = saved;
     }
 
-    fn image(&mut self, el: ElementRef, caption: Vec<Run>) {
+    fn image(&mut self, el: ElementRef) {
         let Some(src) = image_source(el).and_then(|s| self.resolve(&s)) else {
             return;
         };
@@ -495,7 +499,9 @@ impl Converter {
             .chars()
             .take(500)
             .collect();
-        if caption.is_empty() && is_inline_emoji(el, &src) {
+        if !self.in_captioned_figure
+            && is_inline_emoji(el, &src, &alt, width, height, !self.runs.is_empty())
+        {
             let mut run = Run::inline_image(src, alt);
             run.link = self.link.clone();
             self.runs.push(run);
@@ -507,7 +513,7 @@ impl Converter {
             alt,
             width,
             height,
-            caption,
+            caption: Vec::new(),
         });
     }
 
@@ -523,7 +529,7 @@ impl Converter {
             .collect();
         if !imgs.is_empty() {
             for img in imgs {
-                self.image(img, Vec::new());
+                self.image(img);
             }
             return;
         }
@@ -561,6 +567,9 @@ impl Converter {
             .map(|cap| self.collect_runs(cap))
             .unwrap_or_default();
         let before = self.blocks.len();
+        // The caption is attached after walking the figure. Keep its image
+        // available as a block even when its dimensions suggest an icon.
+        let was_captioned = std::mem::replace(&mut self.in_captioned_figure, !caption.is_empty());
         for child in el.children() {
             match child.value() {
                 Node::Element(e) if e.name() == "figcaption" => {}
@@ -573,6 +582,7 @@ impl Converter {
                 _ => {}
             }
         }
+        self.in_captioned_figure = was_captioned;
         self.flush();
         if caption.is_empty() {
             return;
@@ -1224,28 +1234,130 @@ fn assign_ids(blocks: Vec<(u8, u8, BlockKind)>) -> Vec<Block> {
         .collect()
 }
 
-/// Small emoticons/smilies stay inline inside text instead of breaking
-/// paragraphs into full-width centered figure blocks.
-fn is_inline_emoji(el: ElementRef, src: &str) -> bool {
-    if el.value().attr("data-eddy-inline").is_some() {
-        return true;
-    }
-    if el.value().classes().any(|c| {
+const INLINE_IMAGE: &str = "data-eddy-inline";
+const SMALL_IMAGE: &str = "data-eddy-small";
+
+/// Attribute to stamp before extraction strips class and style. A font-relative
+/// emoji height survives on its own. Pixel sizes still need surrounding text.
+pub fn inline_image_marker(classes: &str, style: &str) -> Option<&'static str> {
+    if classes.split_ascii_whitespace().any(|c| {
         let lower = c.to_ascii_lowercase();
-        lower == "emoji"
-            || lower == "wp-smiley"
-            || lower == "emoticon"
-            || lower == "smiley"
+        matches!(lower.as_str(), "emoji" | "twemoji")
             || lower.starts_with("smile_")
             || lower.contains("emoticon")
             || lower.contains("smiley")
     }) {
+        return Some(INLINE_IMAGE);
+    }
+    let mut marker = None;
+    for decl in style.split(';') {
+        let Some((name, value)) = decl.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.eq_ignore_ascii_case("height") && !name.eq_ignore_ascii_case("max-height") {
+            continue;
+        }
+        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim_end_matches("!important").trim_end();
+        if let Some(em) = value.strip_suffix("em").and_then(|v| v.parse::<f32>().ok())
+            && (0.5..=1.5).contains(&em)
+        {
+            return Some(INLINE_IMAGE);
+        }
+        if let Some(px) = value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok())
+            && (3.0..=36.0).contains(&px)
+        {
+            marker = Some(SMALL_IMAGE);
+        }
+    }
+    marker
+}
+
+/// Count complete emoji sequences, including joined pictographs and flag pairs.
+/// The Emoji property alone also includes ASCII digits, '#' and '*'.
+static EMOJI_ALT: LazyLock<Regex> = LazyLock::new(|| {
+    let part = r"[\p{Emoji}&&\p{Extended_Pictographic}][\u{FE0E}\u{FE0F}]?\p{Emoji_Modifier}?";
+    Regex::new(&format!(
+        r"\A(?:\p{{Regional_Indicator}}{{2}}|{part}(?:\u{{200D}}{part})*){{1,2}}\z"
+    ))
+    .unwrap()
+});
+
+fn is_inline_emoji(
+    el: ElementRef,
+    src: &str,
+    alt: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    has_runs: bool,
+) -> bool {
+    let marker = inline_image_marker(
+        el.attr("class").unwrap_or(""),
+        el.attr("style").unwrap_or(""),
+    );
+    if el.attr(INLINE_IMAGE).is_some() || marker == Some(INLINE_IMAGE) {
         return true;
     }
-    let lower_src = src.to_ascii_lowercase();
-    lower_src.contains("/post/smile/")
-        || lower_src.contains("/emoticons/")
-        || lower_src.contains("/smilies/")
+    let path = src
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "/post/smile/",
+        "/emoticons/",
+        "/smilies/",
+        "/emoji/",
+        "/emojis/",
+        "/twemoji/",
+        "/twemoji@",
+        "://twemoji.maxcdn.com/",
+    ]
+    .iter()
+    .any(|pattern| path.contains(pattern))
+    {
+        return true;
+    }
+    if width.is_none_or(|w| w <= 96) && height.is_none_or(|h| h <= 96) && EMOJI_ALT.is_match(alt) {
+        return true;
+    }
+    let small_height = marker == Some(SMALL_IMAGE) || el.attr(SMALL_IMAGE).is_some();
+    let small = match (width, height) {
+        (Some(w), Some(h)) => w <= 48 && h <= 48,
+        (Some(w), None) => el.attr("height").is_none() && (w <= 36 || (w <= 48 && small_height)),
+        (None, Some(h)) => el.attr("width").is_none() && h <= 36,
+        (None, None) => small_height && el.attr("width").is_none(),
+    };
+    small && (has_runs || followed_by_inline_text(el))
+}
+
+/// A leading icon can be wrapped in a link or followed by styled text.
+/// Stop at block boundaries so the next paragraph cannot qualify a diagram.
+fn followed_by_inline_text(mut el: ElementRef) -> bool {
+    let inline =
+        |name| matches!(name, "a" | "span" | "picture" | "q") || inline_style(name).is_some();
+    loop {
+        for sibling in el.next_siblings() {
+            match sibling.value() {
+                Node::Text(t) if !t.trim().is_empty() => return true,
+                Node::Element(e) => {
+                    return inline(e.name())
+                        && e.attr("hidden").is_none()
+                        && ElementRef::wrap(sibling)
+                            .is_some_and(|e| e.text().any(|t| !t.trim().is_empty()));
+                }
+                _ => {}
+            }
+        }
+        let Some(parent) = el.parent().and_then(ElementRef::wrap) else {
+            return false;
+        };
+        if !inline(parent.value().name()) {
+            return false;
+        }
+        el = parent;
+    }
 }
 
 /// Stands in for whitespace that held a line break of the HTML source until

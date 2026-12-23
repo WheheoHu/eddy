@@ -231,13 +231,9 @@ struct EntryContents: View {
                         Text(row.parent == nil ? Self.displayTitle(chapter.title, number: row.index) : chapter.title)
                             .font(.system(size: 14, weight: chapter.id == currentItemID ? .semibold : .regular))
                             .lineLimit(2)
-                            .foregroundStyle(chapter.finished ? Theme.text2 : Theme.text1)
+                            .foregroundStyle(chapter.isDone ? Theme.text2 : Theme.text1)
                         Spacer()
-                        if chapter.finished {
-                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.ok).accessibilityLabel("Finished")
-                        } else if chapter.inProgress {
-                            ProgressRing(value: chapter.progress, size: 12)
-                        }
+                        ReadingIndicator(state: chapter.readingState, progress: chapter.progress)
                         if row.hasChildren, !filtering {
                             let open = expanded.contains(chapter.id)
                             Image(systemName: "chevron.right")
@@ -255,12 +251,7 @@ struct EntryContents: View {
                     .flatRow(chosen: chapter.id == currentItemID, active: active, activeEdge: reading ? .trailing : .leading)
                     .tag(chapter.id)
                     .contextMenu {
-                        if !chapter.isDone {
-                            Button("Mark as Read") { model.markRead([chapter.id]) }
-                        }
-                        if chapter.hasBeenRead {
-                            Button("Mark as Unread") { model.markUnread([chapter.id]) }
-                        }
+                        ItemReadActions(itemID: chapter.id, state: chapter.readingState)
                         Menu("Export") {
                             Button("Export as PDF…") { model.beginExport(targetID: chapter.id, format: .pdf, fromReader: true) }
                             Button("Export as EPUB…") { model.beginExport(targetID: chapter.id, format: .epub, fromReader: true) }

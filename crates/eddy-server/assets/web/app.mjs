@@ -64,14 +64,25 @@ import {
   KIND_META,
   KIND_ORDER,
   collectionOpenId,
+  itemReadingState,
+  pdfPosition,
+  pdfTextPosition,
+  readingMarks,
+  lightboxSwipe,
+  lightboxTransform,
   newArticleCount,
   orderedCollection,
+  readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
 } from "./reading.mjs";
 import {
   applyOpAcrossCaches,
-  applyOpToBundle,
+  applyOpsToBundle,
+  applyOpToItem,
+  LIST_FILTERS,
+  queryCachedItems,
+  readingFilter,
   cacheItemPdf,
   cacheMediaUrls,
   clearAllPrivateData,
@@ -86,6 +97,7 @@ import {
   isNetworkError,
   isPdfCached,
   loadAiCache,
+  loadCachedSeries,
   loadLastReadingState,
   loadListCache,
   loadNavCache,
@@ -162,9 +174,10 @@ function newThread() {
 const state = {
   thread: newThread(),
   remoteResume: null,
+  resumeTimer: null,
   session: null,
   selection: { type: "smart", smart: "all" },
-  listFilter: "all", // "starred" | "unread" | "all"
+  listFilter: "all", // "starred" | "unread" | "reading" | "all"
   collectionSort: localStorage.getItem("eddy.web.collSort") || "added", // "added" | "read" | "title"
   feeds: [],
   feedFullText: {},
@@ -176,7 +189,7 @@ const state = {
   continueCount: 0,
   collapsedFolders: loadCollapsedFolders(),
   items: [],
-  readHere: new Map(), // id -> ItemDto retained during unread filter
+  readHere: new Map(), // id -> row kept until leaving Unread or Continue Reading
   total: 0,
   searchQuery: "",
   searchHits: null,
@@ -293,7 +306,7 @@ function applyPrefs() {
   p.width = clampNum(p.width, 540, 880, 700);
   p.lh = Number(clampNum(p.lh, 1.35, 1.95, 1.7).toFixed(2));
   if (!["sans", "serif"].includes(p.font)) p.font = "serif";
-  if (!["app", "light", "dark"].includes(p.appearance)) p.appearance = "app";
+  p.appearance = readerAppearance(p.appearance);
 
   const readerCol = $("reader-col");
   const readerPane = $("reader-pane");
@@ -773,7 +786,7 @@ async function runAutoPrefetch({ manual = false } = {}) {
     try {
       const cont = await rpc("items.list", {
         scope: "continue",
-        unread: false,
+        reading_state: "reading",
         limit: 15,
         offset: 0,
       });
@@ -783,7 +796,8 @@ async function runAutoPrefetch({ manual = false } = {}) {
     } catch (_) {}
 
     // 3. Unread & recent items from current list
-    const unreadFirst = state.items.filter((i) => !i.read).concat(state.items.filter((i) => i.read));
+    const unreadFirst = state.items.filter(i => itemReadingState(i) === "unread")
+      .concat(state.items.filter(i => itemReadingState(i) !== "unread"));
     for (const it of unreadFirst.slice(0, 35)) {
       pushId(it.id, it.format);
     }
@@ -1081,8 +1095,6 @@ function showPairView(errorMsg = "") {
   $("palette-input").value = "";
   $("add-modal").hidden = true;
   $("pdf-frame").removeAttribute("src");
-  $("lightbox").hidden = true;
-  $("lightbox-img").removeAttribute("src");
   renderReader();
   if (state.live) {
     state.live.stop();
@@ -1387,7 +1399,7 @@ async function loadNavigation() {
       rpc("folders"),
       rpc("tags.list"),
       rpc("collection", {}),
-      rpc("items.list", { scope: "continue", unread: false, limit: 1, offset: 0 }),
+      rpc("items.list", { scope: "continue", reading_state: "reading", limit: 1, offset: 0 }),
       getFeedsFullText().catch(() => null),
     ]);
     if (request !== state.navigationRequest) return;
@@ -1408,14 +1420,7 @@ async function loadNavigation() {
     state.tags = tagsRes.tags || [];
     state.collection = collRes.entries || [];
     state.continueCount = contRes.total || 0;
-    saveNavCache({
-      feeds: state.feeds,
-      feedFullText: state.feedFullText,
-      folders: state.folders,
-      tags: state.tags,
-      collection: state.collection,
-      continueCount: state.continueCount,
-    }).catch(() => {});
+    cacheNavigation();
     updateFolderDatalist();
     renderSidebar();
   } catch (err) {
@@ -1426,6 +1431,17 @@ async function loadNavigation() {
     }
     throw err;
   }
+}
+
+function cacheNavigation() {
+  saveNavCache({
+    feeds: state.feeds,
+    feedFullText: state.feedFullText,
+    folders: state.folders,
+    tags: state.tags,
+    collection: state.collection,
+    continueCount: state.continueCount,
+  }).catch(storageError);
 }
 
 function updateFolderDatalist() {
@@ -1567,31 +1583,21 @@ function currentCollectionView() {
   return state.collection;
 }
 
-function filterCachedItemsForCurrentSelection(allItems, unreadOnly, starredFilter) {
-  const sel = state.selection;
-  const folderFeeds =
-    sel.type === "folder"
-      ? new Set(state.feeds.filter((f) => f.folder === sel.folder).map((f) => f.id))
-      : null;
+function articleListNote() {
+  const reading = readingFilter(state.selection, state.listFilter) === "reading";
+  const count = state.items.filter(i => itemReadingState(i) === (reading ? "reading" : "unread")).length;
+  return reading ? `${count} In Progress` : `${count} Unread ${count === 1 ? "Item" : "Items"}`;
+}
 
-  return allItems
-    .filter((it) => {
-      if (!it) return false;
-      if (sel.type === "smart") {
-        if (sel.smart === "starred" && !it.starred) return false;
-        if (sel.smart === "continue" && !((it.progress || 0) > 0.02 || it.last_read_at)) return false;
-      } else if (sel.type === "feed") {
-        if (it.feed_id !== sel.feed) return false;
-      } else if (sel.type === "folder") {
-        if (!folderFeeds.has(it.feed_id)) return false;
-      } else if (sel.type === "tag") {
-        if (!Array.isArray(it.tags) || !it.tags.includes(sel.tag)) return false;
-      }
-      if (unreadOnly && it.read) return false;
-      if (starredFilter && !it.starred) return false;
-      return true;
-    })
-    .sort((a, b) => (b.published_at || b.added_at || 0) - (a.published_at || a.added_at || 0));
+// The RPC pages over matching rows only. Put locally finished items back
+// where they were without including them in the next page's offset.
+function withRetainedRows(items) {
+  if (!state.readHere.size) return items;
+  const ids = new Set(items.map(item => item.id));
+  state.items.forEach(({ id }, index) => {
+    if (state.readHere.has(id) && !ids.has(id)) items.splice(index, 0, state.readHere.get(id));
+  });
+  return items;
 }
 
 /* ---------- Middle List Column ---------- */
@@ -1599,22 +1605,31 @@ function filterCachedItemsForCurrentSelection(allItems, unreadOnly, starredFilte
 function progressRingSvg(value) {
   const r = 5;
   const circ = 2 * Math.PI * r;
-  const frac = Math.max(0.04, Math.min(1, Number(value) || 0));
+  const frac = Math.max(0, Math.min(1, Number(value) || 0));
+  const label = `${Math.round(frac * 100)}% read`;
   const offset = (circ * (1 - frac)).toFixed(2);
-  return `<svg class="progress-ring" viewBox="0 0 14 14" aria-hidden="true"><circle class="progress-ring-track" cx="7" cy="7" r="${r}" fill="none" stroke-width="2"/><circle class="progress-ring-fill" cx="7" cy="7" r="${r}" fill="none" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}"/></svg>`;
+  return `<svg class="progress-ring" viewBox="0 0 14 14" role="img" aria-label="${label}"><title>${label}</title><circle class="progress-ring-track" cx="7" cy="7" r="${r}" fill="none" stroke-width="2"/><circle class="progress-ring-fill" cx="7" cy="7" r="${r}" fill="none" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}"/></svg>`;
+}
+
+function readingIndicator(item, marksFinished = true) {
+  const status = itemReadingState(item);
+  if (status === "reading") return progressRingSvg(item.progress);
+  if (status === "read" && marksFinished) return '<span class="done-check" aria-label="Finished" title="100% read">✓</span>';
+  return "";
 }
 
 function updateListChrome(noteText) {
   const isColl = !state.searchQuery && isCollectionSelection();
   const showFilter = showsBottomFilter();
   $("btn-sort-collection").hidden = !isColl;
-  $("btn-mark-all-read").hidden = isColl || Boolean(state.searchQuery);
+  // items.read_all targets unread subscription articles only.
+  $("btn-mark-all-read").hidden = isColl || Boolean(state.searchQuery) ||
+    readingFilter(state.selection, state.listFilter) === "reading";
   $("btn-clear-search").hidden = !state.searchQuery;
   $("list-filter-bar").hidden = !showFilter;
   $("list-filter-switch").hidden = !showFilter;
   if (showFilter) {
-    const idx = state.listFilter === "starred" ? 0 : state.listFilter === "unread" ? 1 : 2;
-    updateSwitchBar($("list-filter-switch"), idx);
+    updateSwitchBar($("list-filter-switch"), LIST_FILTERS.indexOf(state.listFilter));
   }
   $("list-note").textContent = noteText;
 }
@@ -1625,6 +1640,7 @@ async function loadList(reset = true, opts = {}) {
   const footer = $("list-footer");
 
   if (state.searchQuery) {
+    state.readHere.clear();
     $("list-title").textContent = `Search: ${state.searchQuery}`;
     footer.hidden = true;
     try {
@@ -1666,9 +1682,8 @@ async function loadList(reset = true, opts = {}) {
       if (stale()) return;
       if (!opts.retainPages && !opts.keepReader) state.readingOrder = null;
       const entries = res.entries || [];
-      if (state.selection.type === "saved") {
-        state.collection = entries;
-      }
+      state.collection = state.selection.type === "saved" ? entries :
+        state.collection.filter(e => e.kind !== state.selection.kind).concat(entries);
       updateListChrome(`${entries.length} ${entries.length === 1 ? "Item" : "Items"}`);
       renderCollectionList(entries);
     } catch (err) {
@@ -1685,9 +1700,7 @@ async function loadList(reset = true, opts = {}) {
 
   $("list-title").textContent = selectionTitle();
 
-  const unreadOnly =
-    (state.selection.type === "smart" && state.selection.smart === "unread") ||
-    (showsBottomFilter() && state.listFilter === "unread");
+  const reading = readingFilter(state.selection, state.listFilter);
   const starredFilter = showsBottomFilter() && state.listFilter === "starred";
 
   let queryScope = selectionRpcScope();
@@ -1696,15 +1709,15 @@ async function loadList(reset = true, opts = {}) {
   }
 
   const { selection, listFilter } = state;
-  const cacheKey = selectionKey(selection, listFilter);
+  const cacheKey = selectionKey(selection, showsBottomFilter() ? listFilter : "all");
   const scopedStars = starredFilter && queryScope !== "starred";
   const feedStars = scopedStars && selection.type === "feed";
   const offset = reset ? 0 : scopedStars ? state.starredOffset :
-    unreadOnly ? state.items.filter(item => !item.read).length : state.items.length;
+    reading ? state.items.filter(item => itemReadingState(item) === reading).length : state.items.length;
   const pageSize = opts.retainPages ? Math.max(PAGE_SIZE, state.items.length) : PAGE_SIZE;
   const query = {
     scope: feedStars ? "starred" : queryScope,
-    unread: unreadOnly,
+    reading_state: reading,
     limit: scopedStars ? 200 : pageSize,
     offset,
   };
@@ -1750,7 +1763,7 @@ async function loadList(reset = true, opts = {}) {
 
     // The reader can request the next page while the user changes lists.
     if (stale()) return;
-    let fetched = page.items || [];
+    const fetched = page.items || [];
 
     const scroll = $("list-scroll");
     const anchor =
@@ -1760,28 +1773,19 @@ async function loadList(reset = true, opts = {}) {
     const anchorTop = anchor ? anchor.offsetTop - scroll.scrollTop : 0;
 
     if (reset) {
-      // Keep articles read during this unread-only session in place (readHere)
-      if (unreadOnly && state.readHere.size > 0) {
-        const seen = new Set(fetched.map((i) => i.id));
-        const extras = [...state.readHere.values()].filter((it) => !seen.has(it.id));
-        fetched = fetched
-          .concat(extras)
-          .sort((a, b) => (b.published_at || b.added_at) - (a.published_at || a.added_at));
-      }
-      state.items = fetched;
+      state.items = reading ? withRetainedRows(fetched) : fetched;
     } else {
       const existing = new Set(state.items.map((i) => i.id));
       state.items = state.items.concat(fetched.filter((i) => !existing.has(i.id)));
     }
 
-    const retained = unreadOnly ? state.items.filter(item => item.read).length : 0;
+    const retained = reading ? state.items.filter(item => itemReadingState(item) !== reading).length : 0;
     state.total = scopedStars ? state.items.length + Number(moreStars) : (page.total || 0) + retained;
     footer.hidden = state.items.length >= state.total;
 
     saveListCache(cacheKey, state.items.slice(0, 200), state.total).catch(storageError);
 
-    const unreadCount = state.items.filter((i) => !i.read).length;
-    updateListChrome(`${unreadCount} ${unreadCount === 1 ? "Unread Item" : "Unread Items"}`);
+    updateListChrome(articleListNote());
     renderItemList();
     if (anchor?.dataset.itemId) {
       const row = $("item-list").querySelector(`[data-item-id="${CSS.escape(anchor.dataset.itemId)}"]`);
@@ -1793,12 +1797,18 @@ async function loadList(reset = true, opts = {}) {
     if (!isNetworkError(err)) throw err;
     setOfflineState(true);
     const cached = await loadListCache(cacheKey);
-    let items = cached?.items || [];
-    if (items.length === 0) {
-      const all = await getAllCachedItems();
-      items = filterCachedItemsForCurrentSelection(all, unreadOnly, starredFilter);
-    }
+    // Include items that entered a filtered list since it was cached. A tag
+    // list is itself evidence of membership (list DTOs omit tag names).
+    const all = reading || !cached?.items?.length ? await getAllCachedItems() : [];
     if (stale()) return;
+    const rows = new Map(all.map(item => [item.id, item]));
+    for (const item of cached?.items || []) {
+      const row = rows.get(item.id) || item;
+      if (selection.type === "tag" && !row.tags) rows.set(item.id, { ...row, tags: [selection.tag] });
+      else rows.set(item.id, row);
+    }
+    const matches = queryCachedItems([...rows.values()], selection, listFilter, state.feeds);
+    const items = reading ? withRetainedRows(matches) : matches;
     state.items = items;
     state.total = items.length;
     footer.hidden = true;
@@ -1868,8 +1878,6 @@ function renderItemList() {
       const snippet = state.searchHits ? state.searchHits[idx]?.snippet : item.excerpt;
       const source = item.feed || hostOf(item.url) || (item.format === "pdf" ? "PDF" : "Saved");
       const when = ago(item.published_at || item.added_at, now);
-      const inProgress = item.progress > 0.02 && !item.finished;
-      const done = marksFinished && item.finished;
       const iconHtml =
         item.kind === "feed" && item.feed_id
           ? `<img class="feed-icon-sm" src="${escapeAttr("/api/feeds/" + encodeURIComponent(item.feed_id) + "/icon")}" alt="" loading="lazy">`
@@ -1881,7 +1889,7 @@ function renderItemList() {
             <span class="item-row-source">${iconHtml}<span class="source-name">${escapeHtml(source)}</span></span>
             ${isPinned ? OFFLINE_PIN_SVG : ""}
             ${item.starred ? '<span class="star-mark" aria-label="Starred">\u2605</span>' : ""}
-            ${done ? '<span class="done-check" aria-label="Finished">\u2713</span>' : inProgress ? progressRingSvg(item.progress) : ""}
+            ${readingIndicator(item, marksFinished)}
             <span class="item-row-when">${escapeHtml(when)}</span>
           </div>
           <div class="item-row-text">
@@ -1896,7 +1904,9 @@ function renderItemList() {
   state.items.forEach((item, i) => {
     const row = listEl.children[i];
     row.classList.toggle("active", item.id === state.activeItemId);
-    row.classList.toggle("read", Boolean(item.read));
+    const status = itemReadingState(item);
+    row.classList.toggle("unread", status === "unread");
+    row.classList.toggle("read", status === "read");
     row.classList.toggle("is-uncached", !state.cachedReaderIds.has(item.id));
   });
 }
@@ -1929,14 +1939,14 @@ function renderCollectionList(entries) {
     }
     if (e.chapters > 1) subParts.push(`${e.finished}/${e.chapters} chapters`);
     else if (e.text_len > 0) subParts.push(readingMinutes(e.text_len));
-    const showRing = e.progress > 0.02 && e.progress < 0.99;
-    return `<button type="button" class="item-row coll-row${active ? " active" : ""}${isCached ? "" : " is-uncached"}" ${openId ? `data-coll-open="${escapeAttr(openId)}"` : "disabled"} data-coll-entry="${escapeAttr(e.id)}">
+    const isRead = itemReadingState(e) === "read";
+    return `<button type="button" class="item-row coll-row${isRead ? " read" : ""}${active ? " active" : ""}${isCached ? "" : " is-uncached"}" ${openId ? `data-coll-open="${escapeAttr(openId)}"` : "disabled"} data-coll-entry="${escapeAttr(e.id)}">
       <span class="coll-thumb kind-${escapeAttr(e.kind)}">${kindIcon(e.kind)}</span>
       <div class="item-row-content">
         <div class="item-row-meta">
           <span class="item-row-source"><span class="source-name">${escapeHtml(subParts.join(" \u00B7 ") || KIND_META[e.kind]?.singular || e.kind)}</span></span>
           ${isPinned ? OFFLINE_PIN_SVG : ""}
-          ${showRing ? progressRingSvg(e.progress) : ""}
+          ${readingIndicator(e)}
           <span class="item-row-when">${escapeHtml(ago(e.last_read_at || e.added_at))}</span>
         </div>
         <div class="item-row-title">${escapeHtml(e.title || "Untitled")}</div>
@@ -2131,8 +2141,9 @@ function syncReaderStatusButtons() {
   starBtn.title = item.starred ? "Unstar (s)" : "Star (s)";
 
   const readBtn = $("btn-read");
-  readBtn.classList.toggle("is-filled", Boolean(item.read));
-  readBtn.title = item.read ? "Mark as unread (m)" : "Mark as read (m)";
+  const read = itemReadingState(item) === "read";
+  readBtn.classList.toggle("is-filled", read);
+  readBtn.title = read ? "Mark as unread (m)" : "Mark as read (m)";
 }
 
 function closeActiveItem() {
@@ -2236,14 +2247,15 @@ async function openItem(id, opts = {}) {
     applyLayout();
   }
 
-  if (prevId !== id) state.progressLocked = false;
+  if (prevId !== id) {
+    state.progressLocked = false;
+    lightbox?.close();
+  }
   if (!sameReaderVersion(state.reader, bundle)) {
     if (state.translatingItemId) cancelActiveTranslation({ quiet: true, leave: true });
     state.thread = newThread();
   }
-  state.remoteResume = bundle.resume?.from_other_device && bundle.resume.block_id
-    ? { previous: bundle.browserPosition, progress: bundle.resume.progression }
-    : null;
+  setRemoteResume(bundle);
   state.reader = bundle;
   restoreTranslation(bundle);
   if (missingPdf) {
@@ -2270,20 +2282,11 @@ async function openItem(id, opts = {}) {
   if (!fromCache && bundle.full_text_on_open) await updateFullText(true);
   if (request !== state.readerRequest || state.activeItemId !== id) return;
   if (!fromCache) applyReaderAI(state.reader);
-  if (!opts.restoring) await markOpenedFeed();
+  if (!missingPdf && (fromCache || !bundle.full_text_on_open)) checkInitialProgress();
 
   if (!fromCache && bundle.series) {
     scheduleAutoPrefetch(1500);
   }
-}
-
-async function markOpenedFeed() {
-  const b = state.reader;
-  if (!b || state.progressLocked || b.item.kind !== "feed" || b.item.read || !b.document?.blocks?.length) return;
-  const id = b.item.id;
-  const existingRow = state.items.find((i) => i.id === id);
-  if (existingRow) state.readHere.set(id, { ...existingRow, read: true });
-  await markItemState(id, "opened", { silent: true });
 }
 
 function renderActiveSelection() {
@@ -2670,10 +2673,58 @@ function setOriginalLink(link, value) {
   else link.removeAttribute("href");
 }
 
+function hideResumeBanner() {
+  clearTimeout(state.resumeTimer);
+  state.resumeTimer = null;
+  $("resume-banner").hidden = true;
+  $("resume-banner").classList.remove("is-fading");
+}
+
+function setRemoteResume(bundle) {
+  hideResumeBanner();
+  state.scrollIntentUntil = 0;
+  state.remoteResume = bundle?.resume?.from_other_device && bundle.resume.block_id
+    ? { previous: bundle.browserPosition, progress: bundle.resume.progression, bannerDismissed: false }
+    : null;
+  // The full-width strip normally hides More. Keep the fallback reachable
+  // there too, even after a manual dismissal or a progress report.
+  $("btn-reader-more").classList.toggle("compact-only", !state.remoteResume?.previous);
+  $("more-back-local").hidden = !state.remoteResume?.previous;
+}
+
+function dismissResumeBanner(fade = false) {
+  if (state.remoteResume) state.remoteResume.bannerDismissed = true;
+  if (!fade) return hideResumeBanner();
+  $("resume-banner").classList.add("is-fading");
+  state.resumeTimer = setTimeout(hideResumeBanner, 220);
+}
+
+function showResumeBanner() {
+  const remote = state.remoteResume;
+  if (!remote || remote.bannerDismissed || !$("resume-banner").hidden) return;
+  $("resume-banner").hidden = false;
+  $("resume-message").textContent =
+    `Continued from another device · ${Math.round((remote.progress || 0) * 100)}%`;
+  $("back-local").hidden = !remote.previous;
+  state.resumeTimer = setTimeout(() => dismissResumeBanner(true), 6000);
+}
+
+function backToLocalPosition() {
+  if (!state.remoteResume?.previous || !state.reader) return;
+  closePopovers();
+  state.thread = newThread();
+  state.pdfMode = "text";
+  state.reader.resume = state.remoteResume.previous;
+  setRemoteResume(null);
+  renderReader();
+  flushProgress(true).catch(handleError);
+}
+
 function renderReader(opts = {}) {
   const b = state.reader;
-  $("resume-banner").hidden = true;
   if (!b) {
+    setRemoteResume(null);
+    lightbox?.close();
     cancelPageTurn();
     $("reader-empty").hidden = false;
     $("reader-scroll").hidden = true;
@@ -2771,7 +2822,7 @@ function renderReader(opts = {}) {
     $("toc-list").innerHTML = b.series.chapters
       .map(
         (ch) => `<button type="button" class="toc-row${ch.id === item.id ? " active" : ""}" data-toc-item="${escapeAttr(ch.id)}" data-chapter-level="${Math.min(3, ch.chapter_level || 0)}">
-          <span class="toc-check">${ch.finished ? "\u2713" : ""}</span>
+          <span class="toc-check">${readingIndicator(ch)}</span>
           <span class="label">${escapeHtml(ch.title)}</span>
         </button>`
       )
@@ -2786,13 +2837,11 @@ function renderReader(opts = {}) {
 
   // PDF view vs Reflowed text view
   if (isPdf && state.pdfMode === "pdf") {
+    hideResumeBanner();
     scroller.hidden = true;
     pdfContainer.hidden = false;
     syncArticleNext();
-    const targetSrc = "/api/items/" + encodeURIComponent(item.id) + "/file";
-    if ($("pdf-frame").getAttribute("src") !== targetSrc) {
-      $("pdf-frame").setAttribute("src", targetSrc);
-    }
+    displayPdfPage(b.resume?.page ?? 0);
     if (shouldTurnPage) {
       runIncomingPageTurn(pdfContainer, arrival, offset);
     }
@@ -2821,12 +2870,8 @@ function renderReader(opts = {}) {
         .join("")}</div>`
     : "";
 
-  if (state.remoteResume && hasBlocks) {
-    $("resume-banner").hidden = false;
-    $("resume-message").textContent =
-      `Continued from another device · ${Math.round((state.remoteResume.progress || 0) * 100)}%`;
-    $("back-local").hidden = !state.remoteResume.previous;
-  }
+  if (hasBlocks) showResumeBanner();
+  else hideResumeBanner();
 
   const projection = hasBlocks ? projectThread(b.document.blocks, state.thread) : null;
   const bodyHtml = hasBlocks
@@ -2905,7 +2950,8 @@ function renderReader(opts = {}) {
     state.lastReaderScrollTop = scroller.scrollTop;
     state.lastScrollTopChangeAt = 0;
   } else {
-    restoreResumePosition(b.resume, projection?.fallback);
+    const pageBlock = isPdf && b.resume?.page != null && b.document?.pages?.[b.resume.page];
+    restoreResumePosition(pageBlock ? { block_id: pageBlock, offset: 0 } : b.resume, projection?.fallback);
   }
 
   if (shouldTurnPage) {
@@ -3002,20 +3048,79 @@ function restoreResumePosition(resume, fallback) {
 
 /* ---------- Scroll Progress & Locator Sync ---------- */
 
+// Native PDF plugins own their internal scroll position. Eddy's page
+// controls use the PDF page fragment and report the same page in text mode.
+function displayPdfPage(page, userAction = false) {
+  const b = state.reader;
+  const pos = pdfPosition(b.document, page);
+  $("pdf-pages").hidden = !pos || pos.page_count === 1;
+  if (pos) {
+    $("pdf-prev").disabled = page === 0;
+    $("pdf-next").disabled = pos.at_end;
+    $("pdf-page-label").textContent = `Page ${page + 1} of ${pos.page_count}`;
+  }
+  const frame = $("pdf-frame");
+  const src = "/api/items/" + encodeURIComponent(b.item.id) + "/file" + (pos ? "#page=" + (page + 1) : "");
+  if (frame.getAttribute("src") !== src) frame.setAttribute("src", src);
+  if (userAction && pos) {
+    state.progressLocked = false;
+    recordProgress(pos, true).catch(handleError);
+  }
+}
+
+function checkInitialProgress() {
+  const b = state.reader;
+  if (!b || itemReadingState(b.item) === "read" || state.progressLocked) return;
+  const request = state.readerRequest;
+  const body = $("doc-body");
+  const check = () => {
+    if (state.readerRequest !== request || state.reader !== b ||
+        state.progressLocked || state.fullTextRequest !== null || state.activeItemId !== b.item.id ||
+        (state.tier === "narrowest" && state.place !== "reader")) return;
+    if (b.item.format === "pdf" && state.pdfMode === "pdf") {
+      const pos = pdfPosition(b.document, b.resume?.page ?? 0);
+      if (pos?.at_end) recordProgress(pos, true).catch(handleError);
+      return;
+    }
+    if ($("doc-body") !== body || !body || $("reader-scroll").scrollTop > 0) return;
+    const pos = measureCurrentReadingPosition();
+    if (!pos?.at_end) return;
+    // A pending image without dimensions can turn a short post into a long one.
+    const pending = [...body.querySelectorAll("img")].filter(img => !img.complete);
+    if (pending.length) {
+      for (const img of pending) {
+        img.addEventListener("load", checkOnceReady, { once: true });
+        img.addEventListener("error", checkOnceReady, { once: true });
+      }
+      function checkOnceReady() {
+        if (pending.every(img => img.complete)) requestAnimationFrame(check);
+      }
+      return;
+    }
+    flushProgress(true).catch(handleError);
+  };
+  requestAnimationFrame(check);
+}
+
 function measureCurrentReadingPosition() {
   const b = state.reader;
-  if (!b || b.item.format === "pdf") return null;
+  if (!b) return null;
   const scroller = $("reader-scroll");
   const body = $("doc-body");
-  if (!body || scroller.hidden) return null;
+  if (!body || scroller.hidden || !scroller.clientHeight) return null;
   const blocks = body.querySelectorAll(".doc-block[data-block-id]");
   if (blocks.length === 0) return null;
 
   const sRect = scroller.getBoundingClientRect();
-  const atEnd =
-    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
+  // Navigation and bottom padding may scroll even with the whole article visible.
+  const atEnd = body.getBoundingClientRect().bottom <= sRect.bottom + 1 ||
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1;
 
   const filtered = state.thread.opOnly || state.thread.collapsed.size > 0;
+  if (b.item.format === "pdf") {
+    const blockId = firstVisibleBlock(blocks, sRect.top + 12).dataset.blockId;
+    return pdfTextPosition(b.document, blockId, atEnd);
+  }
   if (!filtered && state.restoredPoint && Math.abs(scroller.scrollTop - state.lastReaderScrollTop) <= 0.5) {
     return { ...state.restoredPoint, at_end: atEnd };
   }
@@ -3062,34 +3167,35 @@ function scheduleProgressReport() {
 async function flushProgress(force = false, keepalive = false) {
   clearTimeout(state.progressTimer);
   const b = state.reader;
-  const generation = sessionGeneration;
-  if (!b || !state.session || state.activeItemId !== b.item.id || state.progressLocked ||
-      !sessionCurrent(generation)) return;
+  if (!b || state.progressLocked || state.fullTextRequest !== null) return;
   // Merely displaying a remote position must not overwrite the browser's
   // own last stop. Explicitly going back clears the remote prompt first.
   if (state.remoteResume && state.restoredPoint &&
       Math.abs($("reader-scroll").scrollTop - state.lastReaderScrollTop) <= 0.5) return;
   const pos = measureCurrentReadingPosition();
   if (!pos) return;
-  if (
-    !force &&
-    pos.block_id === state.lastSentBlock &&
-    pos.offset === state.lastSentOffset &&
-    !pos.at_end
-  ) {
-    return;
-  }
-  state.lastSentBlock = pos.block_id;
+  const key = pos.block_id ?? `page:${pos.page}`;
+  if (!force && key === state.lastSentBlock && pos.offset === state.lastSentOffset && !pos.at_end) return;
+  state.lastSentBlock = key;
   state.lastSentOffset = pos.offset;
+  return recordProgress(pos, force, keepalive);
+}
 
+async function recordProgress(pos, force, keepalive = false) {
+  const b = state.reader;
+  const generation = sessionGeneration;
+  if (!b || !state.session || state.activeItemId !== b.item.id || state.progressLocked ||
+      !sessionCurrent(generation)) return;
   const scroller = $("reader-scroll");
   const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
-  const approxProgression = pos.at_end
-    ? 1
-    : Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
+  const progression = pos.at_end ? 1 : pos.page_count ? pos.page / pos.page_count :
+    Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
+  // A layout change or closing a reader at the top is not an unread reset.
+  // An explicit PDF page turn can still move the locator back to page zero.
+  if (!progression && (pos.page == null || itemReadingState(b.item) === "unread")) return;
   const id = b.item.id;
-  const op = progressOp(b, pos, force, approxProgression);
-  state.reader = applyOpToBundle(b, op);
+  const op = progressOp(b, pos, force, progression);
+  applyLocalChanges([op]);
   state.progressWrites.delete(id);
   if (state.isOffline || state.pendingOpsCount) return queueChange(op);
 
@@ -3100,14 +3206,13 @@ async function flushProgress(force = false, keepalive = false) {
   const current = () => sessionCurrent(generation) && state.progressWrites.get(id) === op;
   try {
     const updated = await saveProgress(id, op.payload, keepalive);
-    if (!current() || !updated || !sameReaderVersion(state.reader, b)) return;
-    for (const item of [state.reader.item, state.items.find(i => i.id === id)]) {
-      if (!item) continue;
-      item.progress = updated.progress;
-      item.finished = updated.finished;
-      item.read = updated.read;
-    }
-    if (state.reader.resume) state.reader.resume.progression = updated.progress;
+    if (!current() || !updated?.reading_state ||
+        (state.reader?.item.id === id && !sameReaderVersion(state.reader, b))) return;
+    const expected = applyOpToItem(b.item, op);
+    if (expected.reading_state === updated.reading_state && expected.progress === updated.progress) return;
+    const confirmed = { ...op, result: updated };
+    applyLocalChanges([confirmed]);
+    applyOpAcrossCaches(confirmed).catch(storageError);
   } catch (err) {
     if (!current()) return;
     if (isNetworkError(err)) return await queueChange(op);
@@ -3129,93 +3234,159 @@ function lockUnreadProgress(id) {
 
 /* ---------- Item Mutations ---------- */
 
-function applyLocalMark(id, mark, opts = {}) {
-  let feedDelta = 0;
-  let feedId = null;
-  const apply = (item) => {
-    if (!item || item.id !== id) return;
-    const wasRead = Boolean(item.read);
-    if (mark === "opened" || mark === "read") {
-      item.read = true;
-      if (mark === "read") item.finished = true;
-      if (!wasRead && item.kind === "feed") {
-        feedDelta = -1;
-        feedId = item.feed_id;
-      }
-    }
-    if (mark === "unread") {
-      item.read = false;
-      item.finished = false;
-      item.progress = 0;
-      item.last_read_at = null;
-      if (wasRead && item.kind === "feed") {
-        feedDelta = 1;
-        feedId = item.feed_id;
-      }
-    }
-    if (mark === "star") item.starred = true;
-    if (mark === "unstar") item.starred = false;
-  };
-  apply(state.reader?.item);
-  if (mark === "unread") state.readHere.delete(id);
-  if (mark === "unread" && state.reader?.item.id === id) {
-    state.reader.resume = null;
-    state.restoredPoint = null;
-    delete state.reader.browserPosition;
-    state.remoteResume = null;
-    $("resume-banner").hidden = true;
-  }
-  for (const it of state.items) apply(it);
-  if (feedId && feedDelta !== 0) {
-    const feed = state.feeds.find((f) => f.id === feedId);
-    if (feed) {
-      feed.unread = Math.max(0, (feed.unread || 0) + feedDelta);
-      renderSidebar();
-    }
-  }
-  if (opts.silent && mark === "opened") {
-    $("item-list").querySelector(`[data-item-id="${CSS.escape(id)}"]`)?.classList.add("read");
-  } else if (state.searchQuery || !isCollectionSelection()) {
-    renderItemList();
-  }
-  if (state.reader?.item.id === id) syncReaderStatusButtons();
+// CollectionEntryDto aggregates chapter counts and progress. Mirror
+// series_info so the shelf also reflects an offline chapter change.
+function updateBookProgress(book, chapters, byId) {
+  const unfinished = ch => itemReadingState(ch) !== "read";
+  book.finished = chapters.filter(ch => !unfinished(ch)).length;
+  const partial = chapters.reduce((sum, ch) =>
+    itemReadingState(ch) === "reading" ? sum + ch.progress : sum, 0);
+  book.progress = (book.finished + partial) / chapters.length;
+  book.reading_state = book.finished === chapters.length ? "read" : book.progress > 0 ? "reading" : "unread";
+  const index = chapters.findIndex(ch => byId.has(ch.id));
+  const change = byId.get(chapters[index].id);
+  if (book.reading_state === "unread") book.last_read_at = null;
+  else if (change.type === "progress") book.last_read_at = change.createdAt;
+  const next = chapters.slice(index).find(unfinished) || chapters.find(unfinished) || chapters[index];
+  book.next_item_id = next.id;
 }
 
-async function markItemState(id, mark, opts = {}) {
-  const generation = sessionGeneration;
-  const op = { type: "mark", itemId: id, mark, createdAt: Date.now() };
-  if (mark === "unread") lockUnreadProgress(id);
-  if (state.isOffline || state.pendingOpsCount) {
-    applyLocalMark(id, mark, opts);
-    return queueChange(op);
+// Apply each transition once to the counters, even if the same item is
+// visible in the list, the open reader, a shelf and a table of contents.
+function applyLocalChanges(ops, series = state.reader?.series) {
+  const byId = new Map(ops.map(op => [op.itemId, op]));
+  const items = new Map(state.items.map(item => [item.id, item]));
+  const chapters = new Map(series?.chapters.map(ch => [ch.id, ch]));
+  const entries = new Map(state.collection.map(entry => [entry.id, entry]));
+  const active = state.reader?.item;
+  let badgesChanged = false;
+  let collectionChanged = false;
+  const filter = !state.searchQuery && !isCollectionSelection() && readingFilter(state.selection, state.listFilter);
+  const continuing = !state.searchQuery && state.selection.smart === "continue";
+  for (const op of ops) {
+    const id = op.itemId;
+    const row = items.get(id);
+    const chapter = chapters.get(id);
+    const entry = entries.get(id);
+    const item = (active?.id === id && active) || chapter || row || entry;
+    if (!item) continue;
+    const before = itemReadingState(item);
+    const next = applyOpToItem(item, op);
+    const after = itemReadingState(next);
+    if (before !== after) {
+      const feed = state.feeds.find(f => f.id === item.feed_id);
+      if (feed) {
+        feed.unread = Math.max(0, (feed.unread || 0) + Number(after === "unread") - Number(before === "unread"));
+      }
+      state.continueCount = Math.max(0, state.continueCount + Number(after === "reading") - Number(before === "reading"));
+      badgesChanged = true;
+    }
+    if (row) {
+      Object.assign(row, applyOpToItem(row, op));
+      if ((filter === "unread" && after !== "unread") || (continuing && after === "read")) {
+        state.readHere.set(id, row);
+      } else {
+        state.readHere.delete(id);
+      }
+    }
+    if (op.mark === "star" || op.mark === "unstar") continue;
+    if (entry && !entry.series_id) {
+      Object.assign(entry, {
+        reading_state: after, finished: Number(after === "read"),
+        progress: next.progress, last_read_at: next.last_read_at,
+      });
+      collectionChanged = true;
+    }
   }
+  const affectsSeries = series && ops.some(op => chapters.has(op.itemId) &&
+    op.mark !== "star" && op.mark !== "unstar");
+  if (state.reader && (byId.has(active.id) || (affectsSeries && state.reader.series?.id === series.id))) {
+    state.reader = applyOpsToBundle(state.reader, byId);
+    if (byId.get(active.id)?.mark === "unread") {
+      state.restoredPoint = null;
+      setRemoteResume(null);
+      if (active.format === "pdf" && state.pdfMode === "pdf") displayPdfPage(0);
+    }
+    syncReaderStatusButtons();
+  }
+  if (affectsSeries) {
+    const shown = state.reader?.series?.id === series.id;
+    const updated = shown ? state.reader.series.chapters :
+      series.chapters.map(ch => applyOpToItem(ch, byId.get(ch.id)));
+    if (shown) {
+      const rows = $("toc-list").children;
+      updated.forEach((ch, index) => {
+        if (!byId.has(ch.id)) return;
+        const marker = rows[index]?.querySelector(".toc-check");
+        if (marker) marker.innerHTML = readingIndicator(ch);
+      });
+    }
+    const book = entries.get(series.id);
+    if (book) {
+      updateBookProgress(book, updated, byId);
+      collectionChanged = true;
+    }
+  }
+  if (badgesChanged) renderSidebar();
+  if (badgesChanged || collectionChanged) cacheNavigation();
+  if (state.searchQuery || !isCollectionSelection()) {
+    if (filter === "reading") {
+      state.items = state.items.filter(item => itemReadingState(item) === "reading" || state.readHere.has(item.id));
+      state.total = Math.max(state.items.length, state.total - (items.size - state.items.length));
+    }
+    if (!state.searchQuery && !state.isOffline) $("list-note").textContent = articleListNote();
+    renderItemList();
+  } else if (collectionChanged) {
+    renderCollectionList(currentCollectionView());
+  }
+}
+
+async function markItemState(id, mark, series = null) {
+  const generation = sessionGeneration;
+  const ids = series ? series.chapters.map(ch => ch.id) : [id];
+  const ops = ids.map(itemId => ({ type: "mark", itemId, mark, createdAt: Date.now() }));
+  const previous = state.reader;
+  const wasLocked = state.progressLocked;
+  for (const itemId of ids) {
+    if (mark === "unread") lockUnreadProgress(itemId);
+    if (mark === "read") {
+      state.progressWrites.delete(itemId);
+      if (previous?.item.id === itemId) state.progressLocked = false;
+    }
+  }
+  applyLocalChanges(ops, series || state.reader?.series);
+  const optimistic = state.reader;
+  if (state.isOffline || state.pendingOpsCount) return queueChange(ops);
   try {
-    await rpc("items.mark", { ids: [id], mark });
+    await rpc("items.mark", { ids, mark });
     if (!sessionCurrent(generation)) return;
-    applyLocalMark(id, mark, opts);
-    applyOpAcrossCaches(op).catch(storageError);
+    applyOpAcrossCaches(ops).catch(storageError);
     loadNavigation().catch(() => {});
   } catch (err) {
     if (!sessionCurrent(generation)) return;
-    if (isNetworkError(err)) {
-      applyLocalMark(id, mark, opts);
-      return queueChange(op);
+    if (isNetworkError(err)) return queueChange(ops);
+    if (previous && state.reader === optimistic && previous !== optimistic) {
+      state.reader = previous;
+      state.progressLocked = wasLocked;
+      renderReader({ preserveScroll: true });
     }
-    if (mark === "unread" && state.reader?.item.id === id) state.progressLocked = false;
+    for (const itemId of ids) state.readHere.delete(itemId);
+    loadNavigation().catch(() => {});
+    loadList(true, { retainPages: true }).catch(() => {});
     throw err;
   }
 }
 
 function applyActiveFeedRule(feedId) {
   if (state.reader?.item.feed_id !== feedId || state.feedFullText[feedId]?.effective === "never") return;
-  updateFullText(true, true).catch(handleError);
+  updateFullText(true).catch(handleError);
 }
 
 function toggleFullText() {
-  return updateFullText(false, true);
+  return updateFullText(false);
 }
 
-async function updateFullText(automatic, markIfRecovered = false) {
+async function updateFullText(automatic) {
   const b = state.reader;
   if (!b || state.activeItemId !== b.item.id || state.fullTextRequest !== null) return;
   const request = state.readerRequest;
@@ -3238,7 +3409,7 @@ async function updateFullText(automatic, markIfRecovered = false) {
       if (!updated.summary) state.showSummary = false;
       if (!sameReaderVersion(state.reader, updated)) {
         state.thread = newThread();
-        state.remoteResume = null;
+        setRemoteResume(null);
       }
       state.reader = updated;
       restoreTranslation(updated);
@@ -3249,7 +3420,6 @@ async function updateFullText(automatic, markIfRecovered = false) {
       if (images.length) cacheMediaUrls(images, { concurrency: 3, signal: sessionSignal() }).catch(() => {});
       renderReader();
       if (!automatic) applyReaderAI(updated);
-      if (markIfRecovered && !b.document?.blocks?.length) await markOpenedFeed();
     }
     if (!automatic) toast(nextOn ? "Loaded full text." : "Switched to feed version.");
     else if (updated.full_text_failed && state.feedFullText[b.item.feed_id]?.effective === "always") {
@@ -3261,6 +3431,7 @@ async function updateFullText(automatic, markIfRecovered = false) {
     if (state.fullTextRequest === request) {
       state.fullTextRequest = null;
       btn.disabled = false;
+      checkInitialProgress();
       if (empty?.isConnected) empty.textContent = "No article text available. Use Full Text to retry.";
     }
   }
@@ -4542,34 +4713,32 @@ async function deleteCollectionEntryFlow(targetId, label) {
   }
 }
 
-async function markCollectionEntryUnread(entry) {
-  try {
-    let ids = [entry.id];
-    if (entry.series_id) {
-      const detail = await rpc("series.get", { id: entry.series_id });
-      const chIds = (detail.chapters || []).map((c) => c.id);
-      if (chIds.length > 0) ids = chIds;
-    }
-    for (const id of ids) lockUnreadProgress(id);
-    await rpc("items.mark", { ids, mark: "unread" });
-    if (state.reader && ids.includes(state.reader.item.id)) {
-      applyLocalMark(state.reader.item.id, "unread");
-    }
-    for (const id of ids) {
-      if (state.cachedReaderIds.has(id)) applyOpAcrossCaches({ itemId: id, type: "mark", mark: "unread" }).catch(storageError);
-    }
-    if (entry.series_id && state.reader?.series?.id === entry.series_id) {
-      for (const ch of state.reader.series.chapters) {
-        ch.finished = false;
-        ch.progress = 0;
+async function markCollectionEntry(entry, mark) {
+  if (!entry.series_id) return markItemState(entry.id, mark);
+  let series = state.reader?.series;
+  if (series?.id !== entry.series_id) {
+    if (!state.isOffline && !state.pendingOpsCount) {
+      try {
+        const detail = await rpc("series.get", { id: entry.series_id });
+        series = { id: entry.series_id, chapters: detail.chapters };
+      } catch (err) {
+        if (!isNetworkError(err)) throw err;
+        setOfflineState(true);
       }
-      renderReader({ preserveScroll: true });
     }
-    await Promise.all([loadNavigation(), loadList(true, { keepReader: true })]);
-    toast("Marked as unread.");
-  } catch (err) {
-    handleError(err);
+    if (series?.id !== entry.series_id) series = await loadCachedSeries(entry);
   }
+  if (series?.id !== entry.series_id || !series.chapters?.length) {
+    return toast("Connect to load the chapter list first.");
+  }
+  return markItemState(entry.id, mark, series);
+}
+
+function readingMenuItems(item, action = mark => markItemState(item.id, mark)) {
+  return readingMarks(item).map(mark => ({
+    label: mark === "read" ? "Mark as Read" : "Mark as Unread",
+    action: () => action(mark),
+  }));
 }
 
 async function toggleItemTag(itemId, tagName, on) {
@@ -5210,10 +5379,7 @@ function resolveContextMenu(target) {
           label: item.starred ? "Unstar" : "Star",
           action: () => markItemState(item.id, item.starred ? "unstar" : "star"),
         },
-        {
-          label: item.read ? "Mark as Unread" : "Mark as Read",
-          action: () => markItemState(item.id, item.read ? "unread" : "read"),
-        },
+        ...readingMenuItems(item),
       ];
       if (item.kind === "feed" && item.url) {
         const extractedNow = isActive && state.reader.origin === "extracted";
@@ -5301,16 +5467,10 @@ function resolveContextMenu(target) {
 
     const collRow = target.closest("[data-coll-entry]");
     if (collRow) {
-      const entry = state.collection.find((e) => e.id === collRow.dataset.collEntry);
+      const entry = state.collectionRows.find(e => e.id === collRow.dataset.collEntry);
       if (!entry) return null;
-      const hasBeenRead =
-        (entry.progress || 0) > 0 || (entry.finished || 0) > 0 || entry.last_read_at != null;
       const items = [
-        {
-          label: "Mark as Unread",
-          disabled: !hasBeenRead,
-          action: () => markCollectionEntryUnread(entry),
-        },
+        ...readingMenuItems(entry, mark => markCollectionEntry(entry, mark)),
         {
           label: entry.series_id ? "Save All Chapters Offline" : "Save Offline",
           action: () =>
@@ -5371,23 +5531,11 @@ function resolveContextMenu(target) {
     if (!chRow || !state.reader?.series) return null;
     const ch = state.reader.series.chapters.find((c) => c.id === chRow.dataset.tocItem);
     if (!ch) return null;
-    const hasBeenRead = Boolean(ch.finished || (ch.progress || 0) > 0);
     return {
       title: ch.title || "Chapter",
       targetEl: chRow,
       items: [
-        {
-          label: "Mark as Unread",
-          disabled: !hasBeenRead,
-          action: async () => {
-            await markItemState(ch.id, "unread");
-            ch.finished = false;
-            ch.progress = 0;
-            renderReader({ preserveScroll: true });
-            loadNavigation().catch(() => {});
-            toast("Marked chapter as unread.");
-          },
-        },
+        ...readingMenuItems(ch),
         {
           label: "Export Chapter as EPUB",
           action: () => downloadEpub(ch.id, true),
@@ -5471,11 +5619,7 @@ function resolveContextMenu(target) {
       const copyUrl = img.dataset.origSrc || img.src;
       items.push({
         label: "View Image",
-        action: () => {
-          $("lightbox-img").src = img.src;
-          $("lightbox-img").alt = img.alt || "";
-          $("lightbox").hidden = false;
-        },
+        action: () => lightbox.open(img),
       });
       items.push({
         label: "Open Image in New Tab",
@@ -5588,6 +5732,236 @@ function setupLongPressContextMenus() {
   }
 }
 
+/* ---------- Article image viewer ---------- */
+
+const ARTICLE_IMAGES = ":is(.doc-image img.reader-img, img.cell-image):not(.inline-image, .broken)";
+let lightbox;
+
+function setupLightbox() {
+  const box = $("lightbox");
+  const stage = $("lightbox-stage");
+  const image = $("lightbox-img");
+  const pointers = new Map();
+  let images = [];
+  let index = 0;
+  let view = { scale: 1, x: 0, y: 0 };
+  let gesture = null;
+  let lastTap = null;
+  let dragged = false;
+  let touchInput = false;
+
+  function point(event) {
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left - rect.width / 2,
+      y: event.clientY - rect.top - rect.height / 2,
+    };
+  }
+
+  function transform(scale, anchor, target, start = view) {
+    view = lightboxTransform(start, scale, {
+      width: stage.clientWidth, height: stage.clientHeight,
+      imageWidth: image.offsetWidth, imageHeight: image.offsetHeight,
+    }, anchor, target);
+    image.style.transform = `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})`;
+    box.style.removeProperty("--shade");
+    box.classList.toggle("zoomed", view.scale > 1);
+    $("lightbox-minus").disabled = view.scale === 1;
+    $("lightbox-plus").disabled = view.scale === 5;
+    $("lightbox-reset").textContent = `${Math.round(view.scale * 100)}%`;
+  }
+
+  function reset() {
+    pointers.clear();
+    gesture = lastTap = null;
+    box.classList.remove("is-springing");
+    transform(1);
+  }
+
+  function show(at) {
+    if (at < 0 || at >= images.length) return;
+    index = at;
+    const source = images[index];
+    const caption = source.closest("figure")?.querySelector("figcaption")?.innerText.trim();
+    image.alt = source.alt;
+    image.src = source.currentSrc || source.src;
+    $("lightbox-caption").textContent = caption || source.alt;
+    $("lightbox-count").textContent = `${index + 1} / ${images.length}`;
+    $("lightbox-prev").disabled = index === 0;
+    $("lightbox-next").disabled = index === images.length - 1;
+    reset();
+    // Keep a single history entry for the viewer. Forward returns to the
+    // last image viewed without adding a Back step for each change.
+    if (box.open && history.state?.eddyLightbox) {
+      const entry = { ...history.state.eddyLightbox, index };
+      history.replaceState({ ...history.state, eddyLightbox: entry }, "");
+    }
+  }
+
+  function open(source, fromHistory = false) {
+    const article = $("reader-article");
+    images = [...article.querySelectorAll(ARTICLE_IMAGES)];
+    // An explicit View Image on an inline icon opens just that icon.
+    const standalone = !images.includes(source);
+    if (standalone) images = [source];
+    box.hidden = false;
+    show(images.indexOf(source));
+    box.showModal();
+    if (!fromHistory) {
+      const entry = { item: state.activeItemId, index };
+      if (standalone) entry.inline = [...article.querySelectorAll("img.inline-image")].indexOf(source);
+      history.pushState({ ...history.state, eddyLightbox: entry }, "");
+    }
+  }
+
+  function close(fromHistory = false) {
+    if (box.hidden) return;
+    box.close();
+    box.hidden = true;
+    reset();
+    images = [];
+    image.removeAttribute("src");
+    image.alt = $("lightbox-caption").textContent = $("lightbox-count").textContent = "";
+    if (!fromHistory && history.state?.eddyLightbox) {
+      state.suppressNextPop = true;
+      history.back();
+    }
+  }
+
+  function keydown(event) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    switch (event.key) {
+      case "Escape": close(); break;
+      case "ArrowLeft": show(index - 1); break;
+      case "ArrowRight": show(index + 1); break;
+      case "+": case "=": transform(view.scale + 0.5); break;
+      case "-": transform(view.scale - 0.5); break;
+      case "0": transform(1); break;
+      default: return;
+    }
+    event.preventDefault();
+  }
+
+  $("lightbox-prev").addEventListener("click", () => show(index - 1));
+  $("lightbox-next").addEventListener("click", () => show(index + 1));
+  $("lightbox-minus").addEventListener("click", () => transform(view.scale - 0.5));
+  $("lightbox-plus").addEventListener("click", () => transform(view.scale + 0.5));
+  $("lightbox-reset").addEventListener("click", () => transform(1));
+  $("lightbox-close").addEventListener("click", () => close());
+  box.addEventListener("cancel", event => {
+    event.preventDefault();
+    close();
+  });
+  box.addEventListener("click", event => {
+    if (event.target === box || (event.target === stage && !dragged)) close();
+  });
+  box.addEventListener("wheel", event => {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
+    const delta = -event.deltaY * unit * (event.ctrlKey ? 0.01 : 0.002);
+    transform(view.scale * Math.exp(delta), point(event));
+  }, { passive: false });
+  image.addEventListener("dblclick", event => {
+    // Some browsers also synthesize a mouse dblclick after two taps.
+    if (!touchInput) transform(view.scale === 1 ? 2.5 : 1, point(event));
+  });
+  const resize = new ResizeObserver(() => {
+    if (!box.hidden && view.scale > 1) transform(view.scale);
+  });
+  resize.observe(stage);
+  resize.observe(image);
+
+  function pinch() {
+    const [a, b] = pointers.values();
+    return {
+      center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+
+  stage.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || pointers.size >= 2) return;
+    // Capture on the original target so dragging off an image cannot turn
+    // the subsequent click into a backdrop click.
+    event.target.setPointerCapture(event.pointerId);
+    touchInput = event.pointerType === "touch";
+    box.classList.remove("is-springing");
+    const start = point(event);
+    pointers.set(event.pointerId, start);
+    dragged = pointers.size > 1;
+    if (dragged) {
+      lastTap = null;
+      transform(view.scale);
+      gesture = { view, pinch: pinch() };
+    } else {
+      gesture = { view, start, time: event.timeStamp };
+    }
+  });
+
+  stage.addEventListener("pointermove", event => {
+    if (!pointers.has(event.pointerId)) return;
+    const current = point(event);
+    pointers.set(event.pointerId, current);
+    if (pointers.size === 2) {
+      const { center, distance } = pinch();
+      const start = gesture.pinch;
+      transform(gesture.view.scale * distance / start.distance, start.center, center, gesture.view);
+      return;
+    }
+    const dx = current.x - gesture.start.x;
+    const dy = current.y - gesture.start.y;
+    if (Math.hypot(dx, dy) > 6) dragged = true;
+    if (gesture.view.scale > 1) {
+      transform(gesture.view.scale, gesture.start, current, gesture.view);
+    } else if (event.pointerType === "touch" && !gesture.afterPinch && dragged) {
+      const across = Math.abs(dx) > Math.abs(dy);
+      const down = across ? 0 : Math.max(0, dy);
+      const progress = Math.min(1, down / 240);
+      image.style.transform = `translate3d(${across ? dx * 0.5 : 0}px, ${down}px, 0) scale(${1 - 0.12 * progress})`;
+      box.style.setProperty("--shade", String(0.9 - progress * 0.65));
+    }
+  });
+
+  function finishPointer(event) {
+    if (!pointers.delete(event.pointerId)) return;
+    if (pointers.size) {
+      // Rebase on the remaining finger, allowing a pan but never a swipe.
+      gesture = { view, start: pointers.values().next().value, afterPinch: true };
+      return;
+    }
+    const { start, time, afterPinch } = gesture;
+    gesture = null;
+    if (afterPinch || event.pointerType !== "touch") return;
+    const end = point(event);
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const elapsed = event.timeStamp - time;
+    const released = event.type === "pointerup";
+    if (released && !dragged && event.target === image && elapsed < 300) {
+      if (lastTap && event.timeStamp - lastTap.time < 320 &&
+          Math.hypot(end.x - lastTap.x, end.y - lastTap.y) < 28) {
+        transform(view.scale === 1 ? 2.5 : 1, end);
+        lastTap = null;
+      } else {
+        lastTap = { ...end, time: event.timeStamp };
+      }
+      return;
+    }
+    lastTap = null;
+    if (view.scale > 1) return;
+    const action = released && lightboxSwipe(dx, dy, elapsed);
+    if (action === "dismiss") return close();
+    if (action === "next" && index < images.length - 1) return show(index + 1);
+    if (action === "previous" && index > 0) return show(index - 1);
+    box.classList.add("is-springing");
+    transform(1);
+  }
+  stage.addEventListener("pointerup", finishPointer);
+  stage.addEventListener("pointercancel", finishPointer);
+  stage.addEventListener("lostpointercapture", finishPointer);
+  return { open, close, keydown };
+}
+
 /* ---------- Event Wiring ---------- */
 
 // Reuse the same controls and listeners when crossing the mobile breakpoint.
@@ -5609,6 +5983,7 @@ function arrangeToolbars(phone) {
 }
 
 function wireEvents() {
+  lightbox = setupLightbox();
   window.addEventListener("popstate", () => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
@@ -5619,8 +5994,15 @@ function wireEvents() {
       return;
     }
     if (!$("lightbox").hidden) {
-      $("lightbox").hidden = true;
-      $("lightbox-img").removeAttribute("src");
+      lightbox.close(true);
+      return;
+    }
+    const entry = history.state?.eddyLightbox;
+    if (entry) {
+      const article = $("reader-article");
+      const source = entry.inline == null ? article.querySelectorAll(ARTICLE_IMAGES)[entry.index]
+        : article.querySelectorAll("img.inline-image")[entry.inline];
+      if (source && entry.item === state.activeItemId) lightbox.open(source, true);
       return;
     }
     if (state.paletteOpen) {
@@ -5896,7 +6278,7 @@ function wireEvents() {
     }
   });
 
-  // Middle list bottom 3-icon filter switch (Starred | Unread | All)
+  // Middle list filter switch (Starred | Unread | Reading | All)
   $("list-filter-switch").addEventListener("click", (e) => {
     const seg = e.target.closest("[data-filter]");
     if (!seg) return;
@@ -5946,6 +6328,7 @@ function wireEvents() {
   $("btn-clear-search").addEventListener("click", () => {
     state.searchQuery = "";
     state.searchHits = null;
+    state.readHere.clear();
     renderSidebar();
     loadList(true).catch(handleError);
   });
@@ -6067,8 +6450,11 @@ function wireEvents() {
     openItem(row.dataset.tocItem);
   });
 
+  $("pdf-prev").addEventListener("click", () => displayPdfPage((state.reader.resume?.page ?? 0) - 1, true));
+  $("pdf-next").addEventListener("click", () => displayPdfPage((state.reader.resume?.page ?? 0) + 1, true));
   $("view-pdf").addEventListener("click", () => {
     if (state.pdfMode === "pdf") return;
+    flushProgress(true).catch(handleError);
     state.pdfMode = "pdf";
     persistReadingState();
     renderReader();
@@ -6213,7 +6599,7 @@ function wireEvents() {
   $("btn-read").addEventListener("click", () => {
     const item = state.reader?.item;
     if (!item) return;
-    markItemState(item.id, item.read ? "unread" : "read").catch(handleError);
+    markItemState(item.id, readingMarks(item)[0]).catch(handleError);
   });
   $("btn-delete-item").addEventListener("click", deleteActiveItem);
 
@@ -6317,18 +6703,9 @@ function wireEvents() {
     toast("Offline cache cleared.");
   });
 
-  $("dismiss-resume").addEventListener("click", () => {
-    state.remoteResume = null;
-    $("resume-banner").hidden = true;
-  });
-  $("back-local").addEventListener("click", () => {
-    if (!state.remoteResume?.previous || !state.reader) return;
-    state.thread = newThread();
-    state.reader.resume = state.remoteResume.previous;
-    state.remoteResume = null;
-    renderReader();
-    flushProgress(true).catch(handleError);
-  });
+  $("dismiss-resume").addEventListener("click", () => dismissResumeBanner());
+  $("back-local").addEventListener("click", backToLocalPosition);
+  $("more-back-local").addEventListener("click", backToLocalPosition);
 
   // Compact reader More actions sheet
   $("popover-backdrop").addEventListener("click", closePopovers);
@@ -6476,28 +6853,23 @@ function wireEvents() {
       return;
     }
 
-    const img = e.target.closest("img.reader-img");
-    if (img) {
-      $("lightbox-img").src = img.src;
-      $("lightbox-img").alt = img.alt || "";
-      $("lightbox").hidden = false;
-    }
-  });
-
-  $("lightbox").addEventListener("click", () => {
-    $("lightbox").hidden = true;
-    $("lightbox-img").removeAttribute("src");
+    const img = e.target.closest(ARTICLE_IMAGES);
+    if (img && !img.closest("a[href]")) lightbox.open(img);
   });
 
   // A resize, image decode or translation reflow can fire scroll events.
   // Unlock an unread article only on movement following user input.
-  const scrollIntent = () => {
-    if (state.progressLocked) state.scrollIntentUntil = performance.now() + 1000;
+  const scrollIntent = (event) => {
+    // Only a pointer on the scroller itself can be a scrollbar drag.
+    // A tap on an article image may be followed by an unrelated reflow.
+    if (event?.type === "pointerdown" && event.target !== event.currentTarget) return;
+    if (state.progressLocked || state.remoteResume) state.scrollIntentUntil = performance.now() + 1000;
   };
   for (const type of ["wheel", "touchmove", "pointerdown"]) {
     $("reader-scroll").addEventListener(type, scrollIntent, { passive: true });
   }
   document.addEventListener("keydown", e => {
+    if (hasModalOpen()) return;
     if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(e.key)) scrollIntent();
   });
 
@@ -6511,8 +6883,14 @@ function wireEvents() {
       // particular article was pinned to the bottom in the old viewport.
       state.readerAtEnd = e.target.scrollHeight - top - e.target.clientHeight < 1 ? state.reader?.item.id : null;
       if (Math.abs(top - state.lastReaderScrollTop) > 0.5) {
-        if (performance.now() < state.scrollIntentUntil) state.progressLocked = false;
-        state.restoredPoint = null;
+        const active = performance.now() < state.scrollIntentUntil;
+        if (active) {
+          state.progressLocked = false;
+          if (!$("resume-banner").hidden) dismissResumeBanner();
+        }
+        // Hiding the banner can increase the viewport and clamp scrollTop
+        // near the end. That reflow alone must not accept a remote position.
+        if (active || !state.remoteResume) state.restoredPoint = null;
         state.lastReaderScrollTop = top;
         state.lastScrollTopChangeAt = performance.now();
       }
@@ -6753,6 +7131,7 @@ function wireEvents() {
   // Keyboard shortcuts (matching macOS Eddy)
   document.addEventListener("keydown", (e) => {
     if ($("pair-view") && !$("pair-view").hidden) return;
+    if (!$("lightbox").hidden) return lightbox.keydown(e);
 
     if (!$("dialog-modal").hidden) {
       if (e.key === "Escape") {
@@ -6790,10 +7169,6 @@ function wireEvents() {
     if (e.key === "Escape") {
       if (!$("edge-indicator").hidden && state.cancelActiveGesture) {
         state.cancelActiveGesture();
-        return;
-      }
-      if (!$("lightbox").hidden) {
-        $("lightbox").hidden = true;
         return;
       }
       if (state.paletteOpen) {
@@ -6862,7 +7237,7 @@ function wireEvents() {
       });
     } else if (e.key === "m" && state.reader) {
       const it = state.reader.item;
-      markItemState(it.id, it.read ? "unread" : "read").catch(handleError);
+      markItemState(it.id, readingMarks(it)[0]).catch(handleError);
     } else if (e.key === "s" && state.reader) {
       const it = state.reader.item;
       markItemState(it.id, it.starred ? "unstar" : "star").catch(handleError);

@@ -21,10 +21,21 @@ struct MediaViewer: View {
     let entries: [GalleryEntryView]
     @Binding var current: String
     let media: GalleryMedia
+    let request: MediaRequest?
     let close: () -> Void
 
+    init(entries: [GalleryEntryView], current: Binding<String>, media: GalleryMedia,
+         request: MediaRequest? = nil, close: @escaping () -> Void) {
+        self.entries = entries
+        self._current = current
+        self.media = media
+        self.request = request
+        self.close = close
+        self._playback = State(initialValue: MediaPlayback(page: request?.initialPage ?? 0))
+    }
+
     @AppStorage("viewer.muted") private var muted = true
-    @State private var playback = MediaPlayback()
+    @State private var playback: MediaPlayback
     @State private var scroll = ViewerScroll()
     /// How far the items are dragged up (negative) or down.
     @State private var dragOffset: CGFloat = 0
@@ -45,16 +56,23 @@ struct MediaViewer: View {
     /// Room for the bar over the stage and, under an item with several
     /// pictures, the strip of them.
     fileprivate static func insets(pictures: Int) -> EdgeInsets {
-        EdgeInsets(top: 44, leading: 0, bottom: pictures > 1 ? 96 : 44, trailing: 0)
+        EdgeInsets(top: Theme.strip, leading: 0, bottom: pictures > 1 ? 96 : Theme.strip, trailing: 0)
     }
 
     private var index: Int { entries.firstIndex { $0.id == current } ?? 0 }
     private var entry: GalleryEntryView { entries[index] }
-    private var selectedVideo: MediaSetView? {
-        guard let request = model.mediaRequest, request.entry.id == current else { return nil }
-        return request.selectedVideo
+    private var items: [MediaItemView] { (request?.selection ?? media.set(for: entry))?.items ?? [] }
+    private var refererPage: String? { request?.refererPage ?? entry.item.url }
+    private var caption: String? {
+        guard let captions = request?.captions, captions.indices.contains(playback.page),
+              !captions[playback.page].isEmpty else { return nil }
+        return captions[playback.page]
     }
-    private var items: [MediaItemView] { (selectedVideo ?? media.set(for: entry))?.items ?? [] }
+    private var stageInsets: EdgeInsets {
+        var insets = Self.insets(pictures: items.count)
+        if caption != nil { insets.bottom += items.count > 1 ? 64 : 20 }
+        return insets
+    }
     private var currentItem: MediaItemView? { items.indices.contains(playback.page) ? items[playback.page] : nil }
     private var starred: Bool { model.item(entry.item.id)?.starred ?? entry.item.starred }
     private var scrubs: Bool { items.count <= 1 && currentItem?.kind == .video }
@@ -70,16 +88,16 @@ struct MediaViewer: View {
                 if let after = neighbor(1) { NeighborPreview(entry: entries[after], media: media).offset(y: dragOffset + stageHeight) }
                 // In an item with several pictures, the ones before and
                 // after wait to its sides the same way.
-                let insets = Self.insets(pictures: items.count)
+                let insets = stageInsets
                 if items.count > 1 {
                     if items.indices.contains(playback.page - 1) {
-                        PicturePreview(item: items[playback.page - 1], insets: insets).offset(x: pageOffset - stageWidth, y: dragOffset)
+                        PicturePreview(item: items[playback.page - 1], insets: insets, refererPage: refererPage).offset(x: pageOffset - stageWidth, y: dragOffset)
                     }
                     if items.indices.contains(playback.page + 1) {
-                        PicturePreview(item: items[playback.page + 1], insets: insets).offset(x: pageOffset + stageWidth, y: dragOffset)
+                        PicturePreview(item: items[playback.page + 1], insets: insets, refererPage: refererPage).offset(x: pageOffset + stageWidth, y: dragOffset)
                     }
                 }
-                MediaStage(entry: entry, media: media, playback: playback, muted: $muted, insets: insets, selectedVideo: selectedVideo)
+                MediaStage(entry: entry, media: media, playback: playback, muted: $muted, insets: insets, request: request)
                     .offset(x: pageOffset, y: dragOffset)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -91,18 +109,28 @@ struct MediaViewer: View {
         }
         .overlay(alignment: .top) { topBar }
         .overlay(alignment: .bottom) {
-            if items.count > 1 {
-                MediaStrip(items: items, page: Binding(get: { playback.page }, set: { page in
-                    guard items.indices.contains(page) else { return }
-                    cancelMotion()
-                    playback.page = page
-                }))
-                .background(.black.opacity(0.4))
+            VStack(spacing: 0) {
+                if let caption {
+                    Text(caption).font(Theme.body).foregroundStyle(.white)
+                        .multilineTextAlignment(.center).lineLimit(3)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: Theme.Radius.panel))
+                        .padding(.horizontal, 36).padding(.bottom, 6)
+                        .help(caption)
+                }
+                if items.count > 1 {
+                    MediaStrip(items: items, page: Binding(get: { playback.page }, set: { page in
+                        guard items.indices.contains(page) else { return }
+                        cancelMotion()
+                        playback.page = page
+                    }), refererPage: refererPage)
+                    .background(.black.opacity(0.4))
+                }
             }
         }
-        .overlay(alignment: .trailing) { itemButtons }
+        .overlay(alignment: .trailing) { if entries.count > 1 { itemButtons } }
         .overlay(alignment: .leading) { if items.count > 1, items.indices.contains(playback.page - 1) { MediaPageButton(by: -1, turn: turn) } }
-        .overlay(alignment: .trailing) { if items.count > 1, items.indices.contains(playback.page + 1) { MediaPageButton(by: 1, turn: turn).padding(.trailing, 52) } }
+        .overlay(alignment: .trailing) { if items.count > 1, items.indices.contains(playback.page + 1) { MediaPageButton(by: 1, turn: turn).padding(.trailing, entries.count > 1 ? 52 : 0) } }
         .background(WindowReader { scroll.window = $0 })
         .environment(\.colorScheme, .dark)
         .focusable()
@@ -110,6 +138,7 @@ struct MediaViewer: View {
         .focused($focused)
         .onAppear {
             focused = true
+            configureScroll()
             scroll.start()
         }
         .onDisappear {
@@ -128,7 +157,10 @@ struct MediaViewer: View {
             if press.characters.lowercased() == "m" { muted.toggle() } else { toggleStar() }
             return .handled
         }
-        .onChange(of: scrubs, initial: true) { configureScroll() }
+        .onChange(of: playback.scale) {
+            if playback.scale > 1, dragOffset != 0 || pageOffset != 0 { cancelMotion() }
+        }
+        .onChange(of: scrubs) { configureScroll() }
         .onChange(of: entries.map(\.id)) { configureScroll() }
         // What the scroll does is worked out from the item showing: told
         // again when that changes, or a swipe would still start from the
@@ -136,6 +168,7 @@ struct MediaViewer: View {
         .onChange(of: current) {
             cancelMotion()
             playback.page = 0
+            playback.zoom(to: 1)
             configureScroll()
         }
         .onChange(of: items.count) {
@@ -163,8 +196,9 @@ struct MediaViewer: View {
                 }
             }
             Spacer()
-            if items.count > 1 {
-                Text("\(playback.page + 1) / \(items.count)").monospacedDigit().foregroundStyle(.secondary)
+            if currentItem?.kind == .image { zoomControls }
+            if items.count > 1 || request?.isArticleAlbum == true {
+                Text("\(playback.page + 1) / \(items.count)").monospacedDigit().foregroundStyle(Theme.text2).fixedSize()
             }
             if currentItem?.kind == .video {
                 Button { muted.toggle() } label: { Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill") }
@@ -187,6 +221,27 @@ struct MediaViewer: View {
         .frame(height: Theme.strip)
         .background(WindowTitleBar())
         .background(.black.opacity(0.4))
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 4) {
+            Button { playback.zoom(to: playback.scale / 1.25) } label: {
+                Image(systemName: "minus").frame(width: 24, height: 28)
+            }
+            .disabled(playback.scale <= 1)
+            .help("Zoom out (−)")
+            Button { playback.zoom(to: 1) } label: {
+                Text("\(Int((playback.scale * 100).rounded()))%").monospacedDigit().frame(width: 46)
+            }
+            .help("Fit to window (0)")
+            Button { playback.zoom(to: playback.scale * 1.25) } label: {
+                Image(systemName: "plus").frame(width: 24, height: 28)
+            }
+            .disabled(playback.scale >= 6)
+            .help("Zoom in (+)")
+        }
+        .fixedSize()
+        .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.control))
     }
 
     /// Previous and next item, one above the other.
@@ -337,7 +392,41 @@ struct MediaViewer: View {
         return .handled
     }
 
+    /// The reader can reclaim AppKit focus behind the overlay. Handle viewer
+    /// keys in its window before they reach the text view or the list.
+    private func viewerKey(_ event: NSEvent) -> Bool {
+        guard !model.overlayVisible, event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
+        if event.keyCode == 53 { close(); return true }
+        guard currentItem?.kind == .image else { return false }
+        switch event.specialKey {
+        case .leftArrow: _ = sideways(-1)
+        case .rightArrow: _ = sideways(1)
+        default:
+            switch event.characters {
+            case "+", "=": playback.zoom(to: playback.scale * 1.25)
+            case "-": playback.zoom(to: playback.scale / 1.25)
+            case "0": playback.zoom(to: 1)
+            default: return false
+            }
+        }
+        return true
+    }
+
     private func configureScroll() {
+        scroll.onKey = viewerKey
+        scroll.onZoom = { event in
+            guard currentItem?.kind == .image else { return false }
+            let wheel = !event.hasPreciseScrollingDeltas || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+            let dy = event.scrollingDeltaY
+            if event.modifierFlags.contains(.control) || (wheel && abs(dy) >= abs(event.scrollingDeltaX)) {
+                if event.momentumPhase.isEmpty, dy != 0 {
+                    let delta = event.hasPreciseScrollingDeltas ? dy * 0.01 : dy * 0.15
+                    playback.zoom(to: playback.scale * exp(min(0.4, max(-0.4, delta))))
+                }
+                return true
+            }
+            return playback.scale > 1
+        }
         scroll.onVertical = { slide($0) }
         scroll.onDrag = { drag($0) }
         scroll.onRelease = { release($0, speed: $1) }
@@ -363,7 +452,15 @@ struct MediaViewer: View {
 @Observable
 @MainActor
 final class MediaPlayback {
-    var page = 0
+    var page: Int {
+        didSet { if page != oldValue { scale = 1 } }
+    }
+    private(set) var scale: CGFloat = 1
+
+    init(page: Int = 0) { self.page = page }
+
+    func zoom(to value: CGFloat) { scale = min(6, max(1, value)) }
+
     var playing = true
     var seek = SeekRequest()
     var resolving = false
@@ -386,8 +483,8 @@ struct MediaStage: View {
     /// Room left for the controls laid over the stage.
     var insets = EdgeInsets()
 
-    var selectedVideo: MediaSetView?
-    private var mediaSet: MediaSetView? { selectedVideo ?? media.set(for: entry) }
+    var request: MediaRequest?
+    private var mediaSet: MediaSetView? { request?.selection ?? media.set(for: entry) }
     private var items: [MediaItemView] { mediaSet?.items ?? [] }
     private var current: MediaItemView? { items.indices.contains(playback.page) ? items[playback.page] : nil }
 
@@ -395,7 +492,8 @@ struct MediaStage: View {
         @Bindable var playback = playback
         Group {
             if let current {
-                MediaItemPlayer(item: current, muted: $muted, playing: $playback.playing, seek: playback.seek)
+                MediaItemPlayer(item: current, muted: $muted, playing: $playback.playing, seek: playback.seek,
+                                playback: playback, refererPage: request?.refererPage ?? entry.item.url)
                     .id("\(entry.id)#\(playback.page)")
                     .padding(insets)
             } else if playback.resolving || mediaSet == nil {
@@ -417,11 +515,11 @@ struct MediaStage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: entry.id) {
+            guard request?.selection == nil else { return }
             playback.page = 0
             playback.playing = true
-            model.markOpened(entry.item.id)
             playback.resolving = false
-            guard selectedVideo == nil, entry.media == nil || mediaSet?.status == .failed else { return }
+            guard entry.media == nil || mediaSet?.status == .failed else { return }
             playback.resolving = true
             await media.resolve(entry.item.id)
             guard !Task.isCancelled else { return }
@@ -452,13 +550,14 @@ struct MediaStage: View {
 struct MediaStrip: View {
     let items: [MediaItemView]
     @Binding var page: Int
+    var refererPage: String?
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                LazyHStack(spacing: 6) {
                     ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                        StripThumbnail(item: item, selected: i == page)
+                        StripThumbnail(item: item, selected: i == page, refererPage: refererPage)
                             .id(i)
                             .onTapGesture { page = i }
                             .accessibilityAddTraits(.isButton)
@@ -469,7 +568,7 @@ struct MediaStrip: View {
                 .padding(.vertical, 10)
                 .frame(minWidth: 0)
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity).frame(height: 84)
             .onChange(of: page, initial: true) { _, now in
                 guard items.indices.contains(now) else { return }
                 withAnimation(.easeInOut(duration: 0.15)) { proxy.scrollTo(now, anchor: .center) }
@@ -513,6 +612,8 @@ struct SeekRequest: Equatable {
 @MainActor
 final class ViewerScroll {
     weak var window: NSWindow?
+    var onKey: ((NSEvent) -> Bool)?
+    var onZoom: ((NSEvent) -> Bool)?
     var onDrag: (CGFloat) -> Void = { _ in }
     /// Distance travelled and the speed at the end, in points per second.
     var onRelease: (CGFloat, CGFloat) -> Void = { _, _ in }
@@ -549,32 +650,53 @@ final class ViewerScroll {
 
     func start() {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                return self.handle(event)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+            let handled = MainActor.assumeIsolated {
+                guard let self, let window = self.window, event.window === window else { return false }
+                if event.type == .keyDown { return self.onKey?(event) == true }
+                if self.onZoom?(event) == true {
+                    self.axis = nil
+                    self.dragging = nil
+                    self.travelled = .zero
+                    self.recent.removeAll()
+                } else {
+                    self.handle(event)
+                }
+                return true
             }
+            return handled ? nil : event
         }
     }
 
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        onKey = nil
+        onZoom = nil
+        // The callbacks close over the viewer, which owns this tracker.
+        onDrag = { _ in }
+        onRelease = { _, _ in }
+        onMomentum = { _ in }
+        onVertical = { _ in }
+        onSideways = { _ in }
+        onPictureDrag = { _ in }
+        onPictureRelease = { _, _ in }
+        onPictureMomentum = { _ in }
+        onScrub = nil
     }
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
-        guard let window, event.window === window else { return event }
+    private func handle(_ event: NSEvent) {
         if !event.momentumPhase.isEmpty {
             if event.momentumPhase.contains(.began), let was = axis {
                 // The release has been reported; one momentum per gesture.
                 axis = nil
                 if was == .vertical { onMomentum(travelled.height) } else { onPictureMomentum(travelled.width) }
             }
-            return nil
+            return
         }
         guard event.hasPreciseScrollingDeltas else {
             wheel(event)
-            return nil
+            return
         }
         if event.phase.contains(.began) {
             // A new gesture before the last was let go of (its end was
@@ -617,7 +739,6 @@ final class ViewerScroll {
         case nil:
             break
         }
-        return nil
     }
 
     /// Reports the release of a drag with its speed: the distance
@@ -706,6 +827,7 @@ private struct PicturePreview: View {
     @Environment(AppModel.self) private var model
     let item: MediaItemView
     let insets: EdgeInsets
+    let refererPage: String?
     @State private var image: NSImage?
 
     var body: some View {
@@ -713,7 +835,7 @@ private struct PicturePreview: View {
             .padding(insets)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task(id: item.src) {
-                if let src = item.preview { image = await model.image(src) }
+                if let src = item.preview { image = await model.image(src, page: refererPage) }
             }
     }
 }
@@ -736,6 +858,7 @@ private struct StripThumbnail: View {
     @Environment(AppModel.self) private var model
     let item: MediaItemView
     let selected: Bool
+    let refererPage: String?
     @State private var image: NSImage?
 
     var body: some View {
@@ -751,7 +874,7 @@ private struct StripThumbnail: View {
             }
             .opacity(selected ? 1 : 0.6)
             .task(id: item.src) {
-                if let src = item.preview { image = await model.image(src) }
+                if let src = item.preview { image = await model.image(src, page: refererPage, maxPixelSize: 160) }
             }
     }
 }
@@ -768,13 +891,15 @@ struct MediaItemPlayer: View {
     @Binding var muted: Bool
     @Binding var playing: Bool
     var seek = SeekRequest()
+    let playback: MediaPlayback
+    let refererPage: String?
     /// The video has a frame to show.
     @State private var videoReady = false
 
     var body: some View {
         switch item.kind {
         case .image:
-            ZoomableImage(src: item.src, animated: item.isGIF)
+            ZoomableImage(src: item.src, refererPage: refererPage, playback: playback)
         case .video:
             if let url = URL(string: item.src) {
                 VideoPlayerView(url: url, muted: muted, playing: playing, seek: seek) { videoReady = true }
@@ -801,55 +926,85 @@ struct MediaItemPlayer: View {
 struct ZoomableImage: View {
     @Environment(AppModel.self) private var model
     let src: String
-    var animated = false
-    @State private var image: NSImage?
-    @State private var scale: CGFloat = 1
-    @State private var settled: CGFloat = 1
+    let refererPage: String?
+    let playback: MediaPlayback
+    @State private var loaded: (image: NSImage, animated: Bool)?
+    @State private var failed = false
+    @State private var pinchStart: CGFloat?
     @State private var offset: CGSize = .zero
-    @State private var dragged: CGSize = .zero
+    @State private var dragStart: CGSize?
 
     var body: some View {
-        // Decoded already (the item waited beside the one before it): it
-        // shows in the first frame. A GIF shows still until its frames are.
-        let shown = image ?? model.cachedImage(src, animated: animated) ?? model.cachedImage(src)
-        return Group {
-            if let shown {
-                picture(shown)
-                    .scaleEffect(scale)
-                    .offset(offset)
-                    .gesture(MagnifyGesture()
-                        .onChanged { scale = max(1, settled * $0.magnification) }
-                        .onEnded { _ in
-                            settled = scale
-                            if scale == 1 { offset = .zero; dragged = .zero }
-                        })
-                    .simultaneousGesture(DragGesture()
-                        .onChanged { value in
-                            guard scale > 1 else { return }
-                            offset = CGSize(width: dragged.width + value.translation.width, height: dragged.height + value.translation.height)
-                        }
-                        .onEnded { _ in dragged = offset })
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            scale = scale > 1 ? 1 : 2.5
-                            settled = scale
-                            if scale == 1 { offset = .zero; dragged = .zero }
-                        }
-                    }
-            } else {
-                ProgressView().controlSize(.large)
+        GeometryReader { geometry in
+            ZStack {
+                if let image = loaded?.image ?? model.cachedImage(src) {
+                    picture(image, in: geometry.size)
+                } else if failed {
+                    Label("Image unavailable", systemImage: "photo")
+                } else {
+                    ProgressView().controlSize(.large)
+                }
             }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
         }
-        .task(id: src) { image = animated ? await model.animatedImage(src) : await model.image(src) }
+        .task(id: src) {
+            let result = await model.animatedImage(src, page: refererPage)
+            guard !Task.isCancelled else { return }
+            loaded = result
+            failed = result == nil
+        }
     }
 
-    @ViewBuilder
-    private func picture(_ image: NSImage) -> some View {
-        if animated {
-            AnimatedImageView(image: image)
-                .aspectRatio(image.size.width / max(image.size.height, 1), contentMode: .fit)
-        } else {
-            Image(nsImage: image).resizable().scaledToFit()
+    /// Pan only as far as the edge of the scaled, aspect-fitted image.
+    static func limits(image: CGSize, viewport: CGSize, scale: CGFloat) -> CGSize {
+        guard image.width > 0, image.height > 0, scale > 1 else { return .zero }
+        let fit = min(viewport.width / image.width, viewport.height / image.height) * scale
+        return CGSize(width: max(0, (image.width * fit - viewport.width) / 2),
+                      height: max(0, (image.height * fit - viewport.height) / 2))
+    }
+
+    private func picture(_ image: NSImage, in viewport: CGSize) -> some View {
+        let limit = Self.limits(image: image.size, viewport: viewport, scale: playback.scale)
+        func clamped(_ point: CGSize) -> CGSize {
+            CGSize(width: min(limit.width, max(-limit.width, point.width)),
+                   height: min(limit.height, max(-limit.height, point.height)))
+        }
+        return ZStack {
+            Color.clear
+            if loaded?.animated == true {
+                AnimatedImageView(image: image)
+                    .allowsHitTesting(false)
+                    .aspectRatio(image.size.width / max(image.size.height, 1), contentMode: .fit)
+            } else {
+                Image(nsImage: image).resizable().scaledToFit()
+            }
+        }
+        .scaleEffect(playback.scale)
+        .offset(clamped(offset))
+        .frame(width: viewport.width, height: viewport.height)
+        .contentShape(Rectangle())
+        .onChange(of: limit) { offset = clamped(offset) }
+        .gesture(MagnifyGesture()
+            .onChanged { value in
+                let start = pinchStart ?? playback.scale
+                pinchStart = start
+                playback.zoom(to: start * value.magnification)
+            }
+            .onEnded { _ in pinchStart = nil })
+        .simultaneousGesture(DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                guard playback.scale > 1 else { return }
+                let start = dragStart ?? offset
+                dragStart = start
+                offset = clamped(CGSize(width: start.width + value.translation.width,
+                                        height: start.height + value.translation.height))
+            }
+            .onEnded { _ in dragStart = nil })
+        .onTapGesture(count: 2) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                playback.zoom(to: playback.scale > 1 ? 1 : 2.5)
+            }
         }
     }
 }

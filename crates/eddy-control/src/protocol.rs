@@ -33,7 +33,10 @@ pub enum Request {
     #[serde(rename = "items.list")]
     ItemsList {
         scope: Scope,
+        #[serde(default, alias = "unread_only")]
         unread: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading_state: Option<eddy_model::ReadingState>,
         limit: u32,
         offset: u32,
     },
@@ -212,6 +215,7 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mark {
+    /// Compatibility no-op. Only actual progress changes reading state.
     Opened,
     Read,
     Unread,

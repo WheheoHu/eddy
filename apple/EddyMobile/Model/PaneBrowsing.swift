@@ -171,12 +171,12 @@ struct PaneBrowsing {
         }
     }
 
-    func volumes(_ volumes: [MobileVolume], in scope: PaneScope) -> [MobileVolume] {
+    func volumes(_ volumes: [MobileVolume], in scope: PaneScope, keep: Set<String> = []) -> [MobileVolume] {
         let matches = volumes.filter { volume in
             switch scope {
             case .all: true
             case .reading:
-                volume.inProgress && (readingScope == .all || (readingScope == .subscriptions) == (volume.source != nil))
+                (volume.inProgress || keep.contains(volume.id)) && (readingScope == .all || (readingScope == .subscriptions) == (volume.source != nil))
             case .saved: volume.entry != nil
             case .books, .pdfs, .web, .media: volume.entry?.kind.scope == scope
             case .subscriptions: volume.source != nil
@@ -218,11 +218,11 @@ struct MobileReading {
     func boundary(next: Bool) -> String {
         if isBook { return next ? "Last chapter" : "First chapter" }
         if next && hasMore { return volumeID == nil ? "Load more in the list" : "More articles in Feeds" }
-        if volumeID != nil && item.kind != .feed { return next ? "End of article" : "Start of article" }
+        if contents.count <= 1 && volumeID != nil && item.kind != .feed { return next ? "End of article" : "Start of article" }
         return next ? "End of list" : "Start of list"
     }
 
-    static func open(_ volume: MobileVolume, current: String?, engine: EddyEngine) throws -> Self? {
+    static func open(_ volume: MobileVolume, in shelf: [MobileVolume] = [], current: String?, engine: EddyEngine) throws -> Self? {
         let items: [ItemView]
         var hasMore = false
         if let source = volume.source {
@@ -234,12 +234,18 @@ struct MobileReading {
             items = try engine.items(query: ItemQueryView(filter: .series(id: series), unreadOnly: false,
                                                          keep: [], limit: volume.entry?.chapters ?? 2000, offset: 0))
         } else {
-            items = try engine.item(id: volume.id).map { [$0] } ?? []
+            // Single entries share a reading sequence, but the tap always wins
+            // over the last item remembered from a different volume.
+            var ids = shelf.filter { $0.source == nil && $0.entry?.seriesId == nil }.map(\.id)
+            if !ids.contains(volume.id) { ids.append(volume.id) }
+            items = try ids.compactMap { try engine.item(id: $0) }
+            guard let item = items.first(where: { $0.id == volume.id }) else { return nil }
+            return MobileReading(item: item, contents: items, volumeID: volume.id)
         }
         let selected = items.first { $0.id == current }
         let resume = items.first { $0.id == volume.entry?.resumeItemId }
-        let started = items.first { $0.progress > 0.02 && !$0.finished }
-        let choice = selected ?? resume ?? started ?? items.first { !$0.read } ?? items.first
+        let started = items.first { $0.readingState == .reading }
+        let choice = selected ?? resume ?? started ?? items.first { $0.readingState == .unread } ?? items.first
         guard let item = choice else { return nil }
         return MobileReading(item: item, contents: items, volumeID: volume.id, hasMore: hasMore)
     }

@@ -161,7 +161,7 @@ final class ColumnDock {
 extension View {
     /// Measures the window into a dock.
     func docks(_ dock: ColumnDock, model: AppModel) -> some View {
-        onGeometryChange(for: PaneTier.self) { PaneTier.at($0.size.width, from: dock.tier) } action: { dock.fit($0, model: model) }
+        onGeometryChange(for: PaneTier.self) { [tier = dock.tier] in PaneTier.at($0.size.width, from: tier) } action: { dock.fit($0, model: model) }
     }
 }
 

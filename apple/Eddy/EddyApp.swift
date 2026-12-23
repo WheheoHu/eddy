@@ -35,17 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func comeForward() {
         inBackground = false
-        NSApp.activate()
-        if !NSApp.isActive { forceForward() }
         NSApp.windows.first { $0.canBecomeKey }?.makeKeyAndOrderFront(nil)
-    }
-
-    /// The pre-Sonoma way, which the system still honors for an app the
-    /// user just launched. (A deprecated function may call deprecated API
-    /// without a warning.)
-    @available(macOS, deprecated: 14.0)
-    private static func forceForward() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 }
 
@@ -82,6 +73,7 @@ struct EddyApp: App {
                 Button("Save Page…") { model.savingURL = true }.keyboardShortcut("l", modifiers: .command)
                 Button("Add Feed…") { model.addingFeed = AddFeedRequest() }
                 Button("Convert Video to Book…") { model.requestVideoConvert() }.keyboardShortcut("L", modifiers: [.command, .shift])
+                Button("Video2Book Jobs…") { model.showingVideoHistory = true }
                 Button("Import EPUB, PDF, or Video…") { model.importing = true }.keyboardShortcut("o", modifiers: .command)
                 Divider()
                 Button("Export as PDF…") { model.exportCurrentItem(.pdf) }
@@ -131,7 +123,7 @@ struct EddyApp: App {
                 // The media viewer's item while it is up, else the one open
                 // in the reader.
                 let target = (model.viewedItemID ?? (mode == .gallery ? nil : model.currentItemID)).flatMap { model.item($0) }
-                Button(target?.isDone == true ? "Mark as Unread" : "Mark as Read") { if let target { model.toggleRead(target) } }
+                Button(target?.isDone == true ? "Mark as Unread" : "Mark as Read") { if let target { model.toggleRead(target.id) } }
                     .keyboardShortcut("u", modifiers: [.command, .shift])
                     .disabled(target == nil)
                 Button("Mark All as Read…") { if let list = model.currentList { model.requestMarkAllRead(list) } }
@@ -212,7 +204,7 @@ struct RootView: View {
         .onOpenURL { link in Task { await model.open(link) } }
         .overlay {
             if let request = model.mediaRequest {
-                MediaViewer(entries: [request.entry], current: .constant(request.entry.id), media: model.media) {
+                MediaViewer(entries: [request.entry], current: .constant(request.entry.id), media: model.media, request: request) {
                     model.mediaRequest = nil
                 }
                 .id(request.id)
@@ -255,6 +247,16 @@ struct RootView: View {
         .sheet(isPresented: $model.savingURL) { SavePageSheet() }
         .sheet(item: $model.addingFeed) { request in AddFeedSheet(request: request) }
         .sheet(item: $model.translationRuleSource) { feed in SubscriptionTranslationRules(feed: feed) }
+        .sheet(isPresented: $model.showingVideoHistory) {
+            VStack(spacing: 0) {
+                VideoJobsPopover()
+                Button("Done") { model.showingVideoHistory = false }
+                    .buttonStyle(KeyButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                    .padding()
+            }
+            .background(Theme.page)
+        }
         .sheet(item: $model.pendingVideoConvert) { req in
             VideoConvertSheet(request: req)
         }

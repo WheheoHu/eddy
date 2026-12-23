@@ -22,6 +22,9 @@ final class ReaderFormula: NSTextAttachment {
     }()
     private let key: NSArray
     private let render: @MainActor () -> Rendered
+    // Layout can revisit distant paragraphs after a bitmap has been evicted.
+    // Keep the metrics so that only a draw needs to rasterize it again.
+    private var measuredBounds: CGRect?
     let markdown: String
 
     @MainActor
@@ -54,7 +57,12 @@ final class ReaderFormula: NSTextAttachment {
     }
 
     override var bounds: CGRect {
-        get { rendered?.bounds ?? .zero }
+        get {
+            if let measuredBounds { return measuredBounds }
+            guard let box = rendered?.bounds else { return .zero }
+            measuredBounds = box
+            return box
+        }
         set { super.bounds = newValue }
     }
 
@@ -124,14 +132,21 @@ final class ReaderTable: NSTextAttachment {
     let cells: [Cell]
     let gridSize: CGSize
     let background: UIColor
-    let load: @MainActor (String) async -> UIImage?
+    let border: UIColor
+    let firstImage: Int
+    let openImage: ((Int) -> Void)?
+    let load: @MainActor (String, CGFloat) async -> UIImage?
     static let imageHeight: CGFloat = 112
 
     @MainActor
-    init(rows: [TableRowView], style: MobileTextStyle, load: @escaping @MainActor (String) async -> UIImage?) {
+    init(rows: [TableRowView], style: MobileTextStyle, firstImage: Int, openImage: ((Int) -> Void)?,
+         load: @escaping @MainActor (String, CGFloat) async -> UIImage?) {
         self.rows = rows
         self.load = load
+        self.firstImage = firstImage
+        self.openImage = openImage
         background = style.palette.codeBackground
+        border = style.palette.muted.withAlphaComponent(0.32)
         let size = style.typography.size * 0.87
         let column = max(116, size * 9)
         var heights = Array(repeating: ceil(size + 18), count: rows.count)
@@ -189,22 +204,25 @@ final class ReaderTable: NSTextAttachment {
     @MainActor func makeView() -> UIView { TableScrollView(table: self) }
 }
 
-private final class TableScrollView: UIScrollView {
+final class TableScrollView: UIScrollView {
     private var tasks: [Task<Void, Never>] = []
+    private let openImage: ((Int) -> Void)?
     deinit { tasks.forEach { $0.cancel() } }
     required init?(coder: NSCoder) { nil }
 
     init(table: ReaderTable) {
+        openImage = table.openImage
         super.init(frame: .zero)
         let scroll = self
         scroll.contentSize = table.gridSize
         scroll.showsVerticalScrollIndicator = false
         scroll.isDirectionalLockEnabled = true
+        var index = table.firstImage
         for cell in table.cells {
             let box = UIView(frame: cell.frame)
             if cell.header { box.backgroundColor = table.background }
             box.layer.borderWidth = 0.5
-            box.layer.borderColor = Theme.uiText3.withAlphaComponent(0.32).cgColor
+            box.layer.borderColor = table.border.cgColor
             scroll.addSubview(box)
             let title = UILabel(frame: box.bounds.insetBy(dx: 10, dy: 7))
             title.frame.size.height -= CGFloat(cell.images.count) * ReaderTable.imageHeight
@@ -217,13 +235,23 @@ private final class TableScrollView: UIScrollView {
                 photo.contentMode = .scaleAspectFit
                 photo.isAccessibilityElement = true
                 photo.accessibilityLabel = picture.alt
+                photo.isUserInteractionEnabled = true
+                photo.accessibilityTraits.insert(.button)
+                photo.tag = index
+                index += 1
+                photo.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(open(_:))))
                 box.addSubview(photo)
                 y += ReaderTable.imageHeight
+                let width = max(photo.bounds.width, photo.bounds.height)
                 tasks.append(Task { @MainActor [weak photo] in
-                    let image = await table.load(picture.src)
+                    let image = await table.load(picture.src, width)
                     if !Task.isCancelled { photo?.image = image ?? UIImage(systemName: "photo") }
                 })
             }
         }
+    }
+
+    @objc private func open(_ tap: UITapGestureRecognizer) {
+        if let index = tap.view?.tag { openImage?(index) }
     }
 }

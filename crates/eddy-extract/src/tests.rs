@@ -41,6 +41,53 @@ fn readability_extracts_article_and_keeps_math() {
 }
 
 #[test]
+fn readability_preserves_inline_image_hints_before_stripping_classes_and_styles() {
+    let page = article_page().replace(
+        "</article>",
+        r#"<p>小众软件<img src="https://s.w.org/images/core/emoji/15.0.3/svg/1f602.svg"
+            alt="😂" class="wp-smiley" style="height: 1em; max-height: 1em;" />推荐</p>
+        <p><img src="/a.png" class="icon emoji" alt="laugh"></p>
+        <p>Try<img src="/b.png" style="max-height: 1em !important">here.</p>
+        <p>Click<img src="/c.png" style="height: 16px">to continue.</p>
+        <p><img src="/photo.jpg" alt="图1" width="800"></p>
+        </article>"#,
+    );
+    let url = "https://www.appinn.com/post/";
+    let out = extract(&page, url, None).unwrap();
+    let html = Html::parse_fragment(&out.content_html);
+    let marked: Vec<_> = html
+        .select(&Selector::parse(r#"img[data-eddy-inline="1"]"#).unwrap())
+        .map(|img| img.attr("src").unwrap())
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            "https://s.w.org/images/core/emoji/15.0.3/svg/1f602.svg",
+            "https://www.appinn.com/a.png",
+            "https://www.appinn.com/b.png",
+        ]
+    );
+    let d = html_to_document(
+        &out.content_html,
+        &ConvertOptions {
+            base_url: Some(url),
+            title: out.title.as_deref(),
+        },
+    );
+    let blocks: Vec<_> = d
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            eddy_model::BlockKind::Image { src, .. } => Some(src.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks, ["https://www.appinn.com/photo.jpg"]);
+    assert!(d.plain_text().contains("小众软件[😂]推荐"));
+    assert!(d.plain_text().contains("[laugh]"));
+}
+
+#[test]
 fn readability_keeps_lazy_figures_with_extensionless_urls() {
     let page = article_page().replace(
         "</article>",
@@ -421,6 +468,20 @@ fn latexml_arxiv_articles_keep_figures_tables_and_mathml() {
     assert!(out.content_html.contains("2611.25265v2/fig/a.png"));
     assert!(out.content_html.contains("ltx_guessed_headers"));
     assert!(out.content_html.contains("<math"));
+}
+
+#[test]
+fn nga_keeps_smiley_classes_and_icon_sizes_when_rewriting_images() {
+    let page = r#"<table class="postbox"><tr class="postrow">
+        <td class="c2"><p class="postcontent">Reply<img class="emoticon" src="/laugh.png" alt="laugh"><img width="24" src="/icon.png" alt="ok"><img src="/photo.jpg" width="800" alt="👍"></p></td>
+    </tr></table>"#;
+    let out = extract(page, "https://bbs.nga.cn/read.php?tid=1", None).unwrap();
+    let d = html_to_document(&out.content_html, &ConvertOptions::default());
+    assert_eq!(d.blocks[0].plain_text(), "Reply[laugh][ok]");
+    assert!(
+        matches!(&d.blocks[1].kind, eddy_model::BlockKind::Image { src, .. }
+        if src == "https://bbs.nga.cn/photo.jpg")
+    );
 }
 
 #[test]

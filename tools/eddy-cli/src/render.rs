@@ -156,6 +156,7 @@ pub fn text(request: &Request, value: Value) -> Result<String, ControlError> {
         Request::ProgressGet { .. } | Request::ProgressSet { .. } => {
             let at: ProgressDto = read(value)?;
             out.push(format!("progress {:.0}%", at.progress * 100.0));
+            out.push(format!("reading_state {}", at.reading_state.as_str()));
             out.push(format!("finished {}", at.finished));
             if let Some(block) = &at.block {
                 out.push(format!("block {block} offset {}", at.offset.unwrap_or(0)));
@@ -335,7 +336,11 @@ fn day(ms: i64) -> String {
 
 fn marks(item: &ItemDto) -> String {
     [
-        if item.read { '-' } else { 'u' },
+        match item.reading_state {
+            eddy_model::ReadingState::Unread => 'u',
+            eddy_model::ReadingState::Reading => 'r',
+            eddy_model::ReadingState::Read => '-',
+        },
         if item.starred { '*' } else { '-' },
         if item.finished { 'f' } else { '-' },
     ]
@@ -385,7 +390,7 @@ fn item_card(item: &ItemDto) -> Vec<String> {
         "state",
         Some(format!(
             "{}{}{}",
-            if item.read { "read" } else { "unread" },
+            item.reading_state.as_str(),
             if item.starred { ", starred" } else { "" },
             if item.finished { ", finished" } else { "" }
         )),
@@ -502,7 +507,7 @@ mod tests {
             "id": "i1", "kind": "feed", "format": "article", "title": "On Tides",
             "url": null, "author": null, "feed_id": "f1", "feed": "Sea Blog",
             "series_id": null, "chapter_index": null,
-            "published_at": 0, "added_at": 0, "read": false, "starred": true,
+            "published_at": 0, "added_at": 0, "reading_state": "unread", "read": false, "starred": true,
             "finished": false, "progress": 0.0, "last_read_at": null, "text_len": 10,
             "lang": null, "excerpt": null
         });
@@ -511,6 +516,7 @@ mod tests {
             &Request::ItemsList {
                 scope: Default::default(),
                 unread: false,
+                reading_state: None,
                 limit: 50,
                 offset: 0,
             },

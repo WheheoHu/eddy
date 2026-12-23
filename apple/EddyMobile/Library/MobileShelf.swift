@@ -94,7 +94,7 @@ struct MobileShelf: View {
         HStack(spacing: 4) {
             Text(volume.extent)
             Spacer(minLength: 0)
-            if volume.progress > 0 && volume.progress < 1 {
+            if volume.inProgress {
                 Circle().stroke(Theme.track, lineWidth: 2)
                     .overlay {
                         Circle().trim(from: 0, to: volume.progress)
@@ -103,6 +103,9 @@ struct MobileShelf: View {
                     }
                     .frame(width: 10, height: 10)
                     .padding(.trailing, 2)
+            }
+            if volume.entry != nil && volume.readingState == .read {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
             }
             Text(volume.status)
                 .foregroundStyle(volume.source != nil && volume.unread > 0 ? Theme.accent : Theme.text2)
