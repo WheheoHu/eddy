@@ -301,7 +301,12 @@ enum ReaderAppearance: String, CaseIterable {
         }
     }
 
-    var palette: ReaderPalette { self == .comfort ? .comfort : .standard }
+    var palette: ReaderPalette { palette(for: .light) }
+
+    func palette(for appScheme: ColorScheme) -> ReaderPalette {
+        guard self == .comfort else { return .standard }
+        return appScheme == .dark ? .comfortDark : .comfort
+    }
 }
 
 /// Shared by TextKit, the paper behind the page, and both Settings previews.
@@ -326,6 +331,14 @@ struct ReaderPalette: Equatable {
         accent: Theme.uiColor(0x44614C), codeBackground: Theme.uiColor(0xE5E6CB),
         keyword: Theme.uiColor(0x6B446A), literal: Theme.uiColor(0x804627),
         highlight: Theme.uiColor(0xEADDAA)
+    )
+
+    static let comfortDark = Self(
+        page: Theme.uiColor(0xC8C9AE), ink: Theme.uiColor(0x3D221B),
+        secondary: Theme.uiColor(0x52382F), muted: Theme.uiColor(0x5C463A),
+        accent: Theme.uiColor(0x2E4A36), codeBackground: Theme.uiColor(0xBEBFA4),
+        keyword: Theme.uiColor(0x522E52), literal: Theme.uiColor(0x693418),
+        highlight: Theme.uiColor(0xC7BA7E)
     )
 }
 

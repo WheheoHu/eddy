@@ -34,15 +34,22 @@ struct ReaderTypographyPreferences: DynamicProperty {
 
 struct TypographySettings: View {
     private var preferences = ReaderTypographyPreferences()
+    @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
+    @Environment(\.colorScheme) private var inheritedScheme
+    @State private var systemScheme: ColorScheme?
 
     var body: some View {
-        TypographyPanel(style: preferences.style, apply: preferences.apply)
+        // A sheet opened from Comfort inherits light traits even in a dark app.
+        TypographyPanel(style: preferences.style, apply: preferences.apply,
+                        appScheme: appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+            .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
     }
 }
 
 struct TypographyPanel: View {
     @State var style: ReaderTypography
     let apply: (ReaderTypography) -> Void
+    let appScheme: ColorScheme
     @State private var dragging = false
     @State private var license = false
     @AppStorage("reader.appearance") private var appearance = ReaderAppearance.auto
@@ -54,7 +61,7 @@ struct TypographyPanel: View {
             let wide = geo.size.width >= 600 && geo.size.height < 450
             let layout = wide ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 12))
             layout {
-                TypographySample(style: style, appearance: appearance)
+                TypographySample(style: style, appearance: appearance, appScheme: appScheme)
                     .frame(width: wide ? geo.size.width * 0.42 : nil,
                            height: wide ? nil : min(geo.size.height * 0.35, geo.size.width > 480 ? 146 : 176))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -176,6 +183,7 @@ struct TypographyPanel: View {
 struct TypographySample: UIViewRepresentable {
     let style: ReaderTypography
     let appearance: ReaderAppearance
+    let appScheme: ColorScheme
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: true)
@@ -189,15 +197,16 @@ struct TypographySample: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let scheme = appearance.scheme ?? context.environment.colorScheme
+        let scheme = appearance.scheme ?? appScheme
+        let palette = appearance.palette(for: appScheme)
         view.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
-        view.backgroundColor = appearance.palette.page
+        view.backgroundColor = palette.page
         let sample = NSMutableAttributedString(string: """
         清晨6点，Bluebird号缓缓驶出港湾。
         The sea was calm. 我在航海日志的第12页画下了远处的灯塔。
         """, attributes: [
             .font: style.font(size: style.size), .kern: style.tracking,
-            .paragraphStyle: style.paragraph(), .foregroundColor: appearance.palette.ink
+            .paragraphStyle: style.paragraph(), .foregroundColor: palette.ink
         ])
         style.typeset(sample)
         view.attributedText = sample

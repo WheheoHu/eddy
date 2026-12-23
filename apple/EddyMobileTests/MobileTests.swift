@@ -1,5 +1,6 @@
 import CoreText
 import EddyKit
+import ImageIO
 import SwiftUI
 import UIKit
 import XCTest
@@ -32,7 +33,9 @@ final class MobileTests: XCTestCase {
         override func image(url: String, page: String?) async throws -> ImageData {
             await MainActor.run {
                 let rect = CGRect(x: 0, y: 0, width: 32, height: 48)
-                let png = UIGraphicsImageRenderer(bounds: rect).pngData { context in
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let png = UIGraphicsImageRenderer(bounds: rect, format: format).pngData { context in
                     UIColor.green.setFill()
                     context.fill(rect)
                 }
@@ -41,14 +44,141 @@ final class MobileTests: XCTestCase {
         }
     }
 
+    private final class DelayedImages: EddyEngine, @unchecked Sendable {
+        @MainActor var response: ImageData?
+        @MainActor var requests: [String] = []
+        @MainActor var active = 0
+        @MainActor var peak = 0
+
+        override func image(url: String, page: String?) async throws -> ImageData {
+            try await load(url: url, page: page)
+        }
+
+        @MainActor private func load(url: String, page: String?) async throws -> ImageData {
+            requests.append("\(url):\(page ?? "")")
+            active += 1
+            peak = max(peak, active)
+            defer { active -= 1 }
+            try await Task.sleep(for: .milliseconds(30))
+            return try XCTUnwrap(response)
+        }
+    }
+
+    @MainActor
+    func testMobileImagesBoundWorkAndShareFetchAcrossCancellation() async throws {
+        let engine = DelayedImages(noHandle: .init())
+        engine.response = try await PictureEngine(noHandle: .init()).image(url: "sample", page: nil)
+        let cache = MobileImageCache()
+        let loads = ["a", "a", "b", "c", "d", "e", "f"].map { url in
+            Task { await cache.picture(engine: engine, url: url, page: "article", pixels: 24) }
+        }
+        for _ in 0..<100 where engine.active < 3 { try await Task.sleep(for: .milliseconds(1)) }
+        loads[0].cancel()
+        loads[6].cancel()
+        var results: [MobileImageCache.Picture?] = []
+        for load in loads { results.append(await load.value) }
+        XCTAssertNil(results[0])
+        XCTAssertNil(results[6])
+        XCTAssertEqual(results.compactMap { $0 }.count, 5)
+        XCTAssertEqual(engine.peak, 3)
+        XCTAssertEqual(engine.requests.sorted(), ["a:article", "b:article", "c:article", "d:article", "e:article"])
+        let cached = await cache.picture(engine: engine, url: "a", page: "article", pixels: 24)
+        XCTAssertTrue(cached === results[1])
+        XCTAssertEqual(cached?.image.size, CGSize(width: 16, height: 24))
+        XCTAssertEqual(cached?.naturalSize, CGSize(width: 32, height: 48))
+        XCTAssertEqual(engine.requests.count, 5)
+    }
+
+    @MainActor
+    func testOnlyFullscreenImageDecodesGIFWithVariableFrameDelays() async throws {
+        let bytes = NSMutableData()
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "com.compuserve.gif" as CFString, 2, nil))
+        let rect = CGRect(x: 0, y: 0, width: 10, height: 10)
+        for (color, delay) in [(UIColor.red, 0.08), (.blue, 0.23)] {
+            let frame = UIGraphicsImageRenderer(bounds: rect).image { context in
+                color.setFill()
+                context.fill(rect)
+            }
+            let properties = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]]
+            CGImageDestinationAddImage(writer, try XCTUnwrap(frame.cgImage), properties as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let engine = DelayedImages(noHandle: .init())
+        engine.response = ImageData(bytes: bytes as Data, mime: "image/gif")
+        let cache = MobileImageCache()
+        let still = await cache.picture(engine: engine, url: "gif", page: "story", pixels: 48)
+        XCTAssertNotNil(still?.image)
+        XCTAssertNil(still?.animation)
+        let full = await cache.picture(engine: engine, url: "gif", page: "story", pixels: 48, animate: true)
+        let frames = try XCTUnwrap(full?.animation)
+        let second = await frames.next(after: 0)
+        let first = await frames.next(after: 1)
+        XCTAssertEqual(second?.index, 1)
+        XCTAssertEqual(second?.delay ?? 0, 0.08, accuracy: 0.001)
+        XCTAssertEqual(first?.index, 0)
+        XCTAssertEqual(first?.delay ?? 0, 0.23, accuracy: 0.001)
+        XCTAssertEqual(engine.requests, ["gif:story", "gif:story"])
+    }
+
     @MainActor
     func testReaderDrawsPictureWithoutDeclaredDimensions() async throws {
+        try await checkReaderDrawsPicture(declared: false)
+    }
+
+    @MainActor
+    func testReaderDrawsKnownSizePictureWithoutEditingTextStorage() async throws {
+        try await checkReaderDrawsPicture(declared: true)
+    }
+
+    @MainActor
+    func testSimultaneousImageCorrectionsUseOneEditingTransaction() async throws {
+        let engine = DelayedImages(noHandle: .init())
+        engine.response = try await PictureEngine(noHandle: .init()).image(url: "icon", page: nil)
+        let blocks = (0..<24).map { index in
+            BlockView(id: "image\(index)", quoteDepth: 0, commentDepth: 0,
+                      kind: .image(src: "icon", alt: "", width: nil, height: nil, caption: []))
+        }
+        let doc = DocumentView(contentHash: "icons", origin: .feed, format: .article, sourceUrl: nil, blocks: blocks, pages: [])
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        let article = MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: nil,
+                                           illustrations: MobileImageCache()).build(doc)
+        let view = UITextView(usingTextLayoutManager: true)
+        view.frame = CGRect(x: 0, y: 0, width: 360, height: 600)
+        view.attributedText = article.text
+        let manager = try XCTUnwrap(view.textLayoutManager)
+        manager.ensureLayout(for: manager.documentRange)
+        let edit = expectation(description: "Batch image bounds changes")
+        let observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                               object: view.textStorage, queue: .main) { _ in edit.fulfill() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        // Drive all drawing callbacks together, including offscreen fragments.
+        var pictures: [ReaderIllustration] = []
+        for block in article.blocks {
+            let index = block.range.location
+            let picture = try XCTUnwrap(article.text.attribute(.attachment, at: index, effectiveRange: nil) as? ReaderIllustration)
+            let location = try XCTUnwrap(manager.location(manager.documentRange.location, offsetBy: index))
+            _ = picture.image(for: .zero, attributes: [:], location: location, textContainer: view.textContainer)
+            pictures.append(picture)
+        }
+        await fulfillment(of: [edit], timeout: 2)
+        XCTAssertEqual(engine.requests.count, 1)
+        XCTAssertTrue(pictures.allSatisfy { $0.ratio == 1.5 })
+    }
+
+    @MainActor
+    private func checkReaderDrawsPicture(declared: Bool) async throws {
         let attachment = ReaderIllustration(engine: PictureEngine(noHandle: .init()), cache: MobileImageCache(),
-                                            source: "https://example.invalid/sample.png", page: nil, label: "Sample")
+                                            source: "https://example.invalid/sample.png", page: nil, label: "Sample",
+                                            width: declared ? 32 : nil, height: declared ? 48 : nil)
         let view = UITextView(usingTextLayoutManager: true)
         view.isEditable = false
         view.frame = CGRect(x: 0, y: 0, width: 160, height: 320)
         view.attributedText = NSAttributedString(attachment: attachment)
+        let observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                               object: view.textStorage, queue: .main) { _ in
+            if declared { XCTFail("An unchanged image size must only invalidate rendering") }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
 
         // Probe a pixel in the text view. Reserved space alone does not mean
         // that UIKit has asked the attachment to draw its bitmap.
@@ -57,7 +187,7 @@ final class MobileTests: XCTestCase {
             let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
                                                   bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
                                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-            context.translateBy(x: -80, y: -60)
+            context.translateBy(x: -20, y: -30)
             view.layer.render(in: context)
             let pixel = try XCTUnwrap(context.data?.assumingMemoryBound(to: UInt8.self))
             return pixel[0] < 40 && pixel[1] > 200 && pixel[2] < 40
@@ -69,7 +199,140 @@ final class MobileTests: XCTestCase {
         }
         XCTAssertTrue(try renderedGreen())
         XCTAssertEqual(attachment.ratio, 1.5, accuracy: 0.01)
-        XCTAssertGreaterThan(view.contentSize.height, 200)
+        XCTAssertLessThan(view.contentSize.height, 80)
+        XCTAssertGreaterThanOrEqual(view.contentSize.height, 48)
+    }
+
+    @MainActor
+    func testReaderCapsBlockImagesAtNaturalDimensions() throws {
+        let view = UITextView(usingTextLayoutManager: true)
+        let location = try XCTUnwrap(view.textLayoutManager?.documentRange.location)
+        func size(_ width: UInt32, _ height: UInt32) -> CGSize {
+            let attachment = ReaderIllustration(engine: PictureEngine(noHandle: .init()), cache: MobileImageCache(),
+                                                source: "image", page: nil, label: "", width: width, height: height)
+            return attachment.attachmentBounds(for: [:], location: location, textContainer: view.textContainer,
+                                               proposedLineFragment: CGRect(x: 0, y: 0, width: 360, height: 1024),
+                                               position: .zero).size
+        }
+        XCTAssertEqual(size(72, 72), CGSize(width: 72, height: 72))
+        XCTAssertEqual(size(36, 36), CGSize(width: 36, height: 36))
+        XCTAssertEqual(size(1200, 800), CGSize(width: 360, height: 240))
+    }
+
+    @MainActor
+    func testArticleGalleryIncludesTablePhotosInOrderAndSkipsSmiliesAndPosters() throws {
+        let smile = RunView(text: ":)", style: 0, link: nil, math: false, image: "emoji")
+        let caption = RunView(text: "Coast", style: 0, link: nil, math: false, image: nil)
+        let rows = ["a", "b"].map { name in
+            let photo = TableImageView(src: "same-url", alt: name, width: nil, height: nil)
+            return TableRowView(cells: [TableCellView(header: false, colspan: 1, rowspan: 1, runs: [], images: [photo])])
+        }
+        let blocks = [
+            BlockView(id: "p", quoteDepth: 0, commentDepth: 0, kind: .paragraph(runs: [smile])),
+            BlockView(id: "first", quoteDepth: 0, commentDepth: 0,
+                      kind: .image(src: "a", alt: "Sea", width: 72, height: 72, caption: [caption])),
+            BlockView(id: "t", quoteDepth: 0, commentDepth: 0, kind: .table(rows: rows)),
+            BlockView(id: "movie", quoteDepth: 0, commentDepth: 0,
+                      kind: .media(media: .video, src: "movie", poster: "poster", title: nil)),
+            BlockView(id: "last", quoteDepth: 0, commentDepth: 0,
+                      kind: .image(src: "b", alt: "Sky", width: nil, height: nil, caption: []))
+        ]
+        let doc = DocumentView(contentHash: "f", origin: .feed, format: .article, sourceUrl: nil, blocks: blocks, pages: [])
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        let article = MobileArticleBuilder(engine: PictureEngine(noHandle: .init()), item: readerItem, style: style,
+                                           translation: nil, illustrations: MobileImageCache()).build(doc)
+        XCTAssertTrue(article.hasTables)
+        XCTAssertEqual(article.images.map(\.src), ["a", "same-url", "same-url", "b"])
+        XCTAssertEqual(article.images.map(\.alt), ["Sea", "a", "b", "Sky"])
+        XCTAssertEqual(article.images.map(\.caption), ["Coast", nil, nil, nil])
+        XCTAssertEqual(Set(article.images.map(\.id)).count, 4)
+        let attachments = article.blocks.map { article.text.attribute(.attachment, at: $0.range.location, effectiveRange: nil) }
+        XCTAssertEqual(attachments.map { ($0 as? ReaderIllustration)?.imageIndex }, [nil, 0, nil, nil, 3])
+        XCTAssertEqual((attachments[2] as? ReaderTable)?.firstImage, 1)
+    }
+
+    @MainActor
+    func testArticleTapUsesCenteredImageBoundsAndPageURL() throws {
+        final class Tap: UITapGestureRecognizer {
+            var point = CGPoint.zero
+            override func location(in view: UIView?) -> CGPoint { view == nil ? .zero : point }
+        }
+        let engine = PictureEngine(noHandle: .init())
+        let doc = DocumentView(contentHash: "image", origin: .feed, format: .article, sourceUrl: nil, blocks: [
+            BlockView(id: "photo", quoteDepth: 0, commentDepth: 0,
+                      kind: .image(src: "image", alt: "", width: 32, height: 48, caption: []))
+        ], pages: [])
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        let article = MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: nil,
+                                           illustrations: MobileImageCache()).build(doc)
+        XCTAssertFalse(article.hasTables)
+        let session = ReadingSession(engine: engine, item: readerItem, changed: {})
+        let inset = UIEdgeInsets(top: 100, left: 20, bottom: 50, right: 20)
+        var gallery: ArticleImageGallery?
+        var chromeTaps = 0
+        let owner = ArticleTextView(session: session, item: readerItem, document: doc, style: style, target: nil,
+                                    visible: true, trackpad: false, width: 360, insets: inset, previous: nil, next: nil,
+                                    navigate: { _ in }, onTap: { chromeTaps += 1 }, onScroll: { _ in },
+                                    onPositioned: { _ in }, onOpenImage: { gallery = $0 })
+        let coordinator = owner.makeCoordinator()
+        let view = ArticleTextView.ReaderTextView(usingTextLayoutManager: true)
+        coordinator.article = article
+        coordinator.textView = view
+        view.frame = CGRect(x: 0, y: 0, width: 360, height: 600)
+        view.isEditable = false
+        view.textContainerInset = inset
+        view.attributedText = article.text
+        view.layoutIfNeeded()
+        let manager = try XCTUnwrap(view.textLayoutManager)
+        manager.ensureLayout(for: manager.documentRange)
+        let location = try XCTUnwrap(manager.location(manager.documentRange.location, offsetBy: article.blocks[0].range.location))
+        let fragment = try XCTUnwrap(manager.textLayoutFragment(for: location))
+        let tap = Tap()
+        tap.point = CGPoint(x: 180, y: fragment.layoutFragmentFrame.midY + inset.top)
+        coordinator.tap(tap)
+        XCTAssertEqual(gallery?.images, article.images)
+        XCTAssertEqual(gallery?.initialIndex, 0)
+        XCTAssertEqual(gallery?.pageURL, readerItem.url)
+        XCTAssertEqual(chromeTaps, 0)
+        tap.point.x = 60
+        coordinator.tap(tap)
+        XCTAssertEqual(chromeTaps, 1)
+    }
+
+    @MainActor
+    func testArticleViewerStartsAtSelectedPhotoAndZooms() async throws {
+        let gallery = ArticleImageGallery(images: [
+            ArticleImageItem(id: "a", src: "a", alt: "Sea", caption: nil),
+            ArticleImageItem(id: "b", src: "b", alt: "Sky", caption: "A cloud")
+        ], initialIndex: 1, pageURL: readerItem.url)
+        let viewer = ArticleImageViewer(engine: PictureEngine(noHandle: .init()), gallery: gallery)
+        let host = UIHostingController(rootView: viewer)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func selectedPhoto(in view: UIView) -> UIImageView? {
+            if let photo = view as? UIImageView, photo.image != nil, photo.accessibilityLabel == "Sky",
+               window.bounds.contains(photo.convert(CGPoint(x: photo.bounds.midX, y: photo.bounds.midY), to: window)) {
+                return photo
+            }
+            for child in view.subviews {
+                if let photo = selectedPhoto(in: child) { return photo }
+            }
+            return nil
+        }
+        for _ in 0..<100 where selectedPhoto(in: host.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let image = try XCTUnwrap(selectedPhoto(in: host.view))
+        let scroll = try XCTUnwrap(image.superview as? UIScrollView)
+        XCTAssertEqual(scroll.minimumZoomScale, 1)
+        XCTAssertEqual(scroll.maximumZoomScale, 5)
+        XCTAssertEqual(image.frame.midX, scroll.bounds.midX, accuracy: 1)
+        XCTAssertEqual(image.frame.midY, scroll.bounds.midY, accuracy: 1)
+        let width = image.frame.width
+        XCTAssertGreaterThan(width, 0)
+        scroll.setZoomScale(2.5, animated: false)
+        XCTAssertEqual(image.frame.width, width * 2.5, accuracy: 1)
     }
 
     @MainActor
@@ -1463,6 +1726,7 @@ extension MobileTests {
                 window.isHidden = false
                 defer { window.isHidden = true }
                 let view = ArticleTextView.ReaderTextView(usingTextLayoutManager: true)
+                view.hasTables = article.hasTables
                 view.frame = CGRect(x: 0, y: 0, width: 215, height: 650)
                 view.isEditable = false
                 view.attributedText = article.text
@@ -1473,7 +1737,9 @@ extension MobileTests {
                 XCTAssertGreaterThan(grid.contentSize.width, grid.bounds.width)
                 let cell = try XCTUnwrap(grid.subviews.first { $0.subviews.contains { $0 is UILabel } })
                 XCTAssertEqual(cell.subviews.compactMap { ($0 as? UILabel)?.text }.first, "Frame\n画面")
-                XCTAssertTrue(cell.subviews.contains { $0 is UIImageView })
+                let photo = try XCTUnwrap(cell.subviews.compactMap { $0 as? UIImageView }.first)
+                XCTAssertTrue(photo.isUserInteractionEnabled)
+                XCTAssertTrue(photo.gestureRecognizers?.contains { $0 is UITapGestureRecognizer } == true)
             }
         }
     }
@@ -1638,6 +1904,9 @@ extension MobileTests {
         XCTAssertEqual(ReaderAppearance.auto.palette, .standard)
         XCTAssertEqual(ReaderAppearance.comfort.scheme, .light)
         XCTAssertEqual(ReaderAppearance.comfort.palette, .comfort)
+        XCTAssertEqual(ReaderAppearance.comfort.palette(for: .dark), .comfortDark)
+        XCTAssertEqual(ReaderAppearance.comfort.palette(for: .light), .comfort)
+        XCTAssertEqual(ReaderAppearance.auto.palette(for: .dark), .standard)
         XCTAssertNil(MobileAppearance(rawValue: ReaderAppearance.comfort.rawValue))
     }
 
@@ -1652,12 +1921,16 @@ extension MobileTests {
             XCTAssertEqual(a, 1)
             return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
         }
-        let palette = ReaderPalette.comfort
-        let paper = luminance(palette.page)
-        func contrast(_ ink: UIColor) -> CGFloat { (paper + 0.05) / (luminance(ink) + 0.05) }
-        XCTAssertGreaterThanOrEqual(contrast(palette.ink), 7)
-        XCTAssertGreaterThanOrEqual(contrast(palette.secondary), 4.5)
-        XCTAssertGreaterThanOrEqual(contrast(palette.accent), 4.5)
+        for palette in [ReaderPalette.comfort, .comfortDark] {
+            let paper = luminance(palette.page)
+            func contrast(_ ink: UIColor) -> CGFloat { (paper + 0.05) / (luminance(ink) + 0.05) }
+            XCTAssertGreaterThanOrEqual(contrast(palette.ink), 7)
+            XCTAssertGreaterThanOrEqual(contrast(palette.secondary), 4.5)
+            XCTAssertGreaterThanOrEqual(contrast(palette.accent), 4.5)
+            for color in [palette.muted, palette.codeBackground, palette.keyword, palette.literal, palette.highlight] {
+                XCTAssertEqual(color.cgColor.alpha, 1)
+            }
+        }
     }
 
     @MainActor
