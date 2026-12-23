@@ -115,8 +115,11 @@ async fn only_a_signed_in_session_gets_in() {
     assert!(csp.contains("style-src 'self'"));
     assert!(csp.contains("img-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("data:"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Eddy Server"));
+    assert!(html.contains(r#"<svg id="code-qr""#));
+    assert!(html.contains("Copy Pairing Link"));
     assert!(!html.contains(PASSWORD));
 
     // Embedded static assets load with strict types; unknown files 404.
@@ -388,6 +391,68 @@ async fn only_the_incompatible_device_is_blocked_and_admin_shows_each_protocol()
     assert_eq!(old["last_protocol"], 6);
     assert_eq!(old["protocol_status"], "compatible");
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_links_use_the_external_url_or_the_request_origin() {
+    for (configured, forwarded, expected, source) in [
+        (
+            Some("https://CUSTOM.example.com:443/"),
+            Some("proxy.example.com"),
+            "https://custom.example.com",
+            "configured",
+        ),
+        (
+            None,
+            Some("proxy.example.com:8443, internal"),
+            "https://proxy.example.com:8443",
+            "request",
+        ),
+        (None, None, "https://reader.example.com:8787", "request"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start_with_admin_url(dir.path(), PASSWORD, configured).await;
+        let browser = Browser::new(&server);
+        browser.sign_in().await;
+        let state = browser.state().await;
+        assert_eq!(
+            state["service"].get("server_url"),
+            Some(&json!(configured.map(|_| expected)))
+        );
+
+        let mut request = browser
+            .http
+            .post(format!("{}/admin/api/pairing-codes", server.url))
+            .header(ADMIN_HEADER, "1")
+            .header("host", "reader.example.com:8787")
+            .header("x-forwarded-proto", "https, http")
+            .json(&json!({ "minutes": 5 }));
+        if let Some(host) = forwarded {
+            request = request.header("x-forwarded-host", host);
+        }
+        let made: Value = request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = made["code"].as_str().unwrap();
+        assert_eq!(code.len(), 9);
+        assert_eq!(code.as_bytes()[4], b'-');
+        let left = made["expires_at"].as_i64().unwrap() - eddy_model::now_ms();
+        assert!((4 * 60_000..=5 * 60_000).contains(&left));
+        assert_eq!(made["server_url"], expected);
+        assert_eq!(made["server_url_source"], source);
+        let uri = eddy_server::pairing::pairing_uri(expected, code);
+        assert_eq!(made["pairing_uri"], uri);
+        let (size, path) = eddy_server::pairing::qr_svg_path(&uri).unwrap();
+        assert_eq!(made["qr_size"], size);
+        assert_eq!(made["qr_path"], path);
+        server.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -86,7 +86,21 @@ Each device needs a one-time pairing code (valid for 15 minutes by default), fro
 docker compose exec eddy-server eddy-server pairing-code
 ```
 
-Enter the server address and the pairing code in Eddy's settings. If the first device to connect is already using FreshRSS in standalone mode, the server is given the account, and the device's read state, stars, reading progress, saved pages, books and tags are uploaded and merged. Back up the device's data directory first (`scripts/backup-app-data.sh`).
+In **Devices → New Pairing Code** on `/admin` or in the terminal, check the displayed server address. Scan the QR code with your iPhone or iPad camera or in Eddy under **Settings → Servers & Libraries**. You can also copy the pairing link from the admin page, or enter the address and code manually. Keep the QR code, link and code private. Each grants access to the entire library. The CLI prints just the code on stdout and the QR code, address, link and expiry on stderr.
+
+For a reverse proxy, custom domain or published Docker port, set the URL devices can reach in `.env` and run `docker compose up -d`.
+
+```dotenv
+EDDY_SERVER_URL=https://eddy.example.com
+```
+
+Eddy uses `SERVER_URL` if `EDDY_SERVER_URL` is unset or blank. Use an HTTP or HTTPS origin with an optional port. Credentials, subpaths, queries and fragments prevent startup. This setting controls pairing links only. It does not expose the server or change its bind address.
+
+With both variables blank, `/admin` uses the request host and port, honoring the first `X-Forwarded-Host` and `X-Forwarded-Proto` values. Configure the proxy to overwrite those headers. When you open the page on localhost, Eddy keeps the port and tries `EDDY_PUBLISH_ADDRESS` or a detected LAN IP. The CLI tries the bind address, published IP, then a detected IP, using the bind port. If only loopback is available, another device cannot use the link.
+
+Docker may detect an internal IP and the CLI sees port 8080 inside the container. For the [LAN setup](#other-devices-on-the-local-network), use `EDDY_SERVER_URL=http://192.168.1.20:8787` with your host's actual LAN address, or open `/admin` at that address to generate the QR code.
+
+If the first device to connect is already using FreshRSS in standalone mode, the server is given the account, and the device's read state, stars, reading progress, saved pages, books and tags are uploaded and merged. Back up the device's data directory first (`scripts/backup-app-data.sh`).
 
 A device leaves on its own when it is disconnected or signed out in its settings (the log says `device <name> signed out`); revoke it here only when the device is gone or cannot reach the server.
 

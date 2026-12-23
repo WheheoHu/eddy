@@ -39,6 +39,7 @@ let pollTimer = null;
 let lastOk = 0;
 let codeExpires = 0;
 let codeTimer = null;
+let pairingLink = "";
 
 let activeView = "overview";
 let activeVideoTab = "jobs";
@@ -260,6 +261,7 @@ function renderSidebarAndOverview(s) {
     ["Content", bytes(s.service.content_bytes)],
     ["Search index", bytes(s.service.index_bytes)],
     ["Server ID", el("span", { class: "mono" }, s.service.server_id.slice(0, 8)), s.service.server_id],
+    ["Server URL", s.service.server_url || "Auto (IP / request host)", null, true],
   ]);
 }
 
@@ -844,14 +846,13 @@ function schedule() {
 
 function showLogin() {
   clearTimeout(pollTimer);
-  clearTimeout(codeTimer);
+  clearCode();
   state = null;
   accountPrefilledFor = null;
   lastConfigSnapshot = "";
   videoDraft = createDraft();
   $("app-shell").hidden = true;
   $("login-view").hidden = false;
-  $("code-box").hidden = true;
   $("password").focus();
 }
 
@@ -890,12 +891,54 @@ function jobAction(j, action, body) {
   act(() => api("POST", "video-jobs/" + encodeURIComponent(j.id) + "/" + action, body));
 }
 
+function clearCode() {
+  clearTimeout(codeTimer);
+  $("code-box").hidden = true;
+  $("code-qr").replaceChildren();
+  $("code").textContent = "";
+  $("code-copy").hidden = true;
+  $("code-copy").value = "";
+  pairingLink = "";
+}
+
+function showCode(made) {
+  clearCode();
+  const svg = $("code-qr");
+  svg.setAttribute("viewBox", `0 0 ${made.qr_size} ${made.qr_size}`);
+  const background = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  background.setAttribute("width", "100%");
+  background.setAttribute("height", "100%");
+  background.setAttribute("fill", "#ffffff");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("fill", "#111111");
+  path.setAttribute("d", made.qr_path);
+  svg.append(background, path);
+
+  $("code").textContent = made.code;
+  pairingLink = made.pairing_uri;
+  $("code-url").textContent = made.server_url;
+  $("code-source").textContent = {
+    configured: "Configured",
+    request: "Current host",
+    lan_ip: "Detected LAN IP",
+    loopback: "Local only",
+  }[made.server_url_source];
+  const local = made.server_url_source === "loopback";
+  $("code-box").classList.toggle("local-only", local);
+  $("code-help").textContent = local
+    ? "Other devices cannot connect to localhost or 127.0.0.1. Set EDDY_SERVER_URL or open /admin using the server’s LAN IP, then create a new code."
+    : "Scan with Eddy on iPhone or iPad (Settings → Servers & Libraries) or with your camera.";
+  codeExpires = made.expires_at + (lastOk - state.service.now);
+  $("code-box").hidden = false;
+  tickCode();
+}
+
 function tickCode() {
   clearTimeout(codeTimer);
   if ($("code-box").hidden) return;
   const left = Math.round((codeExpires - Date.now()) / 1000);
   if (left <= 0) {
-    $("code-box").hidden = true;
+    clearCode();
     return;
   }
   $("code-note").textContent = "Expires in " + span(left) + ".";
@@ -951,21 +994,38 @@ $("new-code").addEventListener("click", () =>
     const made = await api("POST", "pairing-codes", {
       minutes: Number($("code-minutes").value),
     });
-    $("code").textContent = made.code;
-    codeExpires = Date.now() + (made.expires_at - (state ? state.service.now : Date.now()));
-    $("code-box").hidden = false;
-    tickCode();
+    if (state) showCode(made);
   }),
 );
 
-$("copy-code").addEventListener("click", async () => {
+async function copyPairing(value, label) {
+  const field = $("code-copy");
+  field.hidden = true;
   try {
-    await navigator.clipboard.writeText($("code").textContent);
-    toast("Pairing code copied.");
+    await navigator.clipboard.writeText(value);
   } catch (_) {
-    toast("Could not copy. Select the code and copy it manually.");
+    // The Clipboard API is unavailable on plain HTTP LAN origins.
+    if (!pairingLink || (value !== pairingLink && value !== $("code").textContent)) return;
+    field.value = value;
+    field.hidden = false;
+    field.focus();
+    field.select();
+    let copied = false;
+    try {
+      copied = document.execCommand?.("copy");
+    } catch (_) {}
+    if (!copied) {
+      toast("Copy the selected text manually.");
+      return;
+    }
+    field.hidden = true;
+    field.value = "";
   }
-});
+  toast(label + " copied.");
+}
+
+$("copy-code").addEventListener("click", () => copyPairing($("code").textContent, "Pairing code"));
+$("copy-link").addEventListener("click", () => copyPairing(pairingLink, "Pairing link"));
 
 $("refresh").addEventListener("click", () => act(() => api("POST", "refresh")));
 

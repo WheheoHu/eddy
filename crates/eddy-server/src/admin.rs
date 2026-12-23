@@ -29,7 +29,7 @@ use eddy_sync::{AccountRequest, CreateVideoJobRequest, RemoteVideoJob, TestVideo
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiError, AppState, create_pairing_code, secrets};
+use crate::{ApiError, AppState, create_pairing_code, pairing, secrets};
 
 const PAGE: &str = include_str!("../assets/admin/index.html");
 const ASSET_CSS: &str = include_str!("../assets/admin/admin.css");
@@ -295,6 +295,7 @@ struct ServiceView {
     min_protocol: u32,
     doc_schema: u32,
     server_id: String,
+    server_url: Option<String>,
     started_at: i64,
     now: i64,
     healthy: bool,
@@ -393,6 +394,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
             min_protocol: eddy_sync::MIN_PROTOCOL,
             doc_schema: eddy_core::DOC_SCHEMA_VERSION,
             server_id: s.server_id.clone(),
+            server_url: s.server_url.clone(),
             started_at: s.started_at,
             now: now_ms(),
             healthy: s.engine.server_healthy(),
@@ -466,20 +468,35 @@ fn default_code_minutes() -> u64 {
 struct PairingCodeView {
     code: String,
     expires_at: i64,
+    server_url: String,
+    server_url_source: &'static str,
+    pairing_uri: String,
+    qr_size: u32,
+    qr_path: String,
 }
 
 async fn pairing_code(
     State(s): State<Arc<AppState>>,
     _a: Session,
+    headers: HeaderMap,
     Json(req): Json<PairingCodeRequest>,
 ) -> Result<Json<PairingCodeView>, ApiError> {
+    let server = pairing::resolve_for_request(s.server_url.as_deref(), &headers, s.bind_port);
     let minutes = req.minutes.clamp(1, MAX_CODE_MINUTES);
     let code = create_pairing_code(&s.store, Duration::from_secs(minutes * 60))
         .map_err(ApiError::internal)?;
+    let expires_at = now_ms() + (minutes * 60_000) as i64;
+    let pairing_uri = pairing::pairing_uri(&server.url, &code);
+    let (qr_size, qr_path) = pairing::qr_svg_path(&pairing_uri).map_err(ApiError::internal)?;
     tracing::info!("admin created a pairing code valid for {minutes} minutes");
     Ok(Json(PairingCodeView {
         code,
-        expires_at: now_ms() + (minutes * 60_000) as i64,
+        expires_at,
+        server_url: server.url,
+        server_url_source: server.source,
+        pairing_uri,
+        qr_size,
+        qr_path,
     }))
 }
 

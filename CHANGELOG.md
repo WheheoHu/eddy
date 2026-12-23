@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Pair a device by scanning a QR code from `/admin` or `eddy-server pairing-code`. Set `EDDY_SERVER_URL` (alias `SERVER_URL`) for a custom address, or let Eddy use the request host or a detected LAN IP.
 - Turn local translation and summaries on or off independently on each device. Turning a role off keeps its model, connection settings and API key available for later use.
 - The Web settings API supports editing shared automatic rules and server request limits, and reports today’s translation and summary usage.
 - Web reader: replaces the line-width slider with four Page Margin presets (`Compact`, `Standard`, `Wide`, `Extra Wide`), reorganizes Settings into `Reading` (including browser-local translation layout), `Server AI` (with direct 8-language pickers + `Other…`, embedded Translation/Summary/Tagging rules, and optional Daily Limit toggles), and `Offline & Device`.

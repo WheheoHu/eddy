@@ -479,16 +479,28 @@ seed_db() {
   trap - RETURN
 }
 
+load_server_env() {
+  local primary="${EDDY_SERVER_URL:-}" alias_url="${SERVER_URL:-}"
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+  # Keep shell overrides for each variable. Let eddy-server handle alias
+  # precedence and validation, and never persist a detected IP across runs.
+  if [[ "$primary" =~ [^[:space:]] ]]; then export EDDY_SERVER_URL="$primary"; fi
+  if [[ "$alias_url" =~ [^[:space:]] ]]; then export SERVER_URL="$alias_url"; fi
+  if [[ ! "${EDDY_SERVER_URL:-}${SERVER_URL:-}" =~ [^[:space:]] ]]; then
+    export EDDY_SERVER_URL="http://${LAN_HOST}:${SERVER_PORT}"
+  fi
+}
+
 serve_all() {
   ensure_env
   if [[ ! -f "$DATA_DIR/eddy.sqlite3" ]]; then
     seed_db
   fi
   cargo build --locked -q -p eddy-server --bin eddy-server --example seed_qa
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
+  load_server_env
 
   echo "Eddy QA server:  http://${LAN_HOST}:${SERVER_PORT} (local: http://127.0.0.1:${SERVER_PORT}, bind: ${EDDY_BIND})"
   echo "QA media server: ${MEDIA_BASE} (bind: ${MEDIA_BIND})"
@@ -522,6 +534,7 @@ case "$cmd" in
   pairing-code|devices|remove-device)
     ensure_env
     cargo build --locked -q -p eddy-server --bin eddy-server
+    if [[ "$cmd" == pairing-code ]]; then load_server_env; fi
     EDDY_DATA_DIR="$DATA_DIR" "$ROOT/target/debug/eddy-server" "$cmd" "$@"
     ;;
   *)
