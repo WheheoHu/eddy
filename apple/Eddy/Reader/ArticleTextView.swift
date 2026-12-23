@@ -29,6 +29,7 @@ struct ArticleTextView: NSViewRepresentable {
     let style: ReaderStyle
     let scrollTarget: ScrollTarget?
     let loadImage: (String, Int) async -> NSImage?
+    let reportsProgress: Bool
     /// The block at the top of the view, and whether the end of the text is
     /// on screen.
     let onPosition: (_ blockID: String, _ offset: Int, _ atEnd: Bool) -> Void
@@ -103,13 +104,17 @@ struct ArticleTextView: NSViewRepresentable {
         textView.onReflow = { [weak coordinator = context.coordinator] done in
             if done { coordinator?.reflowed() } else { coordinator?.willReflow() }
         }
-        textView.onPlaced = { [weak coordinator = context.coordinator] in coordinator?.settle() }
+        textView.onPlaced = { [weak coordinator = context.coordinator] in
+            coordinator?.settle()
+            coordinator?.publish(onlyAtEnd: true)
+        }
         return container
     }
 
     func updateNSView(_ container: GestureContainer, context: Context) {
         let c = context.coordinator
-        c.onPosition = onPosition
+        let startsReporting = reportsProgress && c.onPosition == nil
+        c.onPosition = reportsProgress ? onPosition : nil
         c.openPicture = openPicture
         c.loadImage = loadImage
         c.onBookLink = onBookLink
@@ -143,7 +148,8 @@ struct ArticleTextView: NSViewRepresentable {
             textView.maxWidth = style.maxWidth
             textView.updateInsets()
         }
-        if c.version != version {
+        let changedDocument = c.version != version
+        if changedDocument {
             // The item's first text: it arrives. Text rebuilt after (a
             // translation, a style, the full text) replaces it in place.
             if c.version == nil, arriving?.claim() == true { textView.arrive(from: arrival) }
@@ -158,6 +164,11 @@ struct ArticleTextView: NSViewRepresentable {
             } else {
                 c.scroll(to: target, animated: animated)
             }
+        }
+        // Text can also arrive after the view is in its window. Check for
+        // a one-screen article after layout without waiting for a scroll.
+        if reportsProgress, startsReporting || changedDocument, textView.window != nil {
+            DispatchQueue.main.async { [weak c] in c?.publish(onlyAtEnd: true) }
         }
     }
 
@@ -537,20 +548,24 @@ struct ArticleTextView: NSViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !Task.isCancelled else { return }
                 self.reportTask = nil
-                guard !self.anchorPending else { return }
-                // Where the app put the view is the position until the
-                // reader scrolls: the block it was asked to show, not the
-                // one whose last line is still in view above it, or every
-                // opening would save a place a paragraph further back.
-                let placed = self.anchor.flatMap { $0.toEnd ? nil : ($0.blockID, $0.offset) }
-                guard let position = placed ?? self.currentPosition() else { return }
-                let atEnd = self.atEnd
-                if onlyAtEnd, !atEnd { return }
-                if self.anchor == nil { self.lastTarget?.lastPosition = position }
-                if let last = self.lastReported, last.0 == position.0, last.1 == position.1, last.2 == atEnd { return }
-                self.lastReported = (position.0, position.1, atEnd)
-                self.onPosition?(position.0, position.1, atEnd)
+                self.publish(onlyAtEnd: onlyAtEnd)
             }
+        }
+
+        func publish(onlyAtEnd: Bool) {
+            guard let onPosition, !anchorPending, let scroll, let textView,
+                  textView.window != nil, !scroll.contentView.bounds.isEmpty, !textView.frame.isEmpty else { return }
+            let end = atEnd
+            if onlyAtEnd, !end { return }
+            // Until the user scrolls, retain the block the app placed on
+            // screen. At the top the article header has no block of its own.
+            let placed = anchor.flatMap { $0.toEnd ? nil : ($0.blockID, $0.offset) }
+            let first = article?.blocks.first.map { ($0.id, 0) }
+            guard let position = placed ?? currentPosition() ?? (end ? first : nil) else { return }
+            if anchor == nil { lastTarget?.lastPosition = position }
+            if let last = lastReported, last.0 == position.0, last.1 == position.1, last.2 == end { return }
+            lastReported = (position.0, position.1, end)
+            onPosition(position.0, position.1, end)
         }
 
         func scroll(to target: ScrollTarget, animated: Bool, report: Bool = true, settling: Bool = false) {

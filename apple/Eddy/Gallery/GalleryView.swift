@@ -258,7 +258,7 @@ struct GalleryView: View {
                 ContentStrip(dock: dock, beside: $showSidebar) {
                     Button { unreadOnly.toggle() } label: { Label("Unread Only", systemImage: "circle.inset.filled") }
                         .buttonStyle(FlatButtonStyle(on: unreadOnly))
-                        .help("Show only media you haven’t opened")
+                        .help("Show only unread media")
                 }
                 ColumnTitle(title: Text("Gallery"), note: loaded ? Text("^[\(items.count) Item](inflect: true)") : nil)
                 grid
@@ -295,6 +295,9 @@ struct GalleryView: View {
         .onDisappear { model.galleryScrolling = false }
         .onChange(of: scopeKey) { load(reset: true) }
         .onChange(of: unreadOnly) { load(reset: true) }
+        .onChange(of: model.unreadMark) { _, mark in
+            if let mark { scrolledPast.subtract(mark.items) }
+        }
         .onChange(of: model.revision) {
             if viewing == nil { load() } else { stale = true }
         }
@@ -531,10 +534,8 @@ struct GalleryView: View {
     private func tile(_ cell: JustifiedRow.Cell, pixels: Int) -> some View {
         let (entry, index) = (cell.entry, cell.index)
         let media = media
-        return GalleryTile(
-            entry: entry, media: media, pixels: pixels,
-            read: entry.item.read || scrolledPast.contains(entry.id)
-        )
+        let state: ReadingState = scrolledPast.contains(entry.id) ? .read : entry.item.readingState
+        return GalleryTile(entry: entry, media: media, pixels: pixels, state: state)
         // The item the keys are at, while they are with the grid.
         .overlay {
             Rectangle()
@@ -546,7 +547,7 @@ struct GalleryView: View {
             picked = entry.id
             viewing = entry.id
         }
-        .contextMenu { menu(for: entry.item) }
+        .contextMenu { menu(for: entry.item, state: state) }
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(Text(entry.item.title))
         .task(id: entry.id) {
@@ -558,13 +559,9 @@ struct GalleryView: View {
     }
 
     @ViewBuilder
-    private func menu(for item: ItemView) -> some View {
+    private func menu(for item: ItemView, state: ReadingState) -> some View {
         Button(item.starred ? "Unstar" : "Star") { model.setStarred(item, !item.starred) }
-        if item.read {
-            Button("Mark as Unread") { model.markUnread([item.id]) }
-        } else {
-            Button("Mark as Read") { model.markRead([item.id]) }
-        }
+        ItemReadActions(itemID: item.id, state: state)
         ArticleSubscriptionMenu(item: item)
         if let url = item.webURL {
             Button("Open in Browser") { NSWorkspace.shared.open(url) }
@@ -578,11 +575,13 @@ struct GalleryView: View {
     /// Scrolled up past the top of the grid: looked at, so read. There is
     /// no progress to keep for a picture.
     private func markScrolledPast(rows range: Range<Int>) {
+        var ids: [String] = []
         for row in rows[range.clamped(to: rows.indices)] {
-            for cell in row.cells where !cell.entry.item.read && scrolledPast.insert(cell.entry.id).inserted {
-                model.setRead(cell.entry.item, true)
+            for cell in row.cells where !cell.entry.item.isDone && !scrolledPast.contains(cell.entry.id) {
+                ids.append(cell.entry.id)
             }
         }
+        if model.markRead(ids, whileScrolling: true) { scrolledPast.formUnion(ids) }
     }
 
     /// Reloads the list, keeping as many items as are loaded unless `reset`.
@@ -595,6 +594,7 @@ struct GalleryView: View {
             var fresh = await model.galleryItems(scope, unreadOnly: unreadOnly, offset: 0, limit: count)
             guard token == generation else { return }
             exhausted = fresh.count < count
+            scrolledPast.subtract(fresh.lazy.filter { !$0.item.isDone }.map(\.id))
             if unreadOnly, !scrolledPast.isEmpty {
                 let known = Set(fresh.map(\.id))
                 fresh += entries.filter { scrolledPast.contains($0.id) && !known.contains($0.id) }
@@ -615,7 +615,7 @@ struct GalleryView: View {
             // Kept rows and posts resolved as no-media no longer occupy SQL results.
             let offset = entries.count { entry in
                 media.set(for: entry)?.status != .noMedia &&
-                    (!unreadOnly || (!entry.item.read && !scrolledPast.contains(entry.id)))
+                    (!unreadOnly || (entry.item.isUnread && !scrolledPast.contains(entry.id)))
             }
             let more = await model.galleryItems(scope, unreadOnly: unreadOnly, offset: offset, limit: Self.pageSize)
             loadingMore = false
@@ -638,7 +638,7 @@ struct GalleryTile: View {
     let media: GalleryMedia
     /// The most pixels to decode the thumbnail at, along its longer side.
     let pixels: Int
-    var read: Bool
+    let state: ReadingState
     @State private var image: NSImage?
 
     private var mediaSet: MediaSetView? { media.set(for: entry) }
@@ -665,8 +665,10 @@ struct GalleryTile: View {
             .contentShape(RoundedRectangle(cornerRadius: 6))
             .overlay(alignment: .bottomLeading) { MediaBadges(mediaSet: mediaSet).padding(6) }
             .overlay(alignment: .topTrailing) {
-                if !read {
+                if state == .unread {
                     Circle().fill(.tint).frame(width: 8, height: 8).padding(7).accessibilityLabel("Unread")
+                } else if state == .reading {
+                    ReadingIndicator(state: state, progress: entry.item.progress).padding(7)
                 }
             }
             .help(entry.item.title)
