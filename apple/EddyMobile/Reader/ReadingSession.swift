@@ -65,6 +65,8 @@ final class ReadingSession {
     var reflow = false
     var language = ReadingLanguage.original
     private(set) var paired = false
+    private(set) var localSummaryAvailable = false
+    private(set) var localTranslationAvailable = false
     private(set) var pendingTargetServer: Bool?
     var needsConfirmation: Bool { pendingTargetServer != nil }
     var preferred: ReadingLanguage {
@@ -438,14 +440,16 @@ final class ReadingSession {
             summaryCache = ai.map { .init(language: $0.summaryLanguage, paired: paired) }
             stopSummary()
             summaryFailure = nil
-            canGenerateSummary = paired || ai?.summaryProvider != nil && engine.hasAiRoleKey(role: .summary)
+            localSummaryAvailable = ai?.localSummaryEnabled == true && ai?.summaryProvider != nil && engine.hasAiRoleKey(role: .summary)
+            canGenerateSummary = paired || localSummaryAvailable
             summary = try? engine.cachedSummary(itemId: itemID)
         }
         guard role != .summary else { return }
         translationCache = ai.map { .init(language: $0.targetLanguage, glossary: $0.glossary, paired: paired) }
         stopTranslation(leaving: true)
         targetLanguage = ai?.targetLanguage ?? ""
-        canGenerateTranslation = paired || ai?.translationProvider != nil && engine.hasAiRoleKey(role: .translation)
+        localTranslationAvailable = ai?.localTranslationEnabled == true && ai?.translationProvider != nil && engine.hasAiRoleKey(role: .translation)
+        canGenerateTranslation = paired || localTranslationAvailable
         let cached = try? engine.cachedTranslation(itemId: itemID)
         // The latest complete translation can be in a previous target
         // language. Keep it readable when this device has no provider.

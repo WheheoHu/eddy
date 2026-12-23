@@ -29,7 +29,7 @@ use eddy_sync::{AccountRequest, CreateVideoJobRequest, RemoteVideoJob, TestVideo
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiError, AppState, create_pairing_code, secrets};
+use crate::{ApiError, AppState, create_pairing_code, pairing, secrets};
 
 const PAGE: &str = include_str!("../assets/admin/index.html");
 const ASSET_CSS: &str = include_str!("../assets/admin/admin.css");
@@ -164,7 +164,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/state", get(state))
         .route("/admin/api/pairing-codes", post(pairing_code))
-        .route("/admin/api/devices/{id}/web", post(mark_web))
         .route("/admin/api/devices/{id}", delete(revoke_device))
         .route("/admin/api/refresh", post(refresh))
         .route("/admin/api/account", post(set_account))
@@ -296,6 +295,7 @@ struct ServiceView {
     min_protocol: u32,
     doc_schema: u32,
     server_id: String,
+    server_url: Option<String>,
     started_at: i64,
     now: i64,
     healthy: bool,
@@ -312,6 +312,8 @@ struct ServiceView {
 #[derive(Serialize)]
 struct DeviceView {
     client_kind: String,
+    last_protocol: Option<u32>,
+    protocol_status: &'static str,
     id: String,
     name: String,
     created_at: i64,
@@ -392,6 +394,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
             min_protocol: eddy_sync::MIN_PROTOCOL,
             doc_schema: eddy_core::DOC_SCHEMA_VERSION,
             server_id: s.server_id.clone(),
+            server_url: s.server_url.clone(),
             started_at: s.started_at,
             now: now_ms(),
             healthy: s.engine.server_healthy(),
@@ -415,6 +418,12 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
                     .map_err(ApiError::internal)?;
                 Ok(DeviceView {
                     client_kind: d.client_kind,
+                    last_protocol: d.last_protocol,
+                    protocol_status: match d.last_protocol {
+                        Some(p) if p >= eddy_sync::MIN_PROTOCOL => "compatible",
+                        Some(_) => "upgrade_required",
+                        None => "unknown",
+                    },
                     behind,
                     synced_at: position.map(|p| p.at),
                     id: d.id,
@@ -459,41 +468,36 @@ fn default_code_minutes() -> u64 {
 struct PairingCodeView {
     code: String,
     expires_at: i64,
+    server_url: String,
+    server_url_source: &'static str,
+    pairing_uri: String,
+    qr_size: u32,
+    qr_path: String,
 }
 
 async fn pairing_code(
     State(s): State<Arc<AppState>>,
     _a: Session,
+    headers: HeaderMap,
     Json(req): Json<PairingCodeRequest>,
 ) -> Result<Json<PairingCodeView>, ApiError> {
+    let server = pairing::resolve_for_request(s.server_url.as_deref(), &headers, s.bind_port);
     let minutes = req.minutes.clamp(1, MAX_CODE_MINUTES);
     let code = create_pairing_code(&s.store, Duration::from_secs(minutes * 60))
         .map_err(ApiError::internal)?;
+    let expires_at = now_ms() + (minutes * 60_000) as i64;
+    let pairing_uri = pairing::pairing_uri(&server.url, &code);
+    let (qr_size, qr_path) = pairing::qr_svg_path(&pairing_uri).map_err(ApiError::internal)?;
     tracing::info!("admin created a pairing code valid for {minutes} minutes");
     Ok(Json(PairingCodeView {
         code,
-        expires_at: now_ms() + (minutes * 60_000) as i64,
+        expires_at,
+        server_url: server.url,
+        server_url_source: server.source,
+        pairing_uri,
+        qr_size,
+        qr_path,
     }))
-}
-
-async fn mark_web(
-    State(s): State<Arc<AppState>>,
-    _a: Session,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    if !s
-        .store
-        .devices()
-        .map_err(ApiError::internal)?
-        .iter()
-        .any(|d| d.id == id && d.client_kind == "pending")
-    {
-        return Err(not_found());
-    }
-    s.store
-        .confirm_device(&id, true)
-        .map_err(ApiError::internal)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke_device(

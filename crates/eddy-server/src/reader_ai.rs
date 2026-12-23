@@ -552,6 +552,7 @@ mod tests {
             data_dir: dir.path().into(),
             master_key: [7; 32],
             admin_password: None,
+            server_url: None,
         })
         .unwrap();
         let item = s
@@ -571,7 +572,7 @@ mod tests {
             ..Default::default()
         });
         settings.summary_provider = settings.translation_provider.clone();
-        settings.translation_daily_limit = 0;
+        settings.translation_daily_limit = Some(0);
         s.engine.set_ai_settings(settings).unwrap();
         s.engine
             .set_ai_role_key(AiRole::Translation, Some("test"))
@@ -787,7 +788,8 @@ mod tests {
                 max_concurrency: 1,
                 ..Default::default()
             });
-            settings.translation_daily_limit = limit;
+            settings.local_translation_enabled = true;
+            settings.translation_daily_limit = Some(limit);
             engine
                 .commit_ai_settings(settings, AiKeyAction::Set("test".into()), AiKeyAction::Keep)
                 .unwrap();

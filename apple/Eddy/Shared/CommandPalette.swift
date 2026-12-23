@@ -359,10 +359,24 @@ struct CommandPalette: View {
     }
 
     private var settingsItems: [PaletteItem] {
-        var items = SettingsTab.allCases.map { tab in
-            PaletteItem(id: "settings:\(tab.rawValue)", group: .settings, title: String(localized: "Settings: \(String(localized: String.LocalizationValue(tab.rawValue)))"), icon: tab.icon) {
+        var items = SettingsTab.allCases.filter { $0 != .shortcutsAbout }.map { tab in
+            PaletteItem(
+                id: "settings:\(tab.rawValue)", group: .settings,
+                title: String(localized: "Settings: \(String(localized: String.LocalizationValue(tab.rawValue)))"),
+                subtitle: tab == .capture ? String(localized: "Settings: Saving") : nil, icon: tab.icon
+            ) {
                 model.showSettings(tab)
             }
+        }
+        for page in SettingsInfoPage.allCases {
+            items.append(PaletteItem(
+                id: "settings:\(page.rawValue)", group: .settings,
+                title: String(localized: "Settings: \(page.rawValue)"),
+                icon: page == .shortcuts ? "keyboard" : "info.circle"
+            ) {
+                UserDefaults.standard.set(page.rawValue, forKey: SettingsInfoPage.key)
+                model.showSettings(.shortcutsAbout)
+            })
         }
         for option in ReaderAppearance.allCases {
             items.append(PaletteItem(

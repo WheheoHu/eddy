@@ -85,7 +85,7 @@ struct ArticleTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 0
-        textView.maxWidth = style.maxWidth
+        textView.pageMargin = style.pageMargin
         textView.textLayoutManager?.delegate = context.coordinator
         textView.delegate = context.coordinator
         // A layer of its own, for the arrival to play on.
@@ -144,8 +144,8 @@ struct ArticleTextView: NSViewRepresentable {
         textView.onSaveSelection = onSaveSelection
         textView.onToggleComment = onToggleComment
         textView.lineStep = style.fontSize * style.lineHeight
-        if textView.maxWidth != style.maxWidth {
-            textView.maxWidth = style.maxWidth
+        if textView.pageMargin != style.pageMargin {
+            textView.pageMargin = style.pageMargin
             textView.updateInsets()
         }
         let changedDocument = c.version != version
@@ -722,7 +722,7 @@ final class ReaderTextView: NSTextView {
         updateTables()
     }
 
-    var maxWidth: CGFloat = 700
+    var pageMargin: ReaderPageMargin = .defaultPreset
     /// One line of text.
     var lineStep: CGFloat = 24
     weak var tracker: EdgeGestureTracker?
@@ -955,7 +955,7 @@ final class ReaderTextView: NSTextView {
 
     override func setFrameSize(_ newSize: NSSize) {
         // Wider than the longest line allowed, only the margins change.
-        let lineWidth = { (width: CGFloat) in min(width - 56, self.maxWidth) }
+        let lineWidth = { (width: CGFloat) in self.pageMargin.readableWidth(containerWidth: width, compactLayout: false) }
         let reflows = abs(lineWidth(newSize.width) - lineWidth(frame.width)) > 0.5
         if reflows { onReflow?(false) }
         super.setFrameSize(newSize)
@@ -964,7 +964,7 @@ final class ReaderTextView: NSTextView {
     }
 
     func updateInsets() {
-        let horizontal = max(28, (bounds.width - maxWidth) / 2)
+        let horizontal = pageMargin.horizontalInset(containerWidth: bounds.width, compactLayout: false)
         let inset = NSSize(width: horizontal, height: 36)
         if textContainerInset != inset { textContainerInset = inset }
     }

@@ -53,6 +53,54 @@ export function readerAppearance(value) {
   return ["app", "light", "dark", "comfort"].includes(value) ? value : "app";
 }
 
+export const PAGE_MARGIN_PRESETS = ["compact", "standard", "wide", "extraWide"];
+export const PAGE_MARGIN_META = {
+  compact: { label: "Compact", narrowPadding: 12, wideMinPadding: 20, maxWidth: 900 },
+  standard: { label: "Standard", narrowPadding: 20, wideMinPadding: 28, maxWidth: 760 },
+  wide: { label: "Wide", narrowPadding: 32, wideMinPadding: 40, maxWidth: 660 },
+  extraWide: { label: "Extra Wide", narrowPadding: 44, wideMinPadding: 56, maxWidth: 560 },
+};
+
+export function normalizePageMargin(value, legacyWidth) {
+  if (PAGE_MARGIN_PRESETS.includes(value)) return value;
+  if (!Number.isFinite(legacyWidth)) return "standard";
+  if (legacyWidth >= 830) return "compact";
+  if (legacyWidth >= 710) return "standard";
+  if (legacyWidth >= 610) return "wide";
+  return "extraWide";
+}
+
+export const AI_LANGUAGE_OTHER = "__other__";
+export const AI_LANGUAGE_PRESETS = ["简体中文", "繁體中文", "English", "日本語", "한국어", "Français", "Deutsch", "Español"];
+
+export function resolveAiLanguage(select, custom, fallback = "简体中文") {
+  const value = select === AI_LANGUAGE_OTHER ? custom : select;
+  return [value, fallback].map(v => v?.trim()).find(v => v && v !== AI_LANGUAGE_OTHER) || "简体中文";
+}
+
+export function aiLanguageSelection(value) {
+  const language = resolveAiLanguage(value);
+  return AI_LANGUAGE_PRESETS.includes(language)
+    ? { select: language, custom: "" }
+    : { select: AI_LANGUAGE_OTHER, custom: language };
+}
+
+// Keep scopes missing from this browser's navigation intact on a round trip.
+export function aiRuleScopes(feeds, folders, current) {
+  const names = new Set([...folders.map(f => f.name), ...feeds.map(f => f.folder)]);
+  const sources = new Map(feeds.map(f => [f.id, f.title || f.id]));
+  if (current.type === "category") names.add(current.name);
+  if (current.type === "source" && !sources.has(current.id)) sources.set(current.id, current.id);
+  const choices = [{ label: "All articles", scope: { type: "all" } }];
+  for (const name of names) {
+    if (name?.trim()) choices.push({ label: `Folder · ${name}`, scope: { type: "category", name } });
+  }
+  for (const [id, title] of sources) {
+    choices.push({ label: `Subscription · ${title}`, scope: { type: "source", id } });
+  }
+  return choices;
+}
+
 // Coordinates are relative to the center of the fitted image. Keep the point
 // under the cursor (or moving pinch midpoint) fixed until an edge is reached.
 export function lightboxTransform(view, requestedScale, bounds, anchor = { x: 0, y: 0 }, target = anchor) {

@@ -240,6 +240,10 @@ const MIGRATIONS: &[&str] = &[
         last_read_at=CASE WHEN reading_state!='unread' THEN last_read_at END;
     CREATE INDEX items_state ON items(reading_state, last_read_at DESC);
     "#,
+    // 13: Per-device protocol tracking. Compatibility is enforced per client.
+    r#"
+    ALTER TABLE devices ADD COLUMN last_protocol INTEGER;
+    "#,
 ];
 
 /// How many migrations this build knows: the schema version it writes.

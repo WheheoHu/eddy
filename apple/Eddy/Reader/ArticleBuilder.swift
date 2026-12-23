@@ -10,7 +10,7 @@ struct ReaderStyle: Equatable {
     /// Body paragraphs and list items fill the line.
     var justify = false
     var lineHeight: CGFloat = 1.45
-    var maxWidth: CGFloat = 700
+    var pageMargin: ReaderPageMargin = .defaultPreset
 
     /// The Latin font; `fonts.typeset` puts the Chinese in its own.
     func font(size: CGFloat? = nil, weight: NSFont.Weight = .regular) -> NSFont {

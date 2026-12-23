@@ -28,6 +28,10 @@ async function checkHttp(res, pairing = false) {
     const data = await res.json();
     if (data?.error) message = data.error;
   } catch (_) {}
+  // Queue retries may handle a 503 without passing it to the UI error handler.
+  if (res.status === 503 && message.includes("Upgrade pending")) {
+    globalThis.window?.dispatchEvent?.(new Event("eddy:stale-tab"));
+  }
   const err = new Error(message);
   err.httpStatus = res.status;
   throw err;
@@ -87,7 +91,7 @@ export function getReader(id, options = {}) {
   return request("GET", "reader/" + encodeURIComponent(id), undefined, options);
 }
 
-// Cache only the prepared document. An upgrade hold must propagate to the
+// Cache only the prepared document. A stale-tab 503 must propagate to the
 // caller instead of saving or counting the URL placeholder.
 export async function getPreparedReader(id, options = {}) {
   const snapshot = await getReader(id, options);

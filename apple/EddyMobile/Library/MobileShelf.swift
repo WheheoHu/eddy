@@ -3,7 +3,6 @@ import SwiftUI
 
 /// The library and the collection lists in Feeds share entries and reading state.
 struct MobileShelf: View {
-    let engine: EddyEngine
     let volumes: [MobileVolume]
     let covers: Bool
     let selectedID: String?
@@ -38,7 +37,7 @@ struct MobileShelf: View {
             Button { open(volume) } label: {
                 if covers {
                     VStack(alignment: .leading, spacing: 6) {
-                        MobileVolumeCover(engine: engine, images: images, volume: volume, selected: chosen)
+                        MobileVolumeCover(images: images, volume: volume, selected: chosen)
                         Text(volume.title)
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(Theme.text1)

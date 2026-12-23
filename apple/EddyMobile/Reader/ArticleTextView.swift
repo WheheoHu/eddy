@@ -155,14 +155,18 @@ struct ArticleTextView: UIViewRepresentable {
         if old.findRequest != findRequest {
             text.findInteraction?.presentFindNavigator(showingReplace: false)
         }
-        let rebuild = coordinator.article == nil || old.document.contentHash != document.contentHash || old.style != style
+        // Margins change TextKit’s line measure, not the attributed text.
+        var priorStyle = old.style
+        priorStyle.typography.margin = style.typography.margin
+        let rebuild = coordinator.article == nil || old.document.contentHash != document.contentHash || priorStyle != style
         let jump = coordinator.lastTarget != target?.token
-        let resize = old.width != width || text.textContainerInset != insets
+        let reflow = old.width != width || old.insets.left != insets.left || old.insets.right != insets.right
+        let resize = reflow || text.textContainerInset != insets
         guard rebuild || jump || resize else { return }
-        // Half-folding in portrait changes only the usable height and the
-        // controls' insets. Keep the exact offset within the first line.
-        let heightOnly = old.trackpad != trackpad && old.width == width && !rebuild && !jump
-        let viewport = heightOnly ? Coordinator.Viewport(text) : nil
+        // Folding can switch between compact and wide margins at the same
+        // outer width. Keep the precise offset if no lines actually rewrap.
+        let folding = old.trackpad != trackpad && old.width == width && !rebuild && !jump
+        let viewport = folding ? Coordinator.Viewport(text) : nil
         let anchor = jump ? target : coordinator.pendingAnchor ?? (resize ? coordinator.stableAnchor : nil) ?? coordinator.position()
         coordinator.lastTarget = target?.token
         if resize { text.textContainerInset = insets }
@@ -177,7 +181,7 @@ struct ArticleTextView: UIViewRepresentable {
                 text.attributedText = article.text
             }
         }
-        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: old.width != width, viewport: viewport)
+        coordinator.restore(anchor, userJump: jump && !rebuild, reflow: reflow, viewport: viewport)
     }
 
     @MainActor
@@ -330,6 +334,21 @@ struct ArticleTextView: UIViewRepresentable {
                 clearance = view.textContainerInset.top + view.textContainerInset.bottom
             }
 
+            @MainActor func resolveReflow(in view: UITextView) -> Bool {
+                // As for scrubbing, resolve estimates only for short documents.
+                // Long ones always use their UTF-16 anchor after a width change.
+                guard view.textStorage.length <= 32_000, let manager = view.textLayoutManager else { return false }
+                manager.ensureLayout(for: manager.documentRange)
+                view.layoutIfNeeded()
+                // UIKit may retain an estimated height until the next scroll,
+                // which would move the scrubber even with the same anchor.
+                let measured = ceil(manager.usageBoundsForTextContainer.height)
+                guard measured > 0 else { return false }
+                let current = view.textContainerInset.top + view.textContainerInset.bottom
+                view.contentSize.height = measured + current
+                return abs(measured - (height - clearance)) < 1
+            }
+
             @MainActor func restore(in view: UITextView) {
                 // TextKit can retain the previous content height after the
                 // insets shrink, until the next scroll. Only correct stale
@@ -351,7 +370,7 @@ struct ArticleTextView: UIViewRepresentable {
             textView?.afterLayout = { [weak self] in
                 guard let self, self.layoutRevision == revision, let view = self.textView else { return }
                 view.layoutIfNeeded()
-                if let viewport {
+                if let viewport, !reflow || viewport.resolveReflow(in: view) {
                     viewport.restore(in: view)
                 } else if let target, let location = self.article?.location(of: target) {
                     self.scroll(view, to: location)

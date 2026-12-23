@@ -7,18 +7,22 @@ use crate::provider::AiProtocol;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AiSettings {
     pub translation_provider: Option<ProviderSettings>,
+    pub local_translation_enabled: bool,
     /// Target language for translations, e.g. "简体中文".
     pub target_language: String,
     pub glossary: String,
     pub sync_translations: bool,
     /// Requests per day that automatic translation rules may spend.
-    pub translation_daily_limit: u32,
+    /// None means unlimited, Some(0) pauses automatic requests.
+    pub translation_daily_limit: Option<u32>,
     pub summary_provider: Option<ProviderSettings>,
+    pub local_summary_enabled: bool,
     /// Output language for summaries, e.g. "简体中文".
     pub summary_language: String,
     pub sync_summaries: bool,
     /// Requests per day that automatic summary and tagging rules may spend.
-    pub summary_daily_limit: u32,
+    /// None means unlimited, Some(0) pauses automatic requests.
+    pub summary_daily_limit: Option<u32>,
     pub rules: Vec<AutoRule>,
 }
 
@@ -26,14 +30,16 @@ impl Default for AiSettings {
     fn default() -> Self {
         AiSettings {
             translation_provider: None,
+            local_translation_enabled: false,
             target_language: "简体中文".into(),
             glossary: String::new(),
             sync_translations: true,
-            translation_daily_limit: 100,
+            translation_daily_limit: None,
             summary_provider: None,
+            local_summary_enabled: false,
             summary_language: "简体中文".into(),
             sync_summaries: true,
-            summary_daily_limit: 100,
+            summary_daily_limit: None,
             rules: Vec::new(),
         }
     }
@@ -93,24 +99,15 @@ impl<'de> Deserialize<'de> for AiSettings {
             .and_then(|v| v.as_bool())
             .unwrap_or(defaults.sync_summaries);
 
-        let legacy_limit = map
-            .get("daily_auto_limit")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.min(u32::MAX as u64) as u32);
-
-        let translation_daily_limit = map
-            .get("translation_daily_limit")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.min(u32::MAX as u64) as u32)
-            .or(legacy_limit)
-            .unwrap_or(defaults.translation_daily_limit);
-
-        let summary_daily_limit = map
-            .get("summary_daily_limit")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.min(u32::MAX as u64) as u32)
-            .or(legacy_limit)
-            .unwrap_or(defaults.summary_daily_limit);
+        // An explicit null removes a cap, even in a mixed legacy record.
+        let daily_limit = |field: &str| {
+            map.get(field)
+                .or_else(|| map.get("daily_auto_limit"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u32::MAX as u64) as u32)
+        };
+        let translation_daily_limit = daily_limit("translation_daily_limit");
+        let summary_daily_limit = daily_limit("summary_daily_limit");
 
         let rules = match map.get("rules") {
             Some(v) => serde_json::from_value(v.clone()).map_err(serde::de::Error::custom)?,
@@ -118,11 +115,19 @@ impl<'de> Deserialize<'de> for AiSettings {
         };
 
         Ok(AiSettings {
+            local_translation_enabled: map
+                .get("local_translation_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(translation_provider.is_some()),
             translation_provider,
             target_language,
             glossary,
             sync_translations,
             translation_daily_limit,
+            local_summary_enabled: map
+                .get("local_summary_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(summary_provider.is_some()),
             summary_provider,
             summary_language,
             sync_summaries,

@@ -6,9 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Sync protocol 5 requires an updated server and all paired native apps. Open each updated app once to resume syncing. In the server admin page, remove retired devices or identify old browser sessions. Local changes stay queued while you wait. Refresh existing Web and PWA tabs.
-
 ### Added
+
+- Pair a device by scanning a QR code from `/admin` or `eddy-server pairing-code`. Set `EDDY_SERVER_URL` (alias `SERVER_URL`) for a custom address, or let Eddy use the request host or a detected LAN IP.
+- Turn local translation and summaries on or off independently on each device. Turning a role off keeps its model, connection settings and API key available for later use.
+- The Web settings API supports editing shared automatic rules and server request limits, and reports today’s translation and summary usage.
+- Web reader: replaces the line-width slider with four Page Margin presets (`Compact`, `Standard`, `Wide`, `Extra Wide`), reorganizes Settings into `Reading` (including browser-local translation layout), `Server AI` (with direct 8-language pickers + `Other…`, embedded Translation/Summary/Tagging rules, and optional Daily Limit toggles), and `Offline & Device`.
+- The server’s Devices page shows each device’s last reported sync protocol and whether it needs an update.
 
 - Filter items by Unread, Reading or Read. The CLI supports `eddy items --reading` and `--status unread|reading|read`, and includes `reading_state` in item and progress JSON.
 - Continue Reading includes every in-progress item, even near the beginning or end. Unread counts and Mark All Read exclude items in progress. FreshRSS keeps those items unread until completion.
@@ -53,6 +57,8 @@ Sync protocol 5 requires an updated server and all paired native apps. Open each
 
 ### Changed
 
+- Sync protocol 5 now checks each device independently. Older clients keep local changes queued until they update. Compatible devices continue syncing. Refresh older Web and PWA tabs to resume sending offline changes.
+- Automatic translation and summary requests default to unlimited. Existing limits are preserved. A limit of zero pauses automatic requests while manual requests remain available.
 - The mobile and desktop web readers now start in Serif with [LXGW WenKai](https://github.com/lxgw/LxgwWenKai/releases/tag/v1.530) for Chinese text. This update selects Serif once for existing browsers. Later font choices are remembered.
 - To switch articles by touch, pull past the threshold at either end, hold briefly, then release when prompted. Devices with vibration support give a short confirmation pulse.
 - On phones, the web reader puts each column's controls at the bottom, including direct access to translation and summaries. Below the source and time, the title and preview share up to three lines. The title takes priority and the preview uses at most one line.

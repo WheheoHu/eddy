@@ -61,8 +61,14 @@ import {
   touchReaderEdges,
 } from "./layout.mjs";
 import {
+  AI_LANGUAGE_OTHER,
+  AI_LANGUAGE_PRESETS,
   KIND_META,
   KIND_ORDER,
+  PAGE_MARGIN_META,
+  PAGE_MARGIN_PRESETS,
+  aiLanguageSelection,
+  aiRuleScopes,
   collectionOpenId,
   itemReadingState,
   pdfPosition,
@@ -71,10 +77,12 @@ import {
   lightboxSwipe,
   lightboxTransform,
   newArticleCount,
+  normalizePageMargin,
   orderedCollection,
   readerAppearance,
   readerNeighbors,
   refreshCollectionOrder,
+  resolveAiLanguage,
 } from "./reading.mjs";
 import {
   applyOpAcrossCaches,
@@ -215,7 +223,7 @@ const state = {
 
   // AI settings & live translation / summary state
   ai: null,
-  aiTab: "translation",
+  aiTab: "reading",
   aiTrProto: "auto",
   aiSumProto: "auto",
   aiTrRemoveKey: false,
@@ -242,7 +250,10 @@ const state = {
     // The old key also recorded the implicit Sans default on every launch.
     font: localStorage.getItem("eddy.web.font.v2") === "sans" ? "sans" : "serif",
     size: Number(localStorage.getItem("eddy.web.size")) || 17,
-    width: Number(localStorage.getItem("eddy.web.width")) || 700,
+    pageMargin: normalizePageMargin(
+      localStorage.getItem("eddy.web.pageMargin"),
+      Number(localStorage.getItem("eddy.web.width")?.trim() || NaN)
+    ),
     lh: Number(localStorage.getItem("eddy.web.lh")) || 1.7,
     appearance: localStorage.getItem("eddy.web.appearance") || "app",
   },
@@ -300,10 +311,45 @@ function clampNum(val, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+function setActiveButton(button, active) {
+  button.classList.toggle("active", active);
+  button.setAttribute("aria-pressed", String(active));
+}
+
+const readingSegments = [["font", "font"], ["appearance", "appearance"], ["margin", "pageMargin"]];
+
+function wireReadingPrefs() {
+  for (const prefix of ["pref", "settings"]) {
+    const margins = $(`${prefix}-margin`);
+    for (const name of PAGE_MARGIN_PRESETS) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "grow";
+      button.dataset.pageMargin = name;
+      button.textContent = PAGE_MARGIN_META[name].label;
+      margins.append(button);
+    }
+    for (const key of ["size", "lh"]) {
+      $(`${prefix}-${key}-range`).addEventListener("input", e => {
+        state.prefs[key] = Number(e.target.value);
+        applyPrefs();
+      });
+    }
+    for (const [control, key] of readingSegments) {
+      $(`${prefix}-${control}`).addEventListener("click", e => {
+        const button = e.target.closest("button");
+        if (!button) return;
+        state.prefs[key] = button.dataset[key];
+        applyPrefs();
+      });
+    }
+  }
+}
+
 function applyPrefs() {
   const p = state.prefs;
   p.size = clampNum(p.size, 14, 24, 17);
-  p.width = clampNum(p.width, 540, 880, 700);
+  const margin = PAGE_MARGIN_META[p.pageMargin];
   p.lh = Number(clampNum(p.lh, 1.35, 1.95, 1.7).toFixed(2));
   if (!["sans", "serif"].includes(p.font)) p.font = "serif";
   p.appearance = readerAppearance(p.appearance);
@@ -314,37 +360,26 @@ function applyPrefs() {
   readerCol.dataset.readerSize = String(p.size);
   readerPane.dataset.appearance = p.appearance;
   readerPane.style.setProperty("--reader-size", `${p.size}px`);
-  readerPane.style.setProperty("--reader-width", `${p.width}px`);
+  readerCol.style.setProperty("--reader-width", `${margin.maxWidth}px`);
+  readerCol.style.setProperty("--reader-pad-narrow", `${margin.narrowPadding}px`);
+  readerCol.style.setProperty("--reader-pad-wide", `${margin.wideMinPadding}px`);
   readerPane.style.setProperty("--reader-lh", String(p.lh));
 
-  $("pref-size-val").textContent = `${p.size}px`;
-  $("pref-size-range").value = String(p.size);
-  $("pref-width-val").textContent = `${p.width}px`;
-  $("pref-width-range").value = String(p.width);
-  $("pref-lh-val").textContent = p.lh.toFixed(2);
-  $("pref-lh-range").value = String(p.lh);
-
-  $("settings-size-val").textContent = `${p.size}px`;
-  $("settings-size-range").value = String(p.size);
-  $("settings-width-val").textContent = `${p.width}px`;
-  $("settings-width-range").value = String(p.width);
-  $("settings-lh-val").textContent = p.lh.toFixed(2);
-  $("settings-lh-range").value = String(p.lh);
-
-  for (const id of ["pref-font", "settings-font"]) {
-    for (const btn of $(id).querySelectorAll("button")) {
-      btn.classList.toggle("active", btn.dataset.font === p.font);
-    }
-  }
-  for (const id of ["pref-appearance", "settings-appearance"]) {
-    for (const btn of $(id).querySelectorAll("button")) {
-      btn.classList.toggle("active", btn.dataset.appearance === p.appearance);
+  for (const prefix of ["pref", "settings"]) {
+    $(`${prefix}-size-val`).textContent = `${p.size}px`;
+    $(`${prefix}-size-range`).value = String(p.size);
+    $(`${prefix}-lh-val`).textContent = p.lh.toFixed(2);
+    $(`${prefix}-lh-range`).value = String(p.lh);
+    for (const [control, key] of readingSegments) {
+      for (const button of $(`${prefix}-${control}`).querySelectorAll("button")) {
+        setActiveButton(button, button.dataset[key] === p[key]);
+      }
     }
   }
 
   localStorage.setItem("eddy.web.font.v2", p.font);
   localStorage.setItem("eddy.web.size", String(p.size));
-  localStorage.setItem("eddy.web.width", String(p.width));
+  localStorage.setItem("eddy.web.pageMargin", p.pageMargin);
   localStorage.setItem("eddy.web.lh", String(p.lh));
   localStorage.setItem("eddy.web.appearance", p.appearance);
 }
@@ -954,16 +989,6 @@ async function flushOfflineQueue() {
   }
 }
 
-let upgradeCheck;
-function checkUpgrade(session) {
-  clearTimeout(upgradeCheck);
-  if (!session.upgrade_pending) return;
-  setSyncFooter("offline");
-  upgradeCheck = setTimeout(() => {
-    if (state.session === session) revalidateOnline();
-  }, 15000);
-}
-
 async function revalidateOnline() {
   if (!state.session) return;
   const generation = sessionGeneration;
@@ -975,7 +1000,6 @@ async function revalidateOnline() {
       return;
     }
     state.session = session;
-    checkUpgrade(session);
     await saveSessionCache(session).catch(storageError);
     if (!sessionCurrent(generation)) return;
     setOfflineState(false);
@@ -1070,7 +1094,6 @@ function showPairView(errorMsg = "") {
   clearTimeout(state.progressTimer);
   clearTimeout(state.retryTimer);
   clearTimeout(state.syncRefreshTimer);
-  clearTimeout(upgradeCheck);
   abortPrefetch();
   cancelActiveTranslation({ quiet: true, leave: true });
   closeSearchPalette();
@@ -1138,8 +1161,6 @@ async function enterApp(session, opts = {}) {
   const generation = sessionGeneration;
   const offline = Boolean(opts.offline);
   state.session = session;
-  checkUpgrade(session);
-  if (session.upgrade_pending) toast("Sync paused until all paired devices update. Offline changes are kept.", 7000);
   state.feeds = [];
   state.restoring = true;
   setOfflineState(offline);
@@ -1245,7 +1266,6 @@ function setSyncFooter(status) {
   if (status === "live") text = "Syncing with server";
   else if (status === "refreshing") text = "Refreshing…";
   else if (status === "connecting") text = "Connecting…";
-  if (state.session?.upgrade_pending) text = "Sync paused · update paired devices";
   // The sidebar truncates long labels. Keep the unsynced count visible.
   if (state.pendingOpsCount) text = `${state.pendingOpsCount} unsynced · ${text}`;
   label.textContent = text;
@@ -1298,10 +1318,7 @@ function startLiveSocket() {
 function handleError(err) {
   if (err?.name === "AbortError") return;
   if (err?.name === "QuotaExceededError") return storageError(err);
-  if (err?.httpStatus === 503 && err.message?.includes("Upgrade pending")) {
-    toast(err.message);
-    return;
-  }
+  if (err?.httpStatus === 503 && err.message?.includes("Upgrade pending")) return;
   if (err instanceof UnauthorizedError) {
     expireSession("Session expired. Sign in again.");
     return;
@@ -2429,7 +2446,7 @@ async function startItemTranslation({ force = false, automatic = false, acceptCh
   if (!state.ai?.translation_configured) {
     if (automatic) return;
     toast("Configure an API key in Translation Settings first.");
-    openAiModal("translation");
+    openAiModal("ai");
     return;
   }
   if (state.translatingItemId === itemId && !force) {
@@ -2616,7 +2633,7 @@ function setReadingMode(mode, automatic = false) {
     if (!state.ai?.translation_configured) {
       renderReader({ preserveScroll: true });
       toast("Configure a translation API key to translate articles.");
-      openAiModal("translation");
+      openAiModal("ai");
       return;
     }
     renderReader({ preserveScroll: true });
@@ -2633,7 +2650,7 @@ async function triggerSummarize(force = false, automatic = false) {
   if (!state.ai?.summary_configured) {
     if (automatic) return;
     toast("Configure an AI provider for Summaries first.");
-    openAiModal("summary");
+    openAiModal("ai", "summary");
     return;
   }
   if (state.summarizingItemId === itemId) return;
@@ -4156,38 +4173,36 @@ function switchAddTab(tab) {
   $("add-modal-error").textContent = "";
 }
 
-/* ---------- AI & Translation Settings Modal ---------- */
+/* ---------- Settings drawer ---------- */
 
 function switchAiTab(tab) {
-  const valid = ["translation", "summary", "reading", "device"];
-  $("preferred-translation").value = preferredTranslation();
-  state.aiTab = valid.includes(tab) ? tab : "translation";
+  state.aiTab = tab;
   for (const b of $("ai-tabs").querySelectorAll("[data-ai-tab]")) {
-    b.classList.toggle("active", b.dataset.aiTab === state.aiTab);
+    setActiveButton(b, b.dataset.aiTab === tab);
+    $(`ai-pane-${b.dataset.aiTab}`).hidden = b.dataset.aiTab !== tab;
   }
-  $("ai-pane-translation").hidden = state.aiTab !== "translation";
-  $("ai-pane-summary").hidden = state.aiTab !== "summary";
-  $("ai-pane-reading").hidden = state.aiTab !== "reading";
-  $("ai-pane-device").hidden = state.aiTab !== "device";
-  const isAiTab = state.aiTab === "translation" || state.aiTab === "summary";
+  const isAiTab = tab === "ai";
   $("ai-modal-cancel").hidden = !isAiTab;
   $("ai-modal-save").hidden = !isAiTab;
   $("ai-modal-done").hidden = isAiTab;
-  $("ai-modal-error").textContent = "";
+  $("ai-modal-error").hidden = !isAiTab;
+}
+
+function switchAiRole(role) {
+  for (const b of $("ai-roles").querySelectorAll("[data-ai-role]")) {
+    setActiveButton(b, b.dataset.aiRole === role);
+    $(`ai-pane-${b.dataset.aiRole}`).hidden = b.dataset.aiRole !== role;
+  }
+  $("ai-pane-ai").scrollTop = 0;
 }
 
 function setAiProto(role, proto) {
   const valid = ["auto", "open_ai", "gemini"].includes(proto) ? proto : "auto";
-  if (role === "summary") {
-    state.aiSumProto = valid;
-    for (const b of $("ai-sum-proto").querySelectorAll("[data-proto]")) {
-      b.classList.toggle("active", b.dataset.proto === valid);
-    }
-  } else {
-    state.aiTrProto = valid;
-    for (const b of $("ai-tr-proto").querySelectorAll("[data-proto]")) {
-      b.classList.toggle("active", b.dataset.proto === valid);
-    }
+  if (role === "summary") state.aiSumProto = valid;
+  else state.aiTrProto = valid;
+  const bar = $(role === "summary" ? "ai-sum-proto" : "ai-tr-proto");
+  for (const button of bar.querySelectorAll("[data-proto]")) {
+    setActiveButton(button, button.dataset.proto === valid);
   }
 }
 
@@ -4195,6 +4210,93 @@ function syncAiShareState() {
   const shared = $("ai-share-provider").checked;
   $("ai-sum-shared-note").hidden = !shared;
   $("ai-sum-provider-fields").hidden = shared;
+  $("ai-sum-provider-fields").disabled = shared;
+}
+
+function setAiLanguage(prefix, value) {
+  const { select, custom } = aiLanguageSelection(value);
+  $(`ai-${prefix}-lang`).value = select;
+  $(`ai-${prefix}-custom`).value = custom;
+  $(`ai-${prefix}-custom`).hidden = select !== AI_LANGUAGE_OTHER;
+}
+
+function readAiLanguages() {
+  const target = resolveAiLanguage($("ai-tr-lang").value, $("ai-tr-custom").value);
+  const summary = resolveAiLanguage($("ai-sum-lang").value, $("ai-sum-custom").value, target);
+  return { target, summary };
+}
+
+function syncAiLimit(prefix) {
+  const enabled = $(`ai-${prefix}-limited`).checked;
+  const limit = $(`ai-${prefix}-limit`);
+  limit.disabled = !enabled;
+  $(`ai-${prefix}-limit-fields`).hidden = !enabled;
+  const usage = $(`ai-${prefix}-usage`);
+  usage.textContent = `Used today: ${usage.dataset.used} / ${limit.value || "…"}`;
+}
+
+function setAiLimit(prefix, limit, used) {
+  $(`ai-${prefix}-limited`).checked = limit != null;
+  $(`ai-${prefix}-limit`).value = String(limit ?? 100);
+  $(`ai-${prefix}-usage`).dataset.used = used ?? 0;
+  syncAiLimit(prefix);
+}
+
+function readAiLimit(prefix) {
+  const input = $(`ai-${prefix}-limit`);
+  return input.disabled ? null : input.valueAsNumber;
+}
+
+// Preserve server order even though the editors group rows by role.
+const aiRuleRows = new Set();
+
+function addAiRule({ action, scope = { type: "all" }, min_chars = 2000, only_foreign = false }) {
+  const row = $("ai-rule-template").content.firstElementChild.cloneNode(true);
+  const translation = action === "translate";
+  const select = row.querySelector(".rule-scope");
+  for (const { label, scope: value } of aiRuleScopes(state.feeds, state.folders, scope)) {
+    const selected = value.type === scope.type && value.name === scope.name && value.id === scope.id;
+    select.add(new Option(label, JSON.stringify(value), false, selected));
+  }
+  row.querySelector(".rule-min").value = String(min_chars);
+  row.querySelector(".rule-action").hidden = translation;
+  if (!translation) row.querySelector(".rule-action select").value = action;
+  row.querySelector(".rule-foreign").hidden = !translation;
+  row.querySelector(".rule-foreign input").checked = only_foreign;
+  row.querySelector("button").addEventListener("click", () => {
+    aiRuleRows.delete(row);
+    row.remove();
+  });
+  aiRuleRows.add(row);
+  $(translation ? "ai-tr-rules" : "ai-sum-rules").append(row);
+  return row;
+}
+
+function readAiRules() {
+  return Array.from(aiRuleRows, row => ({
+    scope: JSON.parse(row.querySelector(".rule-scope").value),
+    action: row.querySelector(".rule-action").hidden ? "translate" : row.querySelector(".rule-action select").value,
+    min_chars: row.querySelector(".rule-min").valueAsNumber,
+    only_foreign: row.querySelector(".rule-foreign input").checked,
+  }));
+}
+
+function wireAiFields() {
+  for (const prefix of ["tr", "sum"]) {
+    const select = $(`ai-${prefix}-lang`);
+    for (const language of AI_LANGUAGE_PRESETS) select.add(new Option(language, language));
+    select.add(new Option("Other…", AI_LANGUAGE_OTHER));
+    select.addEventListener("change", () => {
+      $(`ai-${prefix}-custom`).hidden = select.value !== AI_LANGUAGE_OTHER;
+    });
+    $(`ai-${prefix}-limited`).addEventListener("change", () => syncAiLimit(prefix));
+    $(`ai-${prefix}-limit`).addEventListener("input", () => syncAiLimit(prefix));
+    $(`ai-${prefix}-add`).addEventListener("click", () => {
+      const row = addAiRule({ action: prefix === "tr" ? "translate" : "summarize" });
+      row.scrollIntoView({ block: "nearest" });
+      row.querySelector(".rule-scope").focus();
+    });
+  }
 }
 
 function populateAiForm(ai) {
@@ -4213,8 +4315,11 @@ function populateAiForm(ai) {
     ? "Saved on server (enter new key to replace)"
     : "sk-\u2026";
   $("ai-tr-remove-key").hidden = !ai?.has_translation_key;
-  $("ai-tr-lang").value = s.target_language || "\u7B80\u4F53\u4E2D\u6587";
-  const trConc = clampNum(tr?.max_concurrency || 2, 1, 8, 2);
+  setAiLanguage("tr", s.target_language);
+  setAiLimit("tr", s.translation_daily_limit, ai?.translation_usage_today);
+  const maxConcurrency = ai?.max_concurrency_limit || 8;
+  $("ai-tr-conc").max = $("ai-sum-conc").max = String(maxConcurrency);
+  const trConc = clampNum(tr?.max_concurrency || 2, 1, maxConcurrency, 2);
   $("ai-tr-conc").value = String(trConc);
   $("ai-tr-conc-val").textContent = String(trConc);
   $("ai-tr-glossary").value = s.glossary || "";
@@ -4228,11 +4333,17 @@ function populateAiForm(ai) {
     ? "Saved on server (enter new key to replace)"
     : "sk-\u2026";
   $("ai-sum-remove-key").hidden = !ai?.has_summary_key;
-  const sumConc = clampNum(sum?.max_concurrency || 1, 1, 8, 1);
+  const sumConc = clampNum(sum?.max_concurrency || 1, 1, maxConcurrency, 1);
   $("ai-sum-conc").value = String(sumConc);
   $("ai-sum-conc-val").textContent = String(sumConc);
-  $("ai-sum-lang").value = s.summary_language || s.target_language || "\u7B80\u4F53\u4E2D\u6587";
+  setAiLanguage("sum", s.summary_language || s.target_language);
+  setAiLimit("sum", s.summary_daily_limit, ai?.summary_usage_today);
   $("ai-sum-sync").checked = s.sync_summaries !== false;
+
+  $("ai-tr-rules").replaceChildren();
+  $("ai-sum-rules").replaceChildren();
+  aiRuleRows.clear();
+  for (const rule of s.rules || []) addAiRule(rule);
 
   $("ai-share-provider").checked = ai?.share_translation_key === true;
   syncAiShareState();
@@ -4246,9 +4357,15 @@ function isSettingsOpen() {
   return Boolean($("ai-modal")?.classList.contains("is-open"));
 }
 
+let aiFormRequest = 0;
+
 function closeAiModal(opts = {}) {
   const layer = $("ai-modal");
   if (!layer || !layer.classList.contains("is-open")) return;
+  aiFormRequest++;
+  $("ai-tr-key").value = "";
+  $("ai-sum-key").value = "";
+  if (layer.contains(document.activeElement)) document.activeElement.blur();
   layer.classList.remove("is-open");
   layer.setAttribute("aria-hidden", "true");
   $("btn-settings")?.classList.remove("on");
@@ -4263,20 +4380,14 @@ function closeAiModal(opts = {}) {
   }
 }
 
-async function openAiModal(tab = "translation") {
+async function openAiModal(tab = "reading", role = "translation") {
   closePopovers();
-  if (!state.ai) {
-    try {
-      state.ai = await getAiSettings();
-    } catch (_) {
-      state.ai = null;
-    }
-  }
-  populateAiForm(state.ai);
-  applyPrefs();
+  const request = ++aiFormRequest;
+  $("preferred-translation").value = preferredTranslation();
   updatePwaUi();
   refreshOfflineStatsUi().catch(() => {});
   switchAiTab(tab);
+  switchAiRole(role);
   const wasOpen = isSettingsOpen();
   const layer = $("ai-modal");
   layer.classList.add("is-open");
@@ -4291,26 +4402,36 @@ async function openAiModal(tab = "translation") {
   ) {
     history.pushState({ ...(history.state || {}), eddySettings: true }, "");
   }
-  getAiSettings()
-    .then((fresh) => {
-      state.ai = fresh;
-      if (isSettingsOpen() && !$("ai-tr-key").value && !$("ai-sum-key").value) {
-        populateAiForm(fresh);
-      }
-    })
-    .catch(() => {});
+  // Reading and Device stay available immediately. Only edit a fresh server
+  // snapshot so a late response cannot overwrite a draft or clear its rules.
+  populateAiForm(null);
+  $("ai-pane-ai").inert = true;
+  $("ai-modal-save").disabled = true;
+  $("ai-modal-save").textContent = "Loading…";
+  $("ai-modal-error").textContent = "";
+  try {
+    const fresh = await getAiSettings();
+    if (request !== aiFormRequest) return;
+    state.ai = fresh;
+    populateAiForm(fresh);
+    $("ai-pane-ai").inert = false;
+    $("ai-modal-save").disabled = false;
+  } catch (err) {
+    if (request !== aiFormRequest) return;
+    populateAiForm(state.ai);
+    $("ai-modal-error").textContent = isNetworkError(err)
+      ? "Offline. Reopen settings when connected to edit Server AI."
+      : err.message;
+  } finally {
+    if (request === aiFormRequest) $("ai-modal-save").textContent = "Save";
+  }
 }
 
 function readAiProviderFields(role) {
   const isSum = role === "summary";
   const url = $(isSum ? "ai-sum-url" : "ai-tr-url").value.trim();
   const model = $(isSum ? "ai-sum-model" : "ai-tr-model").value.trim();
-  const conc = clampNum(
-    $(isSum ? "ai-sum-conc" : "ai-tr-conc").value,
-    1,
-    8,
-    isSum ? 1 : 2
-  );
+  const conc = $(isSum ? "ai-sum-conc" : "ai-tr-conc").valueAsNumber;
   const protocol = isSum ? state.aiSumProto : state.aiTrProto;
   if (!url && !model) return { provider: null, partial: false };
   if (!url || !model) return { provider: null, partial: true };
@@ -4322,12 +4443,21 @@ function readAiProviderFields(role) {
 
 async function saveAiModal(e) {
   e.preventDefault();
+  if (state.aiTab !== "ai" || $("ai-modal-save").disabled) return;
   const errEl = $("ai-modal-error");
   errEl.textContent = "";
 
+  // A native form submission cannot focus an invalid field in the other role.
+  const invalid = $("ai-pane-ai").querySelector("input:invalid");
+  if (invalid) {
+    switchAiRole(invalid.closest("[data-ai-role-pane]").dataset.aiRolePane);
+    invalid.reportValidity();
+    return;
+  }
+
   const trRead = readAiProviderFields("translation");
   if (trRead.partial) {
-    switchAiTab("translation");
+    switchAiRole("translation");
     errEl.textContent = "Enter both API URL and Model for Translation, or leave both blank.";
     return;
   }
@@ -4337,7 +4467,7 @@ async function saveAiModal(e) {
   if (!shared) {
     const sumRead = readAiProviderFields("summary");
     if (sumRead.partial) {
-      switchAiTab("summary");
+      switchAiRole("summary");
       errEl.textContent = "Enter both API URL and Model for Summaries, or leave both blank.";
       return;
     }
@@ -4353,38 +4483,45 @@ async function saveAiModal(e) {
     sumKey = sumKeyRaw ? sumKeyRaw : state.aiSumRemoveKey ? "" : null;
   }
 
-  const targetLang = $("ai-tr-lang").value.trim() || "\u7B80\u4F53\u4E2D\u6587";
-  const summaryLang = $("ai-sum-lang").value.trim() || targetLang;
+  const { target, summary } = readAiLanguages();
 
   const btn = $("ai-modal-save");
+  const request = aiFormRequest;
   btn.disabled = true;
   btn.textContent = "Saving\u2026";
+  $("ai-pane-ai").inert = true;
   try {
     const updated = await saveAiSettings({
       translation_provider: trRead.provider,
-      target_language: targetLang,
+      target_language: target,
       glossary: $("ai-tr-glossary").value,
       sync_translations: $("ai-tr-sync").checked,
       summary_provider: sumProvider,
-      summary_language: summaryLang,
+      summary_language: summary,
       sync_summaries: $("ai-sum-sync").checked,
+      translation_daily_limit: readAiLimit("tr"),
+      summary_daily_limit: readAiLimit("sum"),
+      rules: readAiRules(),
       translation_key: trKey,
       summary_key: sumKey,
       share_translation_key: shared,
     });
+    if (request !== aiFormRequest) return;
     state.ai = updated;
-    $("ai-tr-key").value = "";
-    $("ai-sum-key").value = "";
+    saveAiCache(updated).catch(storageError);
     closeAiModal();
     if (state.reader) {
       renderReader({ preserveScroll: true });
     }
     toast("AI settings saved.");
   } catch (err) {
-    errEl.textContent = err?.message || "Failed to save AI settings.";
+    if (request === aiFormRequest) errEl.textContent = err?.message || "Failed to save AI settings.";
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Save";
+    if (request === aiFormRequest) {
+      $("ai-pane-ai").inert = false;
+      btn.disabled = false;
+      btn.textContent = "Save";
+    }
   }
 }
 
@@ -4403,9 +4540,7 @@ async function runAiTest(role) {
     return;
   }
   const keyInput = $(srcRole === "summary" ? "ai-sum-key" : "ai-tr-key").value.trim();
-  const language = isSum
-    ? $("ai-sum-lang").value.trim() || $("ai-tr-lang").value.trim() || "English"
-    : $("ai-tr-lang").value.trim() || "English";
+  const { target, summary } = readAiLanguages();
 
   btn.disabled = true;
   noteEl.textContent = "Testing\u2026";
@@ -4414,7 +4549,7 @@ async function runAiTest(role) {
       role,
       provider: read.provider,
       key: keyInput || null,
-      language,
+      language: isSum ? summary : target,
       share_translation_key: isSum && shared,
     });
     if (!res.error && res.passed >= res.total) {
@@ -5419,7 +5554,7 @@ function resolveContextMenu(target) {
       } else {
         items.push({
           label: "Translate\u2026",
-          action: () => openAiModal("translation"),
+          action: () => openAiModal("ai"),
         });
       }
       items.push({
@@ -6519,7 +6654,7 @@ function wireEvents() {
     startItemTranslation({ force: true });
   });
   $("btn-open-ai-settings-tr").addEventListener("click", () => {
-    openAiModal("translation");
+    openAiModal("ai");
   });
   $("translation-bar-cancel").addEventListener("click", () => {
     cancelActiveTranslation();
@@ -6546,7 +6681,7 @@ function wireEvents() {
   });
   $("summary-panel-body").addEventListener("click", (e) => {
     if (e.target.closest("[data-open-ai-summary]")) {
-      openAiModal("summary");
+      openAiModal("ai", "summary");
       return;
     }
     if (e.target.closest("[data-generate-summary]")) {
@@ -6564,30 +6699,6 @@ function wireEvents() {
       $("btn-typography").classList.add("on");
       positionPopover(pop, $("btn-typography"));
     }
-  });
-  $("pref-size-range").addEventListener("input", (e) => {
-    state.prefs.size = Number(e.target.value);
-    applyPrefs();
-  });
-  $("pref-width-range").addEventListener("input", (e) => {
-    state.prefs.width = Number(e.target.value);
-    applyPrefs();
-  });
-  $("pref-lh-range").addEventListener("input", (e) => {
-    state.prefs.lh = Number(e.target.value);
-    applyPrefs();
-  });
-  $("pref-font").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-font]");
-    if (!b) return;
-    state.prefs.font = b.dataset.font;
-    applyPrefs();
-  });
-  $("pref-appearance").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-appearance]");
-    if (!b) return;
-    state.prefs.appearance = b.dataset.appearance;
-    applyPrefs();
   });
 
   $("btn-fulltext").addEventListener("click", toggleFullText);
@@ -6633,7 +6744,7 @@ function wireEvents() {
 
   // Sidebar bottom Settings entry & Sign Out
   $("btn-settings").addEventListener("click", () => {
-    openAiModal(state.aiTab || "translation");
+    openAiModal();
   });
   $("btn-sign-out").addEventListener("click", async () => {
     closeAiModal({ fromPopState: true });
@@ -6760,7 +6871,7 @@ function wireEvents() {
   $("more-download-pdf").addEventListener("click", closePopovers);
   $("more-original").addEventListener("click", closePopovers);
   $("more-ai-settings").addEventListener("click", () => {
-    openAiModal("translation");
+    openAiModal("ai");
   });
   $("more-delete").addEventListener("click", () => {
     closePopovers();
@@ -6928,7 +7039,7 @@ function wireEvents() {
     }
   });
 
-  // Settings Drawer (Translation, Summaries, Reading, Device)
+  // Settings Drawer (Reading, Server AI, Offline & Device)
   $("ai-modal-close").addEventListener("click", () => closeAiModal());
   $("ai-modal-cancel").addEventListener("click", () => closeAiModal());
   $("ai-modal-done").addEventListener("click", () => closeAiModal());
@@ -6937,29 +7048,10 @@ function wireEvents() {
     const b = e.target.closest("[data-ai-tab]");
     if (b) switchAiTab(b.dataset.aiTab);
   });
-  $("settings-size-range").addEventListener("input", (e) => {
-    state.prefs.size = Number(e.target.value);
-    applyPrefs();
-  });
-  $("settings-width-range").addEventListener("input", (e) => {
-    state.prefs.width = Number(e.target.value);
-    applyPrefs();
-  });
-  $("settings-lh-range").addEventListener("input", (e) => {
-    state.prefs.lh = Number(e.target.value);
-    applyPrefs();
-  });
-  $("settings-font").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-font]");
-    if (!b) return;
-    state.prefs.font = b.dataset.font;
-    applyPrefs();
-  });
-  $("settings-appearance").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-appearance]");
-    if (!b) return;
-    state.prefs.appearance = b.dataset.appearance;
-    applyPrefs();
+  wireAiFields();
+  $("ai-roles").addEventListener("click", e => {
+    const button = e.target.closest("[data-ai-role]");
+    if (button) switchAiRole(button.dataset.aiRole);
   });
   $("ai-tr-proto").addEventListener("click", (e) => {
     const b = e.target.closest("[data-proto]");
@@ -7146,7 +7238,7 @@ function wireEvents() {
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       e.preventDefault();
       if (isSettingsOpen()) closeAiModal();
-      else openAiModal(state.aiTab || "translation");
+      else openAiModal();
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -7261,7 +7353,7 @@ async function refreshUpdatedApp() {
       persistReadingState();
       if (await flushProgress(true) === false) return;
       // Wait for earlier IndexedDB writes to commit. The next shell will
-      // drain this same queue even when the server is on upgrade hold.
+      // drain this same queue after a stale-tab refresh.
       await loadOfflineQueue();
     }
     location.reload();
@@ -7271,6 +7363,7 @@ async function refreshUpdatedApp() {
 }
 
 async function boot() {
+  wireReadingPrefs();
   applyPrefs();
   wireEvents();
   setupGestures();
@@ -7290,6 +7383,7 @@ async function boot() {
       $("update-banner").hidden = false;
     },
   });
+  window.addEventListener("eddy:stale-tab", () => { $("update-banner").hidden = false; });
   $("update-banner").addEventListener("click", refreshUpdatedApp);
   state.pwa.init();
 
@@ -7327,7 +7421,7 @@ async function restoreSession() {
       showPairView("Offline \u2014 connect to your server to pair this browser.");
       return;
     }
-    showPairView();
+    showPairView(err?.httpStatus === 426 ? err.message : "");
   }
 }
 

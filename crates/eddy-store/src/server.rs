@@ -13,6 +13,7 @@ pub struct Device {
     pub created_at: i64,
     pub client_kind: String,
     pub last_seen: Option<i64>,
+    pub last_protocol: Option<u32>,
 }
 
 impl Store {
@@ -78,20 +79,20 @@ impl Store {
         })
     }
 
-    pub fn upgrade_pending(&self) -> Result<bool> {
+    pub fn set_device_protocol(&self, id: &str, protocol: u32) -> Result<()> {
         self.with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE client_kind='pending')",
-                [],
-                |r| r.get(0),
-            )?)
+            c.execute(
+                "UPDATE devices SET last_protocol=?1 WHERE id=?2 AND last_protocol IS NOT ?1",
+                params![protocol, id],
+            )?;
+            Ok(())
         })
     }
 
     pub fn devices(&self) -> Result<Vec<Device>> {
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT id,name,created_at,last_seen,client_kind FROM devices ORDER BY created_at",
+                "SELECT id,name,created_at,last_seen,client_kind,last_protocol FROM devices ORDER BY created_at",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(Device {
@@ -100,6 +101,7 @@ impl Store {
                     created_at: r.get(2)?,
                     last_seen: r.get(3)?,
                     client_kind: r.get(4)?,
+                    last_protocol: r.get(5)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

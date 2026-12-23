@@ -115,8 +115,11 @@ async fn only_a_signed_in_session_gets_in() {
     assert!(csp.contains("style-src 'self'"));
     assert!(csp.contains("img-src 'self'"));
     assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("data:"));
     let html = page.text().await.unwrap();
     assert!(html.contains("Eddy Server"));
+    assert!(html.contains(r#"<svg id="code-qr""#));
+    assert!(html.contains("Copy Pairing Link"));
     assert!(!html.contains(PASSWORD));
 
     // Embedded static assets load with strict types; unknown files 404.
@@ -229,6 +232,227 @@ async fn only_a_signed_in_session_gets_in() {
     let res = browser.post("login", json!({ "password": PASSWORD })).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_incompatible_device_is_blocked_and_admin_shows_each_protocol() {
+    use eddy_server::web::WEB_HEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with_admin(dir.path(), PASSWORD).await;
+    let admin = Browser::new(&server);
+    admin.sign_in().await;
+    let paired = eddy_sync::SyncClient::new(&server.url, None)
+        .unwrap()
+        .pair(&eddy_sync::PairRequest {
+            code: server.code(),
+            device_id: "old".into(),
+            device_name: "Old".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        server.state.store.devices().unwrap()[0].last_protocol,
+        Some(5)
+    );
+
+    // An unclassified pre-migration device may never reconnect.
+    server
+        .state
+        .store
+        .add_device("retired", "Retired", "unused")
+        .unwrap();
+    rusqlite::Connection::open(dir.path().join("eddy.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE devices SET client_kind='pending' WHERE id IN ('retired', 'old')",
+            [],
+        )
+        .unwrap();
+    for version in [None, Some(4)] {
+        let mut req = admin
+            .http
+            .get(format!("{}/v1/info", server.url))
+            .bearer_auth(&paired.token);
+        if let Some(v) = version {
+            req = req.header(PROTOCOL_HEADER, v);
+        }
+        assert_eq!(
+            req.send().await.unwrap().status(),
+            StatusCode::UPGRADE_REQUIRED
+        );
+        let devices = server.state.store.devices().unwrap();
+        let old = devices.iter().find(|d| d.id == "old").unwrap();
+        assert_eq!(old.last_protocol, Some(version.unwrap_or(1)));
+        assert_eq!(old.client_kind, "native");
+    }
+
+    let native_dir = tempfile::tempdir().unwrap();
+    let native = client(native_dir.path());
+    native
+        .connect_server(&server.url, &server.code(), "Current")
+        .await
+        .unwrap();
+    let web = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let session: Value = web
+        .post(format!("{}/api/pair", server.url))
+        .header(WEB_HEADER, "5")
+        .json(&json!({"code":server.code(), "device_name":"Browser"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session.get("upgrade_pending").is_none());
+    let web_id = session["device_id"].as_str().unwrap();
+    let devices = server.state.store.devices().unwrap();
+    assert_eq!(
+        devices
+            .iter()
+            .find(|d| d.id == web_id)
+            .unwrap()
+            .last_protocol,
+        Some(5)
+    );
+    // Simulate an existing browser reconnecting with a new server.
+    server.state.store.set_device_protocol(web_id, 4).unwrap();
+    let note: Value = web
+        .post(format!("{}/api/rpc", server.url))
+        .header(WEB_HEADER, "5")
+        .json(
+            &json!({"cmd":"add.text","args":{"title":"Shared","body":"A new note.","html":false}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    native.refresh().await.unwrap();
+    let id = note["id"].as_str().unwrap();
+    assert_eq!(native.item(id).unwrap().unwrap().item.title, "Shared");
+    native.create_tag("Native edit").unwrap();
+    native.refresh().await.unwrap();
+    assert!(
+        server
+            .state
+            .engine
+            .tags()
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "Native edit")
+    );
+
+    let state = admin.state().await;
+    let devices = state["devices"].as_array().unwrap();
+    for (name, protocol, status) in [
+        ("Old", json!(4), "upgrade_required"),
+        ("Current", json!(5), "compatible"),
+        ("Browser", json!(5), "compatible"),
+        ("Retired", Value::Null, "unknown"),
+    ] {
+        let device = devices.iter().find(|d| d["name"] == name).unwrap();
+        assert_eq!(device.get("last_protocol"), Some(&protocol));
+        assert_eq!(device["protocol_status"], status);
+        if name != "Retired" {
+            assert_eq!(
+                device["client_kind"],
+                if name == "Browser" { "web" } else { "native" }
+            );
+        }
+    }
+    assert_eq!(
+        admin.post("devices/retired/web", json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let res = admin
+        .http
+        .get(format!("{}/v1/info", server.url))
+        .bearer_auth(&paired.token)
+        .header(PROTOCOL_HEADER, 6)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let state = admin.state().await;
+    let old = state["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "old")
+        .unwrap();
+    assert_eq!(old["last_protocol"], 6);
+    assert_eq!(old["protocol_status"], "compatible");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_links_use_the_external_url_or_the_request_origin() {
+    for (configured, forwarded, expected, source) in [
+        (
+            Some("https://CUSTOM.example.com:443/"),
+            Some("proxy.example.com"),
+            "https://custom.example.com",
+            "configured",
+        ),
+        (
+            None,
+            Some("proxy.example.com:8443, internal"),
+            "https://proxy.example.com:8443",
+            "request",
+        ),
+        (None, None, "https://reader.example.com:8787", "request"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start_with_admin_url(dir.path(), PASSWORD, configured).await;
+        let browser = Browser::new(&server);
+        browser.sign_in().await;
+        let state = browser.state().await;
+        assert_eq!(
+            state["service"].get("server_url"),
+            Some(&json!(configured.map(|_| expected)))
+        );
+
+        let mut request = browser
+            .http
+            .post(format!("{}/admin/api/pairing-codes", server.url))
+            .header(ADMIN_HEADER, "1")
+            .header("host", "reader.example.com:8787")
+            .header("x-forwarded-proto", "https, http")
+            .json(&json!({ "minutes": 5 }));
+        if let Some(host) = forwarded {
+            request = request.header("x-forwarded-host", host);
+        }
+        let made: Value = request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = made["code"].as_str().unwrap();
+        assert_eq!(code.len(), 9);
+        assert_eq!(code.as_bytes()[4], b'-');
+        let left = made["expires_at"].as_i64().unwrap() - eddy_model::now_ms();
+        assert!((4 * 60_000..=5 * 60_000).contains(&left));
+        assert_eq!(made["server_url"], expected);
+        assert_eq!(made["server_url_source"], source);
+        let uri = eddy_server::pairing::pairing_uri(expected, code);
+        assert_eq!(made["pairing_uri"], uri);
+        let (size, path) = eddy_server::pairing::qr_svg_path(&uri).unwrap();
+        assert_eq!(made["qr_size"], size);
+        assert_eq!(made["qr_path"], path);
+        server.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

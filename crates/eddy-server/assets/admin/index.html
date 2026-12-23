@@ -162,13 +162,26 @@
           </div>
         </header>
 
-        <section id="code-box" class="panel code-panel" hidden>
-          <div class="code-row">
-            <span id="code" class="code-value mono"></span>
-            <button id="copy-code" type="button" class="btn">Copy</button>
-            <span id="code-note" class="muted small"></span>
+        <section id="code-box" class="panel code-panel" aria-label="Pair a device" hidden>
+          <svg id="code-qr" role="img" aria-label="Scan to pair with Eddy" shape-rendering="crispEdges"></svg>
+          <div class="code-details">
+            <div class="code-row">
+              <span id="code" class="code-value mono"></span>
+              <span id="code-note" class="muted small"></span>
+            </div>
+            <div class="code-row">
+              <button id="copy-code" type="button" class="btn">Copy Code</button>
+              <button id="copy-link" type="button" class="btn">Copy Pairing Link</button>
+            </div>
+            <input id="code-copy" type="text" readonly aria-label="Copy manually" hidden>
+            <div class="code-row">
+              <span class="muted small">Server URL</span>
+              <span id="code-url" class="mono"></span>
+              <span id="code-source" class="badge-chip"></span>
+            </div>
+            <p id="code-help" class="small"></p>
+            <p class="muted small">Keep the code and link private. Pairing works once and grants full library access.</p>
           </div>
-          <p class="muted small code-help">Enter this code in Eddy under Settings → Accounts. It works once and grants full library access.</p>
         </section>
 
         <section class="panel" aria-labelledby="h-paired">

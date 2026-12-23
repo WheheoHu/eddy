@@ -3,8 +3,8 @@ import SwiftUI
 
 struct MobileAddForm: View {
     let action: MobileAction
-    let engine: EddyEngine
-    let status: StatusView?
+    @Environment(MobileModel.self) private var store
+    private var status: StatusView? { store.status }
     let settings: () -> Void
     let saved: (String) -> Void
     let subscribed: (String) -> Void
@@ -84,7 +84,7 @@ struct MobileAddForm: View {
             }
         }
         .onAppear {
-            guard action == .feed else { return }
+            guard action == .feed, let engine = store.engine else { return }
             let sources = (try? engine.sources()) ?? []
             folders = Array(Set(sources.filter { !$0.saved }.compactMap(\.category))).sorted()
         }
@@ -95,12 +95,14 @@ struct MobileAddForm: View {
         switch action {
         case .web:
             request.run("Saving page…", failure: "Couldn’t save this page. Check the URL and your connection.") {
+                guard let engine = store.engine else { throw CancellationError() }
                 let item = try await engine.saveUrl(url: url)
                 saved(item.id)
             }
         case .feed:
             let name = folder.mobileTrimmed
             request.run("Subscribing…", failure: "Couldn’t subscribe. Check the address and your FreshRSS account.") {
+                guard let engine = store.engine else { throw CancellationError() }
                 let result = try await engine.addFeed(url: url, folder: name.isEmpty ? nil : name)
                 subscribed(result.sourceId)
             }
@@ -111,6 +113,7 @@ struct MobileAddForm: View {
                 targetLanguage: target.isEmpty ? nil : target, cookiesFromBrowser: nil
             )
             request.run("Submitting video…", failure: "Couldn’t queue this video. Check the URL and server video settings.") {
+                guard let engine = store.engine else { throw CancellationError() }
                 queued(try await engine.startVideoJob(request: options))
             }
         case .jobs, .settings: break

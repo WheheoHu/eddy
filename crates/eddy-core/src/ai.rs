@@ -100,14 +100,35 @@ fn origin(url: &str) -> Result<String> {
 }
 
 impl AiRole {
-    fn origin(self, settings: &AiSettings) -> Result<Option<String>> {
+    pub(crate) fn local_enabled(self, settings: &AiSettings, server_role: bool) -> bool {
+        server_role
+            || match self {
+                Self::Translation => settings.local_translation_enabled,
+                Self::Summary => settings.local_summary_enabled,
+            }
+    }
+
+    pub(crate) fn disabled(self) -> EngineError {
+        let (role, page) = match self {
+            Self::Translation => ("translation", "Translation"),
+            Self::Summary => ("summary", "Summaries"),
+        };
+        EngineError::Invalid(format!(
+            "Local {role} provider is disabled. Enable it in {page} settings or connect an Eddy Server."
+        ))
+    }
+
+    pub(crate) fn provider(self, settings: &AiSettings) -> Option<&ProviderSettings> {
         match self {
-            Self::Translation => &settings.translation_provider,
-            Self::Summary => &settings.summary_provider,
+            Self::Translation => settings.translation_provider.as_ref(),
+            Self::Summary => settings.summary_provider.as_ref(),
         }
-        .as_ref()
-        .map(|p| origin(&p.base_url))
-        .transpose()
+    }
+
+    fn origin(self, settings: &AiSettings) -> Result<Option<String>> {
+        self.provider(settings)
+            .map(|p| origin(&p.base_url))
+            .transpose()
     }
 
     fn index(self) -> usize {
@@ -389,7 +410,8 @@ fn today() -> String {
 struct Limited<'a> {
     inner: ChatProvider,
     gate: Arc<Semaphore>,
-    store: &'a eddy_store::Store,
+    executor: &'a Inner,
+    config: ProviderSettings,
     role: AiRole,
     limit: Option<u32>,
     run: Option<&'a TranslationRun>,
@@ -414,10 +436,26 @@ impl Provider for Limited<'_> {
         {
             return Err(AiError::Config("Translation paused.".into()));
         }
+        // A request may have waited for a slot or a previous batch while
+        // the user disabled this role or changed its provider.
+        let current = self
+            .executor
+            .ai_settings()
+            .map_err(|e| AiError::Config(e.to_string()))?;
+        if !self
+            .role
+            .local_enabled(&current, self.executor.options.server_role)
+        {
+            return Err(AiError::Config(self.role.disabled().to_string()));
+        }
+        if self.role.provider(&current) != Some(&self.config) {
+            return Err(AiError::Config("AI provider changed.".into()));
+        }
+        let store = &self.executor.store;
         let day = self.role.usage_day_key();
         let reserved = match self.limit {
-            Some(limit) => self.store.reserve_ai_usage(&day, limit),
-            None => self.store.add_ai_usage(&day, 1).map(|_| true),
+            Some(limit) => store.reserve_ai_usage(&day, limit),
+            None => store.add_ai_usage(&day, 1).map(|_| true),
         }
         .map_err(|e| AiError::Config(e.to_string()))?;
         if !reserved {
@@ -657,6 +695,8 @@ impl Inner {
 
     fn save_execution_settings(&self, a: &AiSettings) -> Result<()> {
         let local = serde_json::json!({
+            "local_translation_enabled": a.local_translation_enabled,
+            "local_summary_enabled": a.local_summary_enabled,
             "translation_provider":a.translation_provider, "summary_provider":a.summary_provider,
             "translation_daily_limit":a.translation_daily_limit,"summary_daily_limit":a.summary_daily_limit
         });
@@ -670,6 +710,8 @@ impl Inner {
         let mut shared = serde_json::to_value(settings)?;
         if let Some(map) = shared.as_object_mut() {
             for key in [
+                "local_translation_enabled",
+                "local_summary_enabled",
                 "translation_provider",
                 "summary_provider",
                 "translation_daily_limit",
@@ -693,6 +735,8 @@ impl Inner {
         let mut shared = self.shared_settings()?;
         if let Some(raw) = self.store.meta_get(EXECUTION_SETTINGS)? {
             let own: AiSettings = serde_json::from_str(&raw)?;
+            shared.local_translation_enabled = own.local_translation_enabled;
+            shared.local_summary_enabled = own.local_summary_enabled;
             shared.translation_provider = own.translation_provider;
             shared.summary_provider = own.summary_provider;
             shared.translation_daily_limit = own.translation_daily_limit;
@@ -720,19 +764,22 @@ impl Inner {
     ) -> Result<(AiSettings, Limited<'a>)> {
         let _lock = self.ai_config.lock();
         let settings = self.read_settings()?;
-        let (provider_cfg, missing_provider_msg, missing_key_msg) = match role {
+        if !role.local_enabled(&settings, self.options.server_role) {
+            return Err(role.disabled());
+        }
+        let (missing_provider_msg, missing_key_msg) = match role {
             AiRole::Translation => (
-                settings.translation_provider.as_ref(),
                 "还没有在 Translation 设置里配置翻译模型服务。",
                 "还没有在 Translation 设置里填写 API Key。",
             ),
             AiRole::Summary => (
-                settings.summary_provider.as_ref(),
                 "还没有在 Summaries 设置里配置摘要模型服务。",
                 "还没有在 Summaries 设置里填写 API Key。",
             ),
         };
-        let p = provider_cfg.ok_or_else(|| EngineError::Invalid(missing_provider_msg.into()))?;
+        let p = role
+            .provider(&settings)
+            .ok_or_else(|| EngineError::Invalid(missing_provider_msg.into()))?;
         let keys = self.read_keys(&settings)?;
         let key = keys[role.index()]
             .as_ref()
@@ -743,13 +790,18 @@ impl Inner {
         let limited = Limited {
             inner: provider,
             gate: self.role_gate(role, p.concurrency()),
-            store: &self.store,
+            executor: self,
+            config: p.clone(),
             role,
             run,
-            limit: automatic.then_some(match role {
-                AiRole::Translation => settings.translation_daily_limit,
-                AiRole::Summary => settings.summary_daily_limit,
-            }),
+            limit: if automatic {
+                match role {
+                    AiRole::Translation => settings.translation_daily_limit,
+                    AiRole::Summary => settings.summary_daily_limit,
+                }
+            } else {
+                None
+            },
         };
         Ok((settings, limited))
     }
@@ -798,7 +850,7 @@ impl Inner {
         let (settings, provider) =
             self.provider_for(AiRole::Translation, opts.automatic, Some(run))?;
         let (doc, title) = self.ai_document(item_id)?;
-        plan.validate(&doc.version.hash, &settings)?;
+        plan.validate(&doc.version.hash, &settings, self.options.server_role)?;
         let segments = article_segments(&doc.document, title);
         let target = settings.target_language.clone();
         let identity = provider.cache_identity();
@@ -1101,7 +1153,7 @@ impl Inner {
         let _held = request.lock().await;
         let (settings, provider) = self.provider_for(AiRole::Summary, opts.automatic, Some(run))?;
         let (doc, title) = self.ai_document(item_id)?;
-        plan.validate(&doc.version.hash, &settings)?;
+        plan.validate(&doc.version.hash, &settings, self.options.server_role)?;
         let lang = settings.summary_language.clone();
         if !opts.force
             && let Some(summary) = self
@@ -1250,13 +1302,16 @@ impl Inner {
         };
         let jobs = self.auto_jobs(&settings, vec![item_id.to_string()]);
         let trans_within_budget = || {
-            self.role_usage_today(AiRole::Translation)
-                .unwrap_or(u32::MAX)
-                < settings.translation_daily_limit
+            settings.translation_daily_limit.is_none_or(|cap| {
+                self.role_usage_today(AiRole::Translation)
+                    .unwrap_or(u32::MAX)
+                    < cap
+            })
         };
         let sum_within_budget = || {
-            self.role_usage_today(AiRole::Summary).unwrap_or(u32::MAX)
-                < settings.summary_daily_limit
+            settings
+                .summary_daily_limit
+                .is_none_or(|cap| self.role_usage_today(AiRole::Summary).unwrap_or(u32::MAX) < cap)
         };
         let asks = |action| jobs.iter().any(|(_, a)| *a == action);
         let shown = (
@@ -1283,9 +1338,13 @@ impl Inner {
             return jobs;
         }
         let paired = self.hub_client().is_some();
-        let trans_ready = paired
-            || (settings.translation_provider.is_some() && self.has_role_key(AiRole::Translation));
-        let sum_ready = settings.summary_provider.is_some() && self.has_role_key(AiRole::Summary);
+        let local_ready = |role: AiRole| {
+            role.local_enabled(settings, self.options.server_role)
+                && role.provider(settings).is_some()
+                && self.has_role_key(role)
+        };
+        let trans_ready = paired || local_ready(AiRole::Translation);
+        let sum_ready = local_ready(AiRole::Summary);
         if !paired && !trans_ready && !sum_ready {
             return jobs;
         }
@@ -1815,6 +1874,8 @@ mod origin_tests {
 
     fn settings(url: &str) -> AiSettings {
         AiSettings {
+            local_translation_enabled: true,
+            local_summary_enabled: true,
             translation_provider: Some(provider(url)),
             summary_provider: Some(provider(url)),
             ..Default::default()

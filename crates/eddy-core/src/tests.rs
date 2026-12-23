@@ -1264,6 +1264,8 @@ fn configure_ai_with(engine: &Engine, llm: &MockServer, rules: Vec<AutoRule>, co
     };
     engine
         .set_ai_settings(AiSettings {
+            local_translation_enabled: true,
+            local_summary_enabled: true,
             translation_provider: Some(provider.clone()),
             summary_provider: Some(provider),
             rules,
@@ -3271,6 +3273,8 @@ async fn split_translation_and_summary_providers_use_independent_keys_quotas_and
     // Configure distinct OpenAI translation endpoint and Gemini summary endpoint.
     engine
         .set_ai_settings(AiSettings {
+            local_translation_enabled: true,
+            local_summary_enabled: true,
             translation_provider: Some(ProviderSettings {
                 protocol: crate::AiProtocol::OpenAi,
                 base_url: trans_llm.uri(),
@@ -3278,7 +3282,7 @@ async fn split_translation_and_summary_providers_use_independent_keys_quotas_and
                 max_concurrency: 2,
             }),
             target_language: "日本語".into(),
-            translation_daily_limit: 50,
+            translation_daily_limit: Some(50),
             summary_provider: Some(ProviderSettings {
                 protocol: crate::AiProtocol::Gemini,
                 base_url: format!("{}/v1beta", sum_llm.uri()),
@@ -3286,7 +3290,7 @@ async fn split_translation_and_summary_providers_use_independent_keys_quotas_and
                 max_concurrency: 1,
             }),
             summary_language: "简体中文".into(),
-            summary_daily_limit: 10,
+            summary_daily_limit: Some(10),
             ..Default::default()
         })
         .unwrap();
@@ -4375,11 +4379,9 @@ async fn sync_blocks_are_distinct_from_reachability_and_clear_after_sync() {
         let state = engine.status().unwrap();
         assert_eq!(state.server_online, status != 503);
         match state.sync_block.unwrap() {
-            SyncBlock::UpgradePending { message } => {
-                assert!(message.starts_with("Waiting") && message == error)
-            }
             SyncBlock::UpgradeRequired { message } => {
-                assert!(message.starts_with("Update") && message == error)
+                assert_eq!(status, 426);
+                assert_eq!(message, error);
             }
             SyncBlock::Revoked { .. } => assert_eq!(status, 401),
             SyncBlock::Offline { .. } => assert_eq!(status, 503),
@@ -4507,6 +4509,253 @@ fn automatic_ai() -> RunOptions {
     }
 }
 
+fn reading_rules() -> Vec<AutoRule> {
+    [AutoAction::Translate, AutoAction::Summarize]
+        .into_iter()
+        .map(|action| AutoRule {
+            scope: RuleScope::All,
+            action,
+            min_chars: 0,
+            only_foreign: false,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn execution_settings_migrate_locally_and_never_enter_shared_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let store = &engine.inner.store;
+    let legacy = json!({
+        "translation_provider":{"base_url":"https://example.org/v1","model":"local","max_concurrency":3},
+        "summary_provider":null, "translation_daily_limit":100, "summary_daily_limit":0
+    });
+    store
+        .meta_set("ai.execution.v4", &legacy.to_string())
+        .unwrap();
+    let mut settings = engine.ai_settings().unwrap();
+    assert!(settings.local_translation_enabled && !settings.local_summary_enabled);
+    assert_eq!(
+        (
+            settings.translation_daily_limit,
+            settings.summary_daily_limit
+        ),
+        (Some(100), Some(0))
+    );
+    settings.rules = reading_rules();
+    engine.set_ai_settings(settings.clone()).unwrap();
+    let op = store
+        .unuploaded_ops(100)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.op.entity == eddy_model::Entity::Setting && r.op.entity_id == "ai")
+        .unwrap()
+        .op;
+    let shared = op.value.as_object().unwrap();
+    assert_eq!(shared["rules"], json!(settings.rules));
+    for field in [
+        "translation_provider",
+        "summary_provider",
+        "local_translation_enabled",
+        "local_summary_enabled",
+        "translation_daily_limit",
+        "summary_daily_limit",
+    ] {
+        assert!(!shared.contains_key(field), "{field}");
+    }
+    let cursor = engine.server_cursor().unwrap();
+    settings.local_translation_enabled = false;
+    settings.translation_daily_limit = None;
+    settings.summary_daily_limit = Some(12);
+    engine.set_ai_settings(settings.clone()).unwrap();
+    assert_eq!(engine.server_cursor().unwrap(), cursor);
+    drop(engine);
+    assert_eq!(open(dir.path()).ai_settings().unwrap(), settings);
+}
+
+#[tokio::test]
+async fn local_switches_keep_credentials_and_only_block_the_selected_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(MemoryPlatform::default());
+    let engine = open_with(dir.path(), platform.clone());
+    let id = long_article(&engine, "forests").await;
+    let llm = mock_llm().await;
+    configure_ai_with(&engine, &llm, reading_rules(), 2);
+    let original = engine.ai_settings().unwrap();
+    let mut disabled = original.clone();
+    disabled.local_translation_enabled = false;
+    engine.set_ai_settings(disabled.clone()).unwrap();
+    assert_eq!(engine.reader_rules(&id).unwrap(), (false, true));
+    assert!(!engine.ai_plan(&id, false).unwrap().ready);
+    assert!(engine.ai_plan(&id, true).unwrap().ready);
+    disabled.local_summary_enabled = false;
+    engine.set_ai_settings(disabled.clone()).unwrap();
+    drop(engine);
+
+    let engine = open_with(dir.path(), platform);
+    let snapshot = engine.ai_settings_snapshot().unwrap();
+    assert_eq!(snapshot.settings, disabled);
+    assert!(snapshot.has_translation_key && snapshot.has_summary_key);
+    assert_eq!(engine.reader_rules(&id).unwrap(), (false, false));
+    for error in [
+        engine.translate(&id, false, None).await.unwrap_err(),
+        engine
+            .translate_text("live", vec![], None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, EngineError::Invalid(m) if m.contains("Local translation provider is disabled"))
+        );
+    }
+    for error in [
+        engine.summarize(&id, false).await.unwrap_err(),
+        engine
+            .summarize_page("https://example.org", "<p>Text</p>")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, EngineError::Invalid(m) if m.contains("Local summary provider is disabled"))
+        );
+    }
+    assert_eq!(model_calls(&llm).await, 0);
+    for role in [AiRole::Translation, AiRole::Summary] {
+        let result = engine
+            .test_provider_connection(
+                role,
+                role.provider(&disabled).unwrap().clone(),
+                None,
+                "Chinese",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!((result.passed, result.total), (2, 2));
+    }
+    assert_eq!(engine.ai_usage_today().unwrap(), 0);
+    engine.set_ai_settings(original).unwrap();
+    assert!(engine.translate(&id, false, None).await.unwrap().complete);
+    assert_eq!(
+        engine.summarize(&id, false).await.unwrap().summary.tldr,
+        "一句话"
+    );
+}
+
+#[tokio::test]
+async fn disabled_local_providers_route_to_the_paired_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let id = long_article(&engine, "forests").await;
+    let llm = mock_llm().await;
+    configure_ai(&engine, &llm, reading_rules());
+    let mut settings = engine.ai_settings().unwrap();
+    settings.local_translation_enabled = false;
+    settings.local_summary_enabled = false;
+    engine.set_ai_settings(settings).unwrap();
+    let hub = MockServer::start().await;
+    mock_reader_ai(&hub, |req| eddy_sync::AiReply {
+        matched: true,
+        ready: true,
+        complete: true,
+        finished: true,
+        provider: "remote".into(),
+        summary: req.summary.then(|| json!({"tldr":"Remote","points":[]})),
+        segments: [("p".into(), "Remote".into())].into(),
+        ..Default::default()
+    })
+    .await;
+    attach_mock_hub(&engine, &hub);
+    assert_eq!(engine.reader_rules(&id).unwrap(), (true, true));
+    assert_eq!(
+        engine
+            .translate_routed(&id, automatic_ai(), None)
+            .await
+            .unwrap()
+            .segments["p"],
+        "Remote"
+    );
+    assert_eq!(
+        engine.summarize(&id, false).await.unwrap().summary.tldr,
+        "Remote"
+    );
+    assert_eq!(model_calls(&llm).await, 0);
+    assert_eq!(engine.ai_usage_today().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn disabling_or_changing_a_provider_stops_the_next_batch_before_charging() {
+    for disable in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let llm = mock_llm().await;
+        configure_ai(&engine, &llm, vec![]);
+        let id = long_article(&engine, "forests").await;
+        let editor = engine.clone();
+        let update: BatchCallback = Arc::new(move |_| {
+            let mut settings = editor.ai_settings().unwrap();
+            if disable {
+                settings.local_translation_enabled = false;
+            } else {
+                settings.translation_provider.as_mut().unwrap().model = "new".into();
+            }
+            editor.set_ai_settings(settings).unwrap();
+        });
+        assert!(matches!(
+            engine.translate(&id, false, Some(update)).await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert_eq!(model_calls(&llm).await, 1);
+        assert_eq!(engine.ai_usage_today().unwrap(), 1);
+        assert!(!engine.cached_translation(&id).unwrap().unwrap().complete);
+    }
+}
+
+#[tokio::test]
+async fn zero_pauses_only_automatic_work_and_unlimited_still_counts_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let id = long_article(&engine, "forests").await;
+    let next = long_article(&engine, "rivers").await;
+    let llm = mock_llm().await;
+    configure_ai(&engine, &llm, reading_rules());
+    let unlimited = engine.ai_settings().unwrap();
+    let mut paused = unlimited.clone();
+    paused.translation_daily_limit = Some(0);
+    paused.summary_daily_limit = Some(0);
+    engine.set_ai_settings(paused).unwrap();
+    assert_eq!(engine.inner.auto_ai_on_open(&id), (false, false));
+    assert!(
+        engine
+            .translate_routed(&id, automatic_ai(), None)
+            .await
+            .is_err()
+    );
+    assert!(engine.summarize_routed(&id, automatic_ai()).await.is_err());
+    assert_eq!(model_calls(&llm).await, 0);
+    assert!(engine.translate(&id, false, None).await.unwrap().complete);
+    engine.summarize(&id, false).await.unwrap();
+    let before = engine.ai_usage_today().unwrap();
+    engine.set_ai_settings(unlimited).unwrap();
+    assert_eq!(engine.inner.auto_ai_on_open(&next), (true, true));
+    assert!(
+        engine
+            .translate_routed(&next, automatic_ai(), None)
+            .await
+            .unwrap()
+            .complete
+    );
+    engine
+        .summarize_routed(&next, automatic_ai())
+        .await
+        .unwrap();
+    assert!(engine.ai_usage_today().unwrap() > before);
+    assert_eq!(
+        engine.ai_usage_today().unwrap() as usize,
+        model_calls(&llm).await
+    );
+}
+
 #[tokio::test]
 async fn cancellation_during_probe_or_claim_stops_before_local_dispatch() {
     use eddy_sync::{AiAction::*, AiReply};
@@ -4620,7 +4869,7 @@ async fn zero_local_budget_routes_to_server_and_leave_only_detaches() {
         let llm = mock_llm().await;
         configure_ai(&engine, &llm, vec![]);
         let mut settings = engine.ai_settings().unwrap();
-        settings.translation_daily_limit = 0;
+        settings.translation_daily_limit = Some(0);
         engine.set_ai_settings(settings).unwrap();
         let id = long_article(&engine, "forests").await;
         let hub = MockServer::start().await;
@@ -4674,7 +4923,7 @@ async fn automatic_quota_pauses_mid_article_and_manual_resume_works() {
     let llm = mock_llm().await;
     configure_ai_with(&engine, &llm, vec![], 3);
     let mut settings = engine.ai_settings().unwrap();
-    settings.translation_daily_limit = 1;
+    settings.translation_daily_limit = Some(1);
     engine.set_ai_settings(settings).unwrap();
     let id = long_article(&engine, "forests").await;
     let partial = engine
@@ -4700,8 +4949,8 @@ async fn concurrent_automatic_articles_share_a_hard_per_role_limit() {
     let llm = mock_llm().await;
     configure_ai(&engine, &llm, vec![]);
     let mut settings = engine.ai_settings().unwrap();
-    settings.translation_daily_limit = 2;
-    settings.summary_daily_limit = 1;
+    settings.translation_daily_limit = Some(2);
+    settings.summary_daily_limit = Some(1);
     engine.set_ai_settings(settings).unwrap();
     let a = long_article(&engine, "forests").await;
     let b = long_article(&engine, "rivers").await;
@@ -4736,7 +4985,7 @@ async fn automatic_format_retry_cannot_bypass_limit() {
         .await;
     configure_ai(&engine, &llm, vec![]);
     let mut settings = engine.ai_settings().unwrap();
-    settings.translation_daily_limit = 1;
+    settings.translation_daily_limit = Some(1);
     engine.set_ai_settings(settings).unwrap();
     let id = long_article(&engine, "forests").await;
     let partial = engine

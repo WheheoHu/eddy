@@ -16,6 +16,20 @@ public enum EddyCore {
             defaultCacheLimit: cacheLimit
         )
     }
+
+    /// Returns the profile and engine together so callers can associate updates with the right library.
+    public static func openActive(
+        store: EddyProfileStore = .shared, cacheLimit: UInt64 = 2 * 1024 * 1024 * 1024
+    ) throws -> (EddyProfile, EddyEngine) {
+        try store.openActiveEngine(cacheLimit: cacheLimit)
+    }
+
+    /// Opens a library without changing the stored selection.
+    public static func open(
+        profile: EddyProfile, store: EddyProfileStore = .shared, cacheLimit: UInt64 = 2 * 1024 * 1024 * 1024
+    ) throws -> EddyEngine {
+        try store.openEngine(for: profile, cacheLimit: cacheLimit)
+    }
 }
 
 public extension BlockKindView {

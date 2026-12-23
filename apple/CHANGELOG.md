@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- On iPhone and iPad, scan an Eddy Server QR code or open a `eddy://pair` link to pair your current library or add a new one after confirming the server address.
+- Multi-server and multi-library profiles on Mac, iPhone and iPad: manage multiple Eddy Server or local libraries in Settings → Accounts & Servers (iOS: Servers & Libraries) and switch libraries quickly from the sidebar footer, with isolated local storage and Keychain credentials per profile while preserving existing libraries on upgrade.
+- Unified 4-preset Page Margin (`Compact`, `Standard`, `Wide`, `Extra Wide`) stored per device across Mac, iPhone and iPad in both the Reader Typography panel and Reading settings (Mac migrates existing `reader.width` preferences automatically).
+- Independent `Enable Local Provider` toggles for Translation and Summaries (default off; existing configured local providers stay enabled). Turning a local provider off hides local endpoint fields and priority controls while keeping saved provider settings and Keychain API keys intact.
+- Optional `Daily Limit` toggle for automatic Translation and Summary requests (default off = unlimited), showing daily request caps and today’s usage only when enabled.
+- Direct 8-language dropdown picker (`简体中文`, `繁體中文`, `English`, `日本語`, `한국어`, `Français`, `Deutsch`, `Español`, plus `Other…` for custom input) across Translation, Summaries and Video settings on Mac, iPhone and iPad.
 - Comfort reading appearance is now available on Mac as well as iPhone and iPad, and automatically switches to a dimmed warm-paper palette (without switching to a dark background) when the app is in Dark Mode.
 - Click or tap article and table images on Mac, iPhone and iPad to view them fullscreen with zoom, pan, multi-image switching, captions and animated GIF playback. Press Esc on Mac or iPad keyboards, or swipe down on iPhone and iPad, to close.
 - Explicit Unread, Reading and Read states on Mac, iPhone and iPad: adds a Reading filter alongside Starred, Unread and All, keeps opened unread articles unread until you scroll or finish single-screen items, and sets progress to 100% when marked Read.
@@ -85,6 +91,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Reorganized iOS and iPadOS Settings into native grouped lists across four sections (`Accounts & Sync`, `Reading`, `AI`, `Storage & About`), embedding Translation Rules directly inside Translation settings and Summary & Tagging Rules inside Summaries settings, with labeled layout and language pickers.
+- Reorganized macOS Settings into cleaner grouped tabs (`Accounts & Servers`, `Reading`, `Capture & Rules` including Website Sign-ins, `Storage`, `Translation`, `Summaries`, `Video`, `Agents`, and `Shortcuts & About`) and enabled hot library switching without restarting the app.
+- Removed the cross-device sync pause state in favor of per-device protocol compatibility checks.
 - On iPhone Duo in half-fold portrait, the screen now stays in top-and-bottom split with the reader above the hinge and three horizontal panes below (sidebar, middle list and trackpad); swipe horizontally on the bottom middle pane or tap its sidebar button to animate between Sidebar + List and List + Trackpad.
 - On an unfolded iPhone Duo in landscape, dragging the middle-pane divider past minimum width now adds rubber-band resistance, haptic detents and a floating cue showing whether releasing reflows at minimum width or enters full-screen reading.
 - On iPhone and iPad, Gallery images now support pinch-to-zoom, panning while zoomed, animated GIF playback and Esc to close.
@@ -158,6 +167,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed iOS Sign Out and Erase timing out with “Couldn’t Open Library” after 15 seconds by deterministically dismissing sheets and releasing active tasks, icon loaders and reader sessions before reopening.
 - On iPhone and iPad, Saved Media items now open and play inline (images, animated GIFs, videos and embeds) from Feeds and Library with fullscreen zoom, article video posters and direct media links play natively on tap, and local-network HTTP media and web content work on physical devices.
 - Saved Web and other standalone collection entries now step through their surrounding list or shelf order on Mac (Three-Pane and Library) and iPhone/iPad instead of showing "End of article" on every item.
 - On Mac, iPhone and iPad, opening links or original web pages inside Eddy while Comfort mode is active now matches the app’s light or dark appearance instead of framing the embedded browser in Comfort colors.

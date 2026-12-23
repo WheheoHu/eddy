@@ -237,15 +237,21 @@ impl FromRequestParts<Arc<AppState>> for WebDevice {
                     .store
                     .confirm_device(&device_id, true)
                     .map_err(ApiError::internal)?;
+                state
+                    .store
+                    .set_device_protocol(&device_id, eddy_sync::PROTOCOL_VERSION)
+                    .map_err(ApiError::internal)?;
                 // v3's offline queue drops most 4xx responses. It explicitly
                 // preserves 503s, so an old tab can reload without losing edits.
+                // Keep "Upgrade pending" so older bundles show the refresh hint.
                 if parts.method != Method::GET
                     && parts.method != Method::HEAD
-                    && (parts.headers.get(WEB_HEADER).is_none_or(|h| h != "5")
-                        || (parts.uri.path() != "/api/logout"
-                            && state.store.upgrade_pending().map_err(ApiError::internal)?))
+                    && parts.headers.get(WEB_HEADER).is_none_or(|h| h != "5")
                 {
-                    return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Upgrade pending. Refresh Eddy and check paired devices. Offline changes are kept.".into()));
+                    return Err(ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Upgrade pending. Refresh this Eddy tab to continue. Offline changes are kept.".into(),
+                    ));
                 }
                 Ok(WebDevice { device_id })
             }
@@ -447,7 +453,6 @@ struct WebPairRequest {
 
 #[derive(Serialize)]
 struct SessionView {
-    upgrade_pending: bool,
     device_id: String,
     device_name: String,
     server_id: String,
@@ -467,7 +472,6 @@ fn build_session(s: &AppState, device_id: &str) -> Result<SessionView, ApiError>
     let overview = s.engine.server_overview().map_err(ApiError::internal)?;
     let cursor = s.engine.server_cursor().unwrap_or(0);
     Ok(SessionView {
-        upgrade_pending: s.store.upgrade_pending().map_err(ApiError::internal)?,
         device_id: device_id.to_string(),
         device_name: s.device_name(device_id),
         server_id: s.server_id.clone(),
@@ -541,6 +545,9 @@ async fn pair(
         .map_err(ApiError::internal)?;
     s.store
         .confirm_device(&device_id, true)
+        .map_err(ApiError::internal)?;
+    s.store
+        .set_device_protocol(&device_id, eddy_sync::PROTOCOL_VERSION)
         .map_err(ApiError::internal)?;
     tracing::info!("web device paired: {name}");
     let body = build_session(&s, &device_id)?;
@@ -928,6 +935,8 @@ struct AiSettingsViewDto {
     has_summary_key: bool,
     translation_configured: bool,
     summary_configured: bool,
+    translation_usage_today: u32,
+    summary_usage_today: u32,
     max_concurrency_limit: u32,
 }
 
@@ -960,6 +969,14 @@ fn build_ai_settings_view(s: &AppState) -> Result<AiSettingsViewDto, ApiError> {
         has_summary_key,
         translation_configured,
         summary_configured,
+        translation_usage_today: s
+            .engine
+            .ai_role_usage_today(AiRole::Translation)
+            .map_err(map_engine_error)?,
+        summary_usage_today: s
+            .engine
+            .ai_role_usage_today(AiRole::Summary)
+            .map_err(map_engine_error)?,
         max_concurrency_limit: MAX_CONCURRENCY,
     })
 }
@@ -1018,6 +1035,17 @@ struct UpdateAiSettingsRequest {
     reuse_translation_key: bool,
     #[serde(default)]
     reuse_summary_key: bool,
+    #[serde(default, deserialize_with = "present_limit")]
+    translation_daily_limit: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "present_limit")]
+    summary_daily_limit: Option<Option<u32>>,
+    #[serde(default)]
+    rules: Option<Vec<eddy_core::AutoRule>>,
+}
+
+// Omitting the field keeps its old value. Explicit null removes the cap.
+fn present_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(d).map(Some)
 }
 
 fn key_action(key: Option<String>, reuse: bool) -> Result<AiKeyAction, ApiError> {
@@ -1047,17 +1075,36 @@ async fn save_ai_settings(
     } else {
         key_action(req.summary_key, req.reuse_summary_key)?
     };
+    if let Some(rules) = &req.rules {
+        for rule in rules {
+            match &rule.scope {
+                eddy_core::RuleScope::Source { id } if id.trim().is_empty() => {
+                    return Err(ApiError::bad("Choose a source for the automatic rule."));
+                }
+                eddy_core::RuleScope::Category { name } if name.trim().is_empty() => {
+                    return Err(ApiError::bad("Choose a category for the automatic rule."));
+                }
+                _ => {}
+            }
+        }
+    }
     let updated = AiSettings {
+        local_translation_enabled: req.translation_provider.is_some(),
+        local_summary_enabled: req.summary_provider.is_some(),
         translation_provider: req.translation_provider.map(Into::into),
         target_language: req.target_language,
         glossary: req.glossary,
         sync_translations: req.sync_translations,
-        translation_daily_limit: current.translation_daily_limit,
+        translation_daily_limit: req
+            .translation_daily_limit
+            .unwrap_or(current.translation_daily_limit),
         summary_provider: req.summary_provider.map(Into::into),
         summary_language: req.summary_language,
         sync_summaries: req.sync_summaries,
-        summary_daily_limit: current.summary_daily_limit,
-        rules: current.rules,
+        summary_daily_limit: req
+            .summary_daily_limit
+            .unwrap_or(current.summary_daily_limit),
+        rules: req.rules.unwrap_or(current.rules),
     };
     s.engine
         .commit_ai_settings(updated, translation, summary)

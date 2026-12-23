@@ -579,141 +579,42 @@
     </header>
 
     <div class="settings-tabs-wrap">
-      <div class="segmented full" id="ai-tabs">
-        <button type="button" class="grow active" data-ai-tab="translation">Translation</button>
-        <button type="button" class="grow" data-ai-tab="summary">Summaries</button>
-        <button type="button" class="grow" data-ai-tab="reading">Reading</button>
-        <button type="button" class="grow" data-ai-tab="device">Device</button>
+      <div class="segmented full" id="ai-tabs" role="group" aria-label="Settings">
+        <button type="button" class="grow active" data-ai-tab="reading">Reading</button>
+        <button type="button" class="grow" data-ai-tab="ai">Server AI</button>
+        <button type="button" class="grow" data-ai-tab="device">Offline &amp; Device</button>
       </div>
     </div>
 
-    <datalist id="ai-lang-datalist">
-      <option value="简体中文"></option>
-      <option value="繁體中文"></option>
-      <option value="English"></option>
-      <option value="日本語"></option>
-    </datalist>
-
-    <form id="ai-form" class="settings-form">
-      <div id="ai-pane-translation" class="stack-md" data-ai-pane="translation">
-        <label>Translation layout on this device
-          <select id="preferred-translation"><option value="bilingual">Bilingual</option><option value="translation">Translation only</option></select>
-        </label>
-        <div class="stack-sm">
-          <span class="field-label">Protocol</span>
-          <div class="segmented full" id="ai-tr-proto">
-            <button type="button" class="grow active" data-proto="auto">Auto</button>
-            <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
-            <button type="button" class="grow" data-proto="gemini">Gemini</button>
-          </div>
-        </div>
-
+    <template id="ai-rule-template">
+      <div class="settings-card stack-sm ai-rule">
         <label class="field">
-          <span class="field-label">API URL</span>
-          <input id="ai-tr-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+          <span class="field-label">Scope</span>
+          <select class="input rule-scope"></select>
         </label>
-
-        <label class="field">
-          <span class="field-label">Model</span>
-          <input id="ai-tr-model" class="input" type="text" placeholder="gpt-4.1-mini" autocomplete="off">
-        </label>
-
-        <div class="field">
-          <span class="field-label">API Key (encrypted on server)</span>
-          <div class="row">
-            <input id="ai-tr-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
-            <button id="ai-tr-remove-key" type="button" class="btn danger small" hidden>Remove</button>
-          </div>
-        </div>
-
-        <label class="check-row small">
-          <input id="ai-share-provider" type="checkbox">
-          <span>Use same provider &amp; API key for Summaries</span>
-        </label>
-
-        <div class="ai-grid-2">
+        <div class="rule-fields">
           <label class="field">
-            <span class="field-label">Translate Into</span>
-            <input id="ai-tr-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
+            <span class="field-label">Min characters</span>
+            <input class="input rule-min" type="number" required min="0" max="4294967295" step="1" value="2000">
           </label>
-          <label class="field">
-            <span class="field-label">Concurrency (<span id="ai-tr-conc-val">2</span>)</span>
-            <input id="ai-tr-conc" class="range-input" type="range" min="1" max="8" step="1" value="2" aria-label="Translation concurrent requests">
+          <label class="field rule-action">
+            <span class="field-label">Action</span>
+            <select class="input">
+              <option value="summarize">Summarize</option>
+              <option value="tag">Tag</option>
+            </select>
+          </label>
+          <label class="check-row small rule-foreign">
+            <input type="checkbox">
+            <span>Foreign only</span>
           </label>
         </div>
-
-        <label class="field">
-          <span class="field-label">Glossary (optional, term = translation)</span>
-          <textarea id="ai-tr-glossary" class="input" rows="2" placeholder="Ray Tracing = 光线追踪"></textarea>
-        </label>
-
-        <label class="check-row small">
-          <input id="ai-tr-sync" type="checkbox" checked>
-          <span>Sync translations across devices</span>
-        </label>
-
-        <div class="row ai-test-row">
-          <button id="ai-tr-test" type="button" class="btn small">Test Translation</button>
-          <span id="ai-tr-test-note" class="small muted ai-test-note"></span>
-        </div>
+        <button type="button" class="btn small danger">Delete Rule</button>
       </div>
+    </template>
 
-      <div id="ai-pane-summary" class="stack-md" data-ai-pane="summary" hidden>
-        <div id="ai-sum-shared-note" class="pair-tip small muted" hidden>
-          Sharing provider and API key from Translation. Uncheck in the Translation tab to configure a separate model for Summaries.
-        </div>
-
-        <div id="ai-sum-provider-fields" class="stack-md">
-          <div class="stack-sm">
-            <span class="field-label">Protocol</span>
-            <div class="segmented full" id="ai-sum-proto">
-              <button type="button" class="grow active" data-proto="auto">Auto</button>
-              <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
-              <button type="button" class="grow" data-proto="gemini">Gemini</button>
-            </div>
-          </div>
-
-          <label class="field">
-            <span class="field-label">API URL</span>
-            <input id="ai-sum-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
-          </label>
-
-          <label class="field">
-            <span class="field-label">Model</span>
-            <input id="ai-sum-model" class="input" type="text" placeholder="gpt-4.1" autocomplete="off">
-          </label>
-
-          <div class="field">
-            <span class="field-label">API Key (encrypted on server)</span>
-            <div class="row">
-              <input id="ai-sum-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
-              <button id="ai-sum-remove-key" type="button" class="btn danger small" hidden>Remove</button>
-            </div>
-          </div>
-
-          <label class="field">
-            <span class="field-label">Concurrency (<span id="ai-sum-conc-val">1</span>)</span>
-            <input id="ai-sum-conc" class="range-input" type="range" min="1" max="8" step="1" value="1" aria-label="Summary concurrent requests">
-          </label>
-        </div>
-
-        <label class="field">
-          <span class="field-label">Summary Language</span>
-          <input id="ai-sum-lang" class="input" type="text" list="ai-lang-datalist" placeholder="简体中文">
-        </label>
-
-        <label class="check-row small">
-          <input id="ai-sum-sync" type="checkbox" checked>
-          <span>Sync summaries across devices</span>
-        </label>
-
-        <div class="row ai-test-row">
-          <button id="ai-sum-test" type="button" class="btn small">Test Summary</button>
-          <span id="ai-sum-test-note" class="small muted ai-test-note"></span>
-        </div>
-      </div>
-
-      <div id="ai-pane-reading" class="stack-md" data-ai-pane="reading" hidden>
+    <form id="ai-form" class="settings-form" novalidate>
+      <div id="ai-pane-reading" class="stack-md" data-ai-pane="reading">
         <div class="stack-sm">
           <div class="field-label">Appearance</div>
           <div class="segmented full" id="settings-appearance">
@@ -741,11 +642,8 @@
         </div>
 
         <div class="stack-sm">
-          <div class="pref-row">
-            <span class="field-label">Line Width</span>
-            <span id="settings-width-val" class="small muted mono">700px</span>
-          </div>
-          <input id="settings-width-range" class="range-input" type="range" min="540" max="880" step="20" value="700" aria-label="Line width">
+          <div class="field-label">Page Margin</div>
+          <div id="settings-margin" class="segmented full page-margin" role="group" aria-label="Page Margin"></div>
         </div>
 
         <div class="stack-sm">
@@ -754,6 +652,187 @@
             <span id="settings-lh-val" class="small muted mono">1.70</span>
           </div>
           <input id="settings-lh-range" class="range-input" type="range" min="1.35" max="1.95" step="0.05" value="1.70" aria-label="Line spacing">
+        </div>
+
+        <section class="stack-sm settings-section">
+          <h3>This Browser</h3>
+          <label class="field">
+            <span class="field-label">Translation layout</span>
+            <select id="preferred-translation" class="input">
+              <option value="bilingual">Bilingual</option>
+              <option value="translation">Translation only</option>
+            </select>
+          </label>
+        </section>
+      </div>
+
+      <div id="ai-pane-ai" class="stack-md" data-ai-pane="ai" hidden>
+        <div class="small muted">Configured on your Eddy Server and shared with paired devices. API keys stay encrypted on the server.</div>
+        <div class="ai-role-switch">
+          <div id="ai-roles" class="segmented full" role="group" aria-label="Server AI">
+            <button type="button" class="grow active" data-ai-role="translation">Translation</button>
+            <button type="button" class="grow" data-ai-role="summary">Summaries</button>
+          </div>
+        </div>
+
+        <div id="ai-pane-translation" class="stack-md" data-ai-role-pane="translation">
+          <div class="stack-sm">
+            <span class="field-label">Protocol</span>
+            <div class="segmented full" id="ai-tr-proto">
+              <button type="button" class="grow active" data-proto="auto">Auto</button>
+              <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+              <button type="button" class="grow" data-proto="gemini">Gemini</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">API URL</span>
+            <input id="ai-tr-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+          </label>
+
+          <label class="field">
+            <span class="field-label">Model</span>
+            <input id="ai-tr-model" class="input" type="text" placeholder="gpt-4.1-mini" autocomplete="off">
+          </label>
+
+          <div class="field">
+            <label for="ai-tr-key" class="field-label">API Key</label>
+            <div class="row">
+              <input id="ai-tr-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+              <button id="ai-tr-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+            </div>
+          </div>
+
+          <label class="check-row small">
+            <input id="ai-share-provider" type="checkbox">
+            <span>Use same provider &amp; API key for Summaries</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">Concurrency (<span id="ai-tr-conc-val">2</span>)</span>
+            <input id="ai-tr-conc" class="range-input" type="range" min="1" max="8" step="1" value="2" aria-label="Translation concurrent requests">
+          </label>
+
+          <div class="row ai-test-row">
+            <button id="ai-tr-test" type="button" class="btn small">Test Translation</button>
+            <span id="ai-tr-test-note" class="small muted ai-test-note"></span>
+          </div>
+
+          <div class="field settings-section">
+            <label for="ai-tr-lang" class="field-label">Translate Into</label>
+            <select id="ai-tr-lang" class="input"></select>
+            <input id="ai-tr-custom" class="input" type="text" placeholder="Language name" aria-label="Custom translation language" hidden>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Glossary (optional, term = translation)</span>
+            <textarea id="ai-tr-glossary" class="input" rows="2" placeholder="Ray Tracing = 光线追踪"></textarea>
+          </label>
+
+          <label class="check-row small">
+            <input id="ai-tr-sync" type="checkbox" checked>
+            <span>Sync translations across devices</span>
+          </label>
+
+          <section class="stack-sm settings-section">
+            <div class="row">
+              <h3 class="grow">Translation Rules</h3>
+              <button id="ai-tr-add" type="button" class="btn small">Add Rule</button>
+            </div>
+            <div id="ai-tr-rules" class="stack-sm ai-rules"></div>
+          </section>
+
+          <div class="stack-sm">
+            <label class="check-row">
+              <input id="ai-tr-limited" type="checkbox">
+              <span>Daily Limit</span>
+            </label>
+            <div id="ai-tr-limit-fields" class="stack-sm" hidden>
+              <div class="row">
+                <input id="ai-tr-limit" class="input ai-limit" type="number" min="0" max="2000" step="1" required disabled aria-label="Daily translation limit">
+                <span id="ai-tr-usage" class="small muted"></span>
+              </div>
+              <span class="small muted">Set to 0 to pause automatic translations. Manual requests still work.</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="ai-pane-summary" class="stack-md" data-ai-role-pane="summary" hidden>
+          <div id="ai-sum-shared-note" class="pair-tip small muted" hidden>
+            Using the Translation provider and API key. Turn off sharing under Translation to use a separate provider.
+          </div>
+
+          <fieldset id="ai-sum-provider-fields" class="stack-md">
+            <div class="stack-sm">
+              <span class="field-label">Protocol</span>
+              <div class="segmented full" id="ai-sum-proto">
+                <button type="button" class="grow active" data-proto="auto">Auto</button>
+                <button type="button" class="grow" data-proto="open_ai">OpenAI</button>
+                <button type="button" class="grow" data-proto="gemini">Gemini</button>
+              </div>
+            </div>
+
+            <label class="field">
+              <span class="field-label">API URL</span>
+              <input id="ai-sum-url" class="input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off">
+            </label>
+
+            <label class="field">
+              <span class="field-label">Model</span>
+              <input id="ai-sum-model" class="input" type="text" placeholder="gpt-4.1" autocomplete="off">
+            </label>
+
+            <div class="field">
+              <label for="ai-sum-key" class="field-label">API Key</label>
+              <div class="row">
+                <input id="ai-sum-key" class="input grow" type="password" placeholder="sk-…" autocomplete="new-password">
+                <button id="ai-sum-remove-key" type="button" class="btn danger small" hidden>Remove</button>
+              </div>
+            </div>
+
+            <label class="field">
+              <span class="field-label">Concurrency (<span id="ai-sum-conc-val">1</span>)</span>
+              <input id="ai-sum-conc" class="range-input" type="range" min="1" max="8" step="1" value="1" aria-label="Summary concurrent requests">
+            </label>
+          </fieldset>
+
+          <div class="row ai-test-row">
+            <button id="ai-sum-test" type="button" class="btn small">Test Summary</button>
+            <span id="ai-sum-test-note" class="small muted ai-test-note"></span>
+          </div>
+
+          <div class="field settings-section">
+            <label for="ai-sum-lang" class="field-label">Summary Language</label>
+            <select id="ai-sum-lang" class="input"></select>
+            <input id="ai-sum-custom" class="input" type="text" placeholder="Language name" aria-label="Custom summary language" hidden>
+          </div>
+
+          <label class="check-row small">
+            <input id="ai-sum-sync" type="checkbox" checked>
+            <span>Sync summaries across devices</span>
+          </label>
+
+          <section class="stack-sm settings-section">
+            <div class="row">
+              <h3 class="grow">Summary &amp; Tagging Rules</h3>
+              <button id="ai-sum-add" type="button" class="btn small">Add Rule</button>
+            </div>
+            <div id="ai-sum-rules" class="stack-sm ai-rules"></div>
+          </section>
+
+          <div class="stack-sm">
+            <label class="check-row">
+              <input id="ai-sum-limited" type="checkbox">
+              <span>Daily Limit</span>
+            </label>
+            <div id="ai-sum-limit-fields" class="stack-sm" hidden>
+              <div class="row">
+                <input id="ai-sum-limit" class="input ai-limit" type="number" min="0" max="2000" step="1" required disabled aria-label="Daily summary limit">
+                <span id="ai-sum-usage" class="small muted"></span>
+              </div>
+              <span class="small muted">Set to 0 to pause automatic summaries and tagging. Manual requests still work.</span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -797,9 +876,9 @@
       <footer class="settings-foot">
         <div id="ai-modal-error" class="error-text small" role="alert"></div>
         <div class="row end">
-          <button id="ai-modal-cancel" type="button" class="btn">Cancel</button>
-          <button id="ai-modal-save" type="submit" class="btn primary">Save</button>
-          <button id="ai-modal-done" type="button" class="btn primary" hidden>Done</button>
+          <button id="ai-modal-cancel" type="button" class="btn" hidden>Cancel</button>
+          <button id="ai-modal-save" type="submit" class="btn primary" hidden>Save</button>
+          <button id="ai-modal-done" type="button" class="btn primary">Done</button>
         </div>
       </footer>
     </form>
@@ -864,11 +943,10 @@
   </div>
   <input id="pref-size-range" class="range-input" type="range" min="14" max="24" step="1" value="17" aria-label="Font size">
 
-  <div class="pref-row">
-    <span class="field-label">Line Width</span>
-    <span id="pref-width-val" class="small muted mono">700px</span>
+  <div class="stack-sm">
+    <div class="field-label">Page Margin</div>
+    <div id="pref-margin" class="segmented full page-margin" role="group" aria-label="Page Margin"></div>
   </div>
-  <input id="pref-width-range" class="range-input" type="range" min="540" max="880" step="20" value="700" aria-label="Line width">
 
   <div class="pref-row">
     <span class="field-label">Line Spacing</span>

@@ -7,43 +7,40 @@ import WebKit
 enum SettingsTab: CaseIterable, Identifiable, RawRepresentable {
     case accounts
     case reading
-    case saving
+    case capture
     case storage
     case translation
     case summaries
     case video
     case agents
-    case shortcuts
-    case about
+    case shortcutsAbout
 
     init?(rawValue: String) {
         switch rawValue {
-        case "Accounts": self = .accounts
+        case "Accounts", "Accounts & Servers": self = .accounts
         case "Reading": self = .reading
-        case "Saving": self = .saving
+        case "Saving", "Capture & Rules": self = .capture
         case "Storage": self = .storage
         case "Translation", "AI": self = .translation
         case "Summaries": self = .summaries
         case "Video": self = .video
         case "Agents": self = .agents
-        case "Shortcuts": self = .shortcuts
-        case "About": self = .about
+        case "Shortcuts", "About", "Shortcuts & About": self = .shortcutsAbout
         default: return nil
         }
     }
 
     var rawValue: String {
         switch self {
-        case .accounts: "Accounts"
+        case .accounts: "Accounts & Servers"
         case .reading: "Reading"
-        case .saving: "Saving"
+        case .capture: "Capture & Rules"
         case .storage: "Storage"
         case .translation: "Translation"
         case .summaries: "Summaries"
         case .video: "Video"
         case .agents: "Agents"
-        case .shortcuts: "Shortcuts"
-        case .about: "About"
+        case .shortcutsAbout: "Shortcuts & About"
         }
     }
 
@@ -51,31 +48,43 @@ enum SettingsTab: CaseIterable, Identifiable, RawRepresentable {
 
     var icon: String {
         switch self {
-        case .accounts: "person.crop.circle"
+        case .accounts: "server.rack"
         case .reading: "textformat"
-        case .saving: "arrow.down.to.line"
+        case .capture: "arrow.down.to.line"
         case .storage: "internaldrive"
         case .translation: "translate"
         case .summaries: "sparkles"
         case .video: "film.stack"
         case .agents: "terminal"
-        case .shortcuts: "keyboard"
-        case .about: "info.circle"
+        case .shortcutsAbout: "info.circle"
         }
     }
 
     var group: SettingsGroup {
         switch self {
-        case .accounts, .reading, .saving, .storage, .shortcuts, .about: .general
+        case .accounts, .reading, .capture, .storage: .general
+        case .shortcutsAbout: .utility
         case .translation, .summaries, .video, .agents: .intelligence
         }
     }
 }
 
 enum SettingsGroup: String, CaseIterable, Identifiable {
-    case general = "General", intelligence = "Intelligence"
+    case general = "General", intelligence = "Intelligence", utility = "Info"
     var id: String { rawValue }
     var tabs: [SettingsTab] { SettingsTab.allCases.filter { $0.group == self } }
+}
+
+enum SettingsInfoPage: String, CaseIterable {
+    case shortcuts = "Shortcuts", about = "About"
+
+    static let key = "settings.infoPage"
+
+    static func migrate(_ defaults: UserDefaults = .standard) {
+        guard let name = defaults.string(forKey: "settings.tab"), let page = Self(rawValue: name) else { return }
+        defaults.set(page.rawValue, forKey: key)
+        defaults.set(SettingsTab.shortcutsAbout.rawValue, forKey: "settings.tab")
+    }
 }
 
 /// Settings, as a panel over the window: categories down the left, the
@@ -89,7 +98,7 @@ struct SettingsPanel: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let rail = proxy.size.width < 700
+            let rail = proxy.size.width < 724
             ZStack {
                 Theme.scrim
                     .ignoresSafeArea()
@@ -105,12 +114,13 @@ struct SettingsPanel: View {
                             .padding(.top, 16)
                             .padding(.bottom, 10)
                         detail
+                            .id(model.profileGeneration)
                             .settingsPageStyle()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(Theme.list)
                 }
-                .frame(maxWidth: 820, maxHeight: 600)
+                .frame(maxWidth: 844, maxHeight: 600)
                 // Under the line between the two columns, which is drawn
                 // see-through: without it the window behind showed there.
                 .background(Theme.list)
@@ -162,7 +172,7 @@ struct SettingsPanel: View {
                 .padding(.bottom, 12)
             }
         }
-        .frame(width: rail ? 56 : 200)
+        .frame(width: rail ? 56 : 224)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Theme.side)
     }
@@ -175,10 +185,9 @@ struct SettingsPanel: View {
         case .video: VideoSettingsPage()
         case .agents: AgentsSettingsPage()
         case .reading: ReadingSettings()
-        case .saving: SavingSettings()
+        case .capture: CaptureSettings()
         case .storage: StorageSettings()
-        case .shortcuts: ShortcutsSettings()
-        case .about: AboutSettings()
+        case .shortcutsAbout: ShortcutsAboutSettings()
         }
     }
 
@@ -207,6 +216,7 @@ private struct SettingsSidebarRow: View {
                 if !rail {
                     Text(LocalizedStringKey(tab.rawValue))
                         .font(.system(size: 14, weight: chosen ? .semibold : .regular))
+                        .lineLimit(1)
                     Spacer(minLength: 0)
                 }
             }
@@ -225,6 +235,132 @@ private struct SettingsSidebarRow: View {
 }
 
 // MARK: - Accounts
+
+private struct LibraryProfilesSection: View {
+    @Environment(AppModel.self) private var model
+    let signOut: () -> Void
+    @State private var renamingID: String?
+    @State private var name = ""
+    @State private var removing: EddyProfile?
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        Section {
+            ForEach(model.profiles) { profile in
+                profileRow(profile)
+            }
+            if model.addingProfile || renamingID != nil {
+                VStack(alignment: .trailing, spacing: 8) {
+                    SettingsField("Library name", text: $name, prompt: Text("New Library"))
+                        .focused($editing)
+                        .onAppear { editing = true }
+                        .onSubmit(save)
+                    HStack {
+                        Button("Cancel", action: cancel)
+                        Button(renamingID == nil ? "Add and Switch" : "Rename", action: save)
+                            .disabled(renamingID != nil && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            } else {
+                Button("Add Server / Library…") {
+                    model.profileError = nil
+                    model.addingProfile = true
+                }
+            }
+            if let error = model.profileError {
+                Text(error).foregroundStyle(Theme.danger)
+            }
+        } header: {
+            Text("Libraries")
+        } footer: {
+            Text("Each library has its own accounts, downloads and model settings. Add a library to use it locally or pair it with an Eddy Server below.")
+        }
+        .onDisappear { model.addingProfile = false }
+        .confirmationDialog(
+            Text("Delete “\(removing?.displayName ?? "")” from this Mac?"),
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            presenting: removing
+        ) { profile in
+            Button("Delete Library", role: .destructive) {
+                do {
+                    try model.removeInactiveProfile(id: profile.id)
+                    model.profileError = nil
+                } catch { model.profileError = error.localizedDescription }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This removes its local data and keys, including unsent changes. Switch to this library first to sync or sign out of the server. This can’t be undone.")
+        }
+    }
+
+    private func profileRow(_ profile: EddyProfile) -> some View {
+        let active = profile.id == model.activeProfile.id
+        return HStack(spacing: 8) {
+            let label = HStack(spacing: 10) {
+                Image(systemName: active ? "checkmark" : profile.serverHost == nil ? "internaldrive" : "server.rack")
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.displayName).fontWeight(active ? .semibold : .regular)
+                    if let host = profile.serverHost, host != profile.displayName {
+                        Text(host).font(Theme.small).foregroundStyle(Theme.text2)
+                    }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                Text(active ? "Active" : "Switch").foregroundStyle(Theme.text2)
+            }
+            .contentShape(Rectangle())
+            if active {
+                label.accessibilityAddTraits(.isSelected)
+            } else {
+                Button {
+                    Task { await model.switchProfile(to: profile.id) }
+                } label: { label }
+                    .buttonStyle(.plain)
+            }
+            Button {
+                model.profileError = nil
+                model.addingProfile = false
+                renamingID = profile.id
+                name = profile.displayName
+                editing = true
+            } label: { Image(systemName: "pencil") }
+                .buttonStyle(FlatButtonStyle(size: 26))
+                .help("Rename Library")
+                .accessibilityLabel("Rename \(profile.displayName)")
+            Button(role: .destructive) {
+                cancel()
+                if active { signOut() } else { removing = profile }
+            } label: { Image(systemName: "trash") }
+                .buttonStyle(FlatButtonStyle(size: 26))
+                .disabled(active && model.engine == nil)
+                .help(active ? "Sign Out and Erase Library" : "Delete Library")
+                .accessibilityLabel("Delete \(profile.displayName)")
+        }
+    }
+
+    private func cancel() {
+        model.addingProfile = false
+        renamingID = nil
+        model.profileError = nil
+        name = ""
+    }
+
+    private func save() {
+        if let renamingID {
+            do {
+                try model.renameProfile(id: renamingID, name: name)
+                cancel()
+            } catch { model.profileError = error.localizedDescription }
+        } else if model.addingProfile {
+            let requestedName = name
+            Task {
+                do { try await model.addAndSwitchProfile(name: requestedName) }
+                catch { model.profileError = error.localizedDescription }
+            }
+        }
+    }
+}
 
 private struct AccountsSettings: View {
     @Environment(AppModel.self) private var model
@@ -247,7 +383,14 @@ private struct AccountsSettings: View {
 
     var body: some View {
         Form {
+            if !model.profileStore.isSingleDirectoryOverride {
+                LibraryProfilesSection { confirmingSignOut = true }
+                    .disabled(working)
+            }
             Section("Status") {
+                if let host = model.activeProfile.serverHost, serverMode {
+                    LabeledContent("Server address", value: host)
+                }
                 LabeledContent("Mode", value: modeText)
                 if let account = status?.account {
                     LabeledContent("FreshRSS", value: "\(account.username) · \(account.baseUrl)")
@@ -276,7 +419,7 @@ private struct AccountsSettings: View {
                             } else {
                                 ProgressView().progressViewStyle(.linear)
                             }
-                            Text(sync.detail).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            Text(sync.detail).font(.callout).foregroundStyle(Theme.text2).monospacedDigit()
                         }
                     }
                     if status.pendingUploads > 0 {
@@ -289,7 +432,7 @@ private struct AccountsSettings: View {
                         Text(status.offlineRefresh
                             ? "Everything on this Mac keeps working. New articles come straight from FreshRSS, and your changes upload when the server is back."
                             : "Everything on this Mac keeps working, and your changes upload when the server is back. New articles wait for the server.")
-                            .foregroundStyle(.secondary).font(.callout)
+                            .foregroundStyle(Theme.text2).font(.callout)
                     }
                 }
                 if let error = status?.lastError, !serverMode || (status?.syncBlock == nil && status?.serverOnline == true) {
@@ -315,19 +458,25 @@ private struct AccountsSettings: View {
                 } header: {
                     Text("FreshRSS")
                 } footer: {
-                    Text("Use the API password from FreshRSS settings. It is stored in your keychain.").foregroundStyle(.secondary)
+                    Text("Use the API password from FreshRSS settings. It is stored in your keychain.").foregroundStyle(Theme.text2)
                 }
             }
-            WebSignInSection()
             Section {
                 if serverMode {
                     Button("Disconnect from Server", role: .destructive) {
+                        guard let engine = model.engine else { return }
                         working = true
                         Task {
                             defer { working = false }
-                            try? await model.engine?.disconnectServer()
-                            server = nil
-                            model.reload()
+                            do {
+                                try await engine.disconnectServer()
+                                guard engine === model.engine else { return }
+                                server = nil
+                                model.syncServerMetadata(nil)
+                                model.reload()
+                                await model.refreshServerCapability()
+                                note = ""
+                            } catch { note = error.localizedDescription }
                         }
                     }
                     .disabled(working)
@@ -337,26 +486,32 @@ private struct AccountsSettings: View {
                     Button("Pair and Sync") { connectServer() }.disabled(working || pairingCode.isEmpty)
                 }
             } header: {
-                Text("Sync Server (optional)")
+                Text("Eddy Server")
             } footer: {
                 Text(serverMode
                     ? "Disconnecting keeps everything on this Mac. With a FreshRSS account here it carries on directly with FreshRSS."
                     : "Pairing gives your eddy-server your FreshRSS account and uploads everything you read and saved on this Mac. The account also stays here, so new articles still arrive while the server is offline. Create a code with “eddy-server pairing-code”.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
             }
             Section {
-                Button("Sign Out and Erase Data…", role: .destructive) { confirmingSignOut = true }
+                Button("Sign Out and Erase Library…", role: .destructive) { confirmingSignOut = true }
                     .disabled(working || model.engine == nil)
             } footer: {
-                Text("Removes your accounts, library, downloaded articles, API keys and website sign-ins from this Mac, then restarts Eddy as new. Appearance and layout settings are kept.")
-                    .foregroundStyle(.secondary)
+                if model.profileStore.isSingleDirectoryOverride {
+                    Text("Erases this library and its credentials, then restarts Eddy. Appearance and layout settings are kept.")
+                } else if model.profiles.count == 1 {
+                    Text("Erases this library, its credentials and website sign-ins from this Mac, then opens a new local library.")
+                } else {
+                    Text("Erases only the active library and its credentials from this Mac. Other libraries and shared website sign-ins are kept.")
+                }
             }
             if !note.isEmpty {
-                Text(note).foregroundStyle(.secondary)
+                Text(note).foregroundStyle(Theme.text2)
             }
         }
+        .disabled(model.changingProfile)
         .task(id: status?.mode) { await loadServer() }
-        .confirmationDialog("Sign out and erase everything Eddy keeps on this Mac?", isPresented: $confirmingSignOut) {
+        .confirmationDialog("Sign out and erase “\(model.activeProfile.displayName)” from this Mac?", isPresented: $confirmingSignOut) {
             Button("Sign Out and Erase", role: .destructive) { signOut(discardUnsent: false) }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -391,12 +546,11 @@ private struct AccountsSettings: View {
     }
 
     private func signOut(discardUnsent: Bool) {
-        guard let engine = model.engine else { return }
         working = true
         note = "Signing out…"
         Task {
             do {
-                let outcome = try await engine.signOutAndErase(discardUnsent: discardUnsent)
+                let outcome = try await model.removeOrEraseActiveProfile(discardUnsent: discardUnsent)
                 guard outcome.erased else {
                     // Nothing was removed; ask whether to lose what is unsent.
                     working = false
@@ -405,10 +559,6 @@ private struct AccountsSettings: View {
                     unsentOnSignOut = outcome.unsent
                     return
                 }
-                // The library goes when Eddy next opens it; what the app
-                // keeps outside the library goes now.
-                await AppReset.eraseAppData()
-                AppReset.restart()
             } catch {
                 working = false
                 note = error.localizedDescription
@@ -449,7 +599,7 @@ private struct AccountsSettings: View {
                 : onServer == nil
                     ? "The server has no FreshRSS account yet. Enter one to load your subscriptions."
                     : "Enter the API password to let this Mac fetch new articles from FreshRSS while the server is offline. It is stored in your keychain.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.text2)
         }
     }
 
@@ -460,7 +610,6 @@ private struct AccountsSettings: View {
 
     private var serverState: String {
         switch status?.syncBlock {
-        case .upgradePending: "Waiting for other devices to upgrade"
         case .upgradeRequired: "Upgrade required"
         case .revoked: "Access revoked. Pair this Mac again."
         case .offline: "Offline"
@@ -482,12 +631,15 @@ private struct AccountsSettings: View {
             model.updateServerSchema(from: nil)
             return
         }
-        server = try? await engine.serverStatus()
-        model.updateServerSchema(from: server)
+        let result = try? await engine.serverStatus()
+        guard !Task.isCancelled, engine === model.engine, serverMode else { return }
+        server = result
+        model.updateServerSchema(from: result)
         model.reload()
     }
 
     private func connectFresh() {
+        guard let engine = model.engine else { return }
         let (u, n, p) = (freshURL, freshUser, freshPassword)
         freshPassword = ""
         working = true
@@ -495,7 +647,8 @@ private struct AccountsSettings: View {
         Task {
             defer { working = false }
             do {
-                _ = try await model.engine?.configureFreshrss(url: u, username: n, password: p)
+                _ = try await engine.configureFreshrss(url: u, username: n, password: p)
+                guard engine === model.engine else { return }
                 note = "Connected. Loading subscriptions…"
                 await model.refresh()
                 note = ""
@@ -508,6 +661,7 @@ private struct AccountsSettings: View {
     /// Gives the server its account if it has none, then keeps the same
     /// account on this Mac for refreshing while the server is offline.
     private func connectFreshInServerMode() {
+        guard let engine = model.engine else { return }
         let onServer = server?.account
         let (u, n, p) = (onServer?.baseUrl ?? freshURL, onServer?.username ?? freshUser, freshPassword)
         freshPassword = ""
@@ -517,13 +671,17 @@ private struct AccountsSettings: View {
             defer { working = false }
             do {
                 if onServer == nil {
-                    try await model.engine?.configureServerFreshrss(url: u, username: n, password: p)
+                    try await engine.configureServerFreshrss(url: u, username: n, password: p)
+                    guard engine === model.engine else { return }
                 }
-                _ = try await model.engine?.configureFreshrss(url: u, username: n, password: p)
+                _ = try await engine.configureFreshrss(url: u, username: n, password: p)
+                guard engine === model.engine else { return }
                 note = ""
                 await loadServer()
+                guard engine === model.engine else { return }
                 await model.refresh()
             } catch {
+                guard engine === model.engine else { return }
                 note = error.localizedDescription
                 await loadServer()
             }
@@ -531,6 +689,7 @@ private struct AccountsSettings: View {
     }
 
     private func connectServer() {
+        guard let engine = model.engine else { return }
         let (url, code) = (serverURL, pairingCode)
         pairingCode = ""
         working = true
@@ -540,11 +699,14 @@ private struct AccountsSettings: View {
             do {
                 // Returns once this Mac is connected; the first sync carries
                 // on in the background and shows under Status.
-                _ = try await model.engine?.connectServer(url: url, pairingCode: code, deviceName: Host.current().localizedName ?? "Mac")
+                _ = try await engine.connectServer(url: url, pairingCode: code, deviceName: Host.current().localizedName ?? "Mac")
+                guard engine === model.engine else { return }
+                model.syncServerMetadata(url)
                 model.reload()
                 note = status?.syncBlock == nil ? "Paired. The first sync runs in the background, and you can keep using Eddy." : ""
-                await loadServer()
+                await model.refreshServerCapability()
             } catch {
+                guard engine === model.engine else { return }
                 note = error.localizedDescription
                 model.reload()
             }
@@ -589,12 +751,29 @@ enum AppReset {
     }
 }
 
-// MARK: - About
+// MARK: - Shortcuts & About
+
+private struct ShortcutsAboutSettings: View {
+    @AppStorage(SettingsInfoPage.key) private var page: SettingsInfoPage = .shortcuts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SwitchBar(selection: $page, options: SettingsInfoPage.allCases.map { .text($0, $0.rawValue) })
+                .padding(.horizontal, 28)
+            switch page {
+            case .shortcuts: ShortcutsSettings()
+            case .about: AboutSettings()
+            }
+        }
+    }
+}
 
 /// The app and the core are versioned separately: the app can ship an
 /// update on its own, and the core's version is what a server is compared
 /// with.
 private struct AboutSettings: View {
+    @Environment(AppModel.self) private var model
+
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
@@ -613,13 +792,14 @@ private struct AboutSettings: View {
                 Text("Versions")
             } footer: {
                 Text("The core holds the reading, saving and syncing logic and is shared with eddy-server. A server and its devices sync as long as their sync protocols are compatible, whatever their versions.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
             }
             Section("Data") {
+                LabeledContent("Active library", value: model.activeProfile.displayName)
                 LabeledContent("Location") {
-                    Text(EddyPaths.dataDirectory.path)
+                    Text(model.profileStore.dataDirectory(for: model.activeProfile).path)
                         .textSelection(.enabled)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.text2)
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
@@ -794,7 +974,7 @@ private struct WebSignInSection: View {
                     Text(site.name).fontWeight(.medium)
                     Spacer()
                     if signedIn.contains(site.id) {
-                        Text("Signed in").foregroundStyle(.secondary)
+                        Text("Signed in").foregroundStyle(Theme.text2)
                         Button("Sign Out", role: .destructive) { signOut(site) }
                     } else {
                         Button("Sign In…") { signingIn = site }
@@ -805,7 +985,7 @@ private struct WebSignInSection: View {
             Text("Website Sign-ins")
         } footer: {
             Text("Eddy fetches pages that need an account with this session, for example Reddit posts marked 18+. The password goes to the site only; Eddy keeps just its cookies. For 18+ posts, turn on “Show mature content” in your Reddit preferences.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.text2)
         }
         .task { await refresh() }
         .sheet(item: $signingIn, onDismiss: { Task { await refresh() } }) { site in
@@ -839,7 +1019,7 @@ private struct SignInSheet: View {
             SignInWebView(url: site.loginURL)
             Divider()
             HStack {
-                Text("Sign in to \(site.name), then click Done.").foregroundStyle(.secondary)
+                Text("Sign in to \(site.name), then click Done.").foregroundStyle(Theme.text2)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -894,13 +1074,13 @@ private struct FullTextRulesSection: View {
                     rules.append(FullTextRuleView(scope: .all, mode: .always))
                     save()
                 }
-                Text(note).foregroundStyle(.secondary)
+                Text(note).foregroundStyle(Theme.text2)
             }
         } header: {
             Text("Full-Text Rules")
         } footer: {
             Text("Whether new articles from a subscription are fetched in full from the original page. Rules higher in the list take priority; Automatic fetches when the feed looks cut short. Choosing a mode from a subscription’s menu adds a rule at the top.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.text2)
         }
         .onAppear { rules = (try? model.engine?.fullTextRules()) ?? [] }
     }
@@ -995,7 +1175,7 @@ private struct ReadingSettings: View {
     @AppStorage(ReaderFonts.cjkKey) private var cjkFont = ReaderFonts.systemSans
     @AppStorage(ReaderFonts.spacingKey) private var cjkLatinSpacing = true
     @AppStorage(ReaderFonts.justifyKey) private var justify = false
-    @AppStorage("reader.width") private var width = 700.0
+    @AppStorage(ReaderPageMargin.storageKey) private var pageMargin: ReaderPageMargin = .defaultPreset
     @AppStorage("reader.lineHeight") private var lineHeight = 1.45
     @AppStorage("reader.appearance") private var appearance: ReaderAppearance = .app
     @AppStorage("reader.openLinksInApp") private var openLinksInApp = true
@@ -1005,11 +1185,11 @@ private struct ReadingSettings: View {
             Section {
                 SettingsChoice("Open in", selection: $mode, options: AppMode.allCases.map { ($0, String(localized: String.LocalizationValue($0.rawValue))) })
             } footer: {
-                Text("Three-Pane suits browsing subscriptions; Library suits books, tutorials and long reads. Switch any time with ⌘1 and ⌘2.")
+                Text("Use ⌘1 for Three-Pane, ⌘2 for Library or ⌘3 for Gallery.")
             }
             Section("Text") {
                 SettingsSlider("Size", value: $fontSize, in: 13...26, step: 1) { "\(Int($0)) pt" }
-                SettingsSlider("Line width", value: $width, in: 520...900, step: 20) { "\(Int($0)) pt" }
+                SettingsChoice("Page margin", selection: $pageMargin, options: ReaderPageMargin.choices)
                 SettingsSlider("Line spacing", value: $lineHeight, in: 1.2...1.9, step: 0.05) { String(format: "%.2f", $0) }
             }
             Section {
@@ -1024,27 +1204,27 @@ private struct ReadingSettings: View {
             } header: {
                 Text("Typeface")
             } footer: {
-                Text("Fonts come from the ones installed on this Mac; add more in Font Book. Exported PDFs use the same fonts.").foregroundStyle(.secondary)
+                Text("Fonts come from the ones installed on this Mac; add more in Font Book. Exported PDFs use the same fonts.").foregroundStyle(Theme.text2)
             }
             Section {
                 SettingsChoice("Content appearance", selection: $appearance, options: ReaderAppearance.allCases.map { ($0, String(localized: String.LocalizationValue($0.rawValue))) })
             } footer: {
-                Text("Follow the app or keep content light or dark. Comfort uses warm paper for articles and dims it when Eddy is dark.").foregroundStyle(.secondary)
+                Text("Follow the app or keep content light or dark. Comfort uses warm paper for articles and dims it when Eddy is dark.").foregroundStyle(Theme.text2)
             }
             Section {
                 Toggle("Open links in Eddy", isOn: $openLinksInApp)
             } header: {
                 Text("Links")
             } footer: {
-                Text("Links in articles and web pages slide in beside the reader, where you can save them. Swipe right or press Esc to go back; ⌘-click opens a link in your browser.").foregroundStyle(.secondary)
+                Text("Links in articles and web pages slide in beside the reader, where you can save them. Swipe right or press Esc to go back; ⌘-click opens a link in your browser.").foregroundStyle(Theme.text2)
             }
         }
     }
 }
 
-// MARK: - Saving
+// MARK: - Capture & Rules
 
-private struct SavingSettings: View {
+private struct CaptureSettings: View {
     @Environment(AppModel.self) private var model
     @State private var packs: RulePackSummaryView?
     @State private var note = ""
@@ -1062,7 +1242,7 @@ private struct SavingSettings: View {
                 Text("Chrome Extension")
             } footer: {
                 Text("In chrome://extensions, turn on Developer mode and load the extension folder unpacked. Pages you save from Chrome arrive here even while Eddy is closed.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
             }
             FullTextRulesSection()
             Section {
@@ -1078,16 +1258,17 @@ private struct SavingSettings: View {
                     }
                     if packs.ftrSites > 0 { LabeledContent("Full-Text RSS site files", value: "\(packs.ftrSites)") }
                 } else {
-                    Text("No rule packs").foregroundStyle(.secondary)
+                    Text("No rule packs").foregroundStyle(Theme.text2)
                 }
                 Button("Import…") { importing = true }
             } header: {
                 Text("Private Rule Packs")
             } footer: {
                 Text("Site rules for fetching full text stay on this device (and your own server when syncing). See the rule pack format in the eddy-fetch documentation.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.text2)
             }
-            if !note.isEmpty { Text(note).foregroundStyle(.secondary) }
+            WebSignInSection()
+            if !note.isEmpty { Text(note).foregroundStyle(Theme.text2) }
         }
         .onAppear { packs = model.engine?.rulePacks() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText, .plainText], allowsMultipleSelection: true) { result in

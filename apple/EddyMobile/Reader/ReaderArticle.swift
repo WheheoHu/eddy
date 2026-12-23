@@ -2,7 +2,7 @@ import EddyKit
 import UIKit
 
 struct MobileTextStyle: Equatable {
-    let typography: ReaderTypography
+    var typography: ReaderTypography
     let language: ReadingLanguage
     let translationRevision: Int
     var palette: ReaderPalette = .standard
@@ -360,7 +360,7 @@ final class IllustrationUpdates {
 /// UIKit can lay out an attachment without ever mounting its view provider.
 /// Load from the TextKit 2 drawing callback so only visible images need decoding.
 final class ReaderIllustration: NSTextAttachment {
-    private let engine: EddyEngine
+    private weak var engine: EddyEngine?
     private let cache: MobileImageCache
     private let source: String
     private let page: String?
@@ -412,7 +412,7 @@ final class ReaderIllustration: NSTextAttachment {
         let width = lastMeasuredSize.width > 0 ? lastMeasuredSize.width : bounds.width
         let pixels = max(1, Int(ceil(min(width, 680) * displayScale)))
         if let bitmap, requestedPixels >= pixels { return bitmap }
-        guard task == nil, let manager = textContainer?.textLayoutManager,
+        guard task == nil, let engine, let manager = textContainer?.textLayoutManager,
               let storage = (manager.textContentManager as? NSTextContentStorage)?.textStorage else { return bitmap }
         let index = manager.offset(from: manager.documentRange.location, to: location)
         task = Task { @MainActor [weak self, weak storage, weak manager, cache, engine, source, page] in
