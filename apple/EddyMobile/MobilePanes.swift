@@ -1279,11 +1279,12 @@ struct MobilePanes: View {
 
     private func openVolume(_ volume: MobileVolume) {
         opening?.cancel()
+        let shelf = store.shelf(browsing, keep: readHere)
         opening = Task {
             do {
                 guard let engine = store.engine else { return }
                 let result = try await Task.detached(priority: .userInitiated) { [lastItemID] in
-                    try MobileReading.open(volume, current: lastItemID, engine: engine)
+                    try MobileReading.open(volume, in: shelf, current: lastItemID, engine: engine)
                 }.value
                 guard !Task.isCancelled else { return }
                 guard let result else {
@@ -1304,6 +1305,9 @@ struct MobilePanes: View {
         guard var next = reading, let item = next.contents.first(where: { $0.id == id }) else { return }
         // The directory is a snapshot. A previous visit may have changed this item.
         next.item = (try? store.engine?.item(id: id)) ?? item
+        if !next.isBook && next.item.kind != .feed && next.volumeID != nil {
+            next.volumeID = next.item.id
+        }
         read(next)
     }
 

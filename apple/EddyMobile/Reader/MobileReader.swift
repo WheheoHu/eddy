@@ -104,6 +104,7 @@ private struct OpenReader: View {
     @State private var page: (browser: BrowserPage, articleSize: CGSize)?
     @State private var browserSheet: BrowserLink?
     @State private var imageGallery: ArticleImageGallery?
+    @State private var playableMedia: PlayableMediaURL?
     @State private var session: ReadingSession
     @State private var arrived = false
     @State private var expanded = true
@@ -245,9 +246,11 @@ private struct OpenReader: View {
                     }
                 }
                 if readerBar == nil && !trackpad {
+                    let mediaSurface = session.mediaSet != nil
                     controls(width: geo.size.width)
-                        .foregroundStyle(palette.text)
-                        .tint(palette.tint)
+                        .environment(\.colorScheme, mediaSurface ? .dark : scheme)
+                        .foregroundStyle(mediaSurface ? Color.white : palette.text)
+                        .tint(mediaSurface ? Theme.accent : palette.tint)
                         .allowsHitTesting(input.visible)
                         .accessibilityHidden(!input.visible)
                 }
@@ -361,6 +364,9 @@ private struct OpenReader: View {
         .fullScreenCover(item: $imageGallery) { gallery in
             ArticleImageViewer(engine: input.engine, gallery: gallery)
         }
+        .fullScreenCover(item: $playableMedia) { target in
+            ArticleVideoPlayer(engine: input.engine, url: target.url)
+        }
         .sheet(item: $browserSheet) {
             InAppBrowser(url: $0.url, engine: session.engine)
                 .environment(\.colorScheme, appScheme)
@@ -396,12 +402,16 @@ private struct OpenReader: View {
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
         let top = topClearance
         let bottom = trackpad ? 10 : insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
-        if session.loading || (!session.hasText && session.switching) {
+        if session.loading || session.resolvingMedia || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
         } else if session.showsPDF, let pdf = session.pdf {
             PageReader(document: pdf, target: session.pageTarget, visible: input.visible && page == nil,
                        top: top, bottom: bottom, onPage: { session.report(page: $0) },
                        onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
+        } else if let media = session.mediaSet {
+            MobileMediaView(engine: input.engine, item: input.item, media: media, topInset: top, bottomInset: bottom,
+                            onReload: { Task { await session.reloadMedia(force: true) } },
+                            onTapChrome: toggleControls, onOpenImage: { imageGallery = $0 })
         } else if let doc = session.document, !doc.blocks.isEmpty {
             let edge = max(20, (width - 680) / 2)
             let clearance: CGFloat = next == nil && !trackpad ? 48 : 0
@@ -414,7 +424,14 @@ private struct OpenReader: View {
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
                             onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned,
-                            onOpenImage: { imageGallery = $0 })
+                            onOpenImage: { imageGallery = $0 },
+                            onOpenMedia: { url in
+                                if isDirectPlayableMedia(url) {
+                                    playableMedia = PlayableMediaURL(url: url)
+                                } else if let link = BrowserLink(url) {
+                                    session.browser = link
+                                }
+                            })
         } else if session.canRecoverFullText {
             ContentUnavailableView {
                 Label(input.item.title, systemImage: "doc.text")
@@ -425,7 +442,12 @@ private struct OpenReader: View {
             } actions: {
                 Button("Load Full Text") { Task { await session.loadFullText() } }
                     .paneAction(prominent: true)
-                if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
+                if session.isMedia {
+                Button("Reload Media", systemImage: "arrow.clockwise") {
+                    Task { await session.reloadMedia(force: true) }
+                }.disabled(session.resolvingMedia)
+            }
+            if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
             }
         } else {
             ContentUnavailableView {
@@ -434,7 +456,12 @@ private struct OpenReader: View {
                 Text(session.failure ?? "The text is unavailable.")
             } actions: {
                 Button("Retry") { reload += 1 }.paneAction()
-                if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
+                if session.isMedia {
+                Button("Reload Media", systemImage: "arrow.clockwise") {
+                    Task { await session.reloadMedia(force: true) }
+                }.disabled(session.resolvingMedia)
+            }
+            if let url = session.sourceURL { Link("Open in Eddy", destination: url) }
             }
         }
     }
@@ -485,6 +512,11 @@ private struct OpenReader: View {
                 Button(session.showsPDF ? "Reflow Text" : "Show PDF", systemImage: "doc.richtext") {
                     session.toggleReflow()
                 }
+            }
+            if session.isMedia {
+                Button("Reload Media", systemImage: "arrow.clockwise") {
+                    Task { await session.reloadMedia(force: true) }
+                }.disabled(session.resolvingMedia)
             }
             if let url = session.sourceURL {
                 if layout.overflowFullText, let action = session.fullTextAction {
