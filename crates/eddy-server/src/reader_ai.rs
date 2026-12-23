@@ -552,6 +552,7 @@ mod tests {
             data_dir: dir.path().into(),
             master_key: [7; 32],
             admin_password: None,
+            server_url: None,
         })
         .unwrap();
         let item = s

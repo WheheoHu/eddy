@@ -3,6 +3,7 @@
 //! distributes private configuration and searches the full history.
 
 pub mod admin;
+pub mod pairing;
 pub mod progress;
 mod reader_ai;
 pub mod secrets;
@@ -40,6 +41,8 @@ pub struct ServerConfig {
     /// Turns on the admin page at `/admin`; without it the page does not
     /// exist.
     pub admin_password: Option<String>,
+    /// External origin for pairing links. When unset, use the environment.
+    pub server_url: Option<String>,
 }
 
 pub struct AppState {
@@ -48,6 +51,8 @@ pub struct AppState {
     /// Separate handle for devices, pairing codes and config.
     pub store: Store,
     pub server_id: String,
+    pub server_url: Option<String>,
+    pub bind_port: u16,
     pub changes: broadcast::Sender<i64>,
     pub video_events: broadcast::Sender<()>,
     /// Wakes live connections when the server shuts down, so they close
@@ -77,12 +82,33 @@ impl AppState {
                 return Err("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS must be UTF-8".into());
             }
         };
-        Self::open_with_media_origins(cfg, &origins)
+        let server_url = match &cfg.server_url {
+            Some(raw) => Some(pairing::parse_server_url(raw)?),
+            None => pairing::server_url_from_env()?,
+        };
+        let bind_port = pairing::bind_port(&std::env::var("EDDY_BIND").unwrap_or_default());
+        Self::open_inner(cfg, &origins, server_url, bind_port)
     }
 
+    /// Use explicit media and pairing origins without inheriting the
+    /// process's deployment settings (for embedded and test servers).
     pub fn open_with_media_origins(
         cfg: &ServerConfig,
         origins: &str,
+    ) -> Result<Arc<AppState>, String> {
+        let server_url = cfg
+            .server_url
+            .as_deref()
+            .map(pairing::parse_server_url)
+            .transpose()?;
+        Self::open_inner(cfg, origins, server_url, 8080)
+    }
+
+    fn open_inner(
+        cfg: &ServerConfig,
+        origins: &str,
+        server_url: Option<String>,
+        bind_port: u16,
     ) -> Result<Arc<AppState>, String> {
         let media_egress_policy = eddy_core::MediaEgressPolicy::server_safe(origins)
             .map_err(|e| format!("EDDY_ALLOWED_PRIVATE_MEDIA_ORIGINS: {e}"))?;
@@ -122,6 +148,8 @@ impl AppState {
             secrets,
             store,
             server_id,
+            server_url,
+            bind_port,
             changes,
             video_events,
             closing: tokio::sync::Notify::new(),

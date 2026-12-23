@@ -314,16 +314,20 @@ impl TestServer {
     }
 
     pub async fn start_at(dir: &Path, addr: SocketAddr) -> TestServer {
-        Self::launch(dir, addr, None, "").await
+        Self::launch(dir, addr, None, "", None).await
     }
 
     /// With the admin page turned on.
     pub async fn start_with_admin(dir: &Path, password: &str) -> TestServer {
-        Self::launch(dir, "127.0.0.1:0".parse().unwrap(), Some(password), "").await
+        Self::start_with_admin_url(dir, password, None).await
+    }
+
+    pub async fn start_with_admin_url(dir: &Path, password: &str, url: Option<&str>) -> TestServer {
+        Self::launch(dir, "127.0.0.1:0".parse().unwrap(), Some(password), "", url).await
     }
 
     pub async fn start_with_media_origins(dir: &Path, origins: &str) -> TestServer {
-        Self::launch(dir, "127.0.0.1:0".parse().unwrap(), None, origins).await
+        Self::launch(dir, "127.0.0.1:0".parse().unwrap(), None, origins, None).await
     }
 
     async fn launch(
@@ -331,12 +335,14 @@ impl TestServer {
         addr: SocketAddr,
         admin: Option<&str>,
         origins: &str,
+        server_url: Option<&str>,
     ) -> TestServer {
         let state = AppState::open_with_media_origins(
             &ServerConfig {
                 data_dir: dir.to_path_buf(),
                 master_key: [9u8; 32],
                 admin_password: admin.map(String::from),
+                server_url: server_url.map(String::from),
             },
             origins,
         )
