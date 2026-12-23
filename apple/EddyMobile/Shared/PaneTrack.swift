@@ -72,12 +72,8 @@ struct ListDepth: ViewModifier {
             .scaleEffect(scale)
             .clipShape(shape)
             .overlay(Theme.scrim.opacity(amount * 0.65).allowsHitTesting(false))
-            // Cast the shadow from a simple surface, not the scroll view and glass.
-            .background {
-                shape.fill(Theme.list)
-                    .shadow(color: .black.opacity(0.14 * track.cover), radius: 14, x: 4)
-                    .scaleEffect(scale)
-            }
+            .background(shape.fill(Theme.list).scaleEffect(scale))
+            .overlay(alignment: .trailing) { Hairline(vertical: true).allowsHitTesting(false) }
             .background(Theme.well)
     }
 }
@@ -88,14 +84,6 @@ struct PaneOffset: ViewModifier {
 
     func body(content: Content) -> some View {
         content.offset(x: sidebar ? (track.side - 1) * track.sidebar : track.offset)
-    }
-}
-
-struct DrawerBackground: View {
-    let track: PaneTrack
-
-    var body: some View {
-        Theme.list.shadow(color: .black.opacity(0.18 * track.cover), radius: 16, x: 4)
     }
 }
 

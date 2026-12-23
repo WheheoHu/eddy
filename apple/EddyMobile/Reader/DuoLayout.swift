@@ -9,6 +9,8 @@ extension EnvironmentValues {
     @Entry var readerBarPinned = false
     @Entry var readerInlineBrowser = false
     @Entry var readerTrackpad = false
+    @Entry var duoSplit = false
+    @Entry var duoStatusWidth: CGFloat = 0
 }
 
 /// A window-relative bar slot. The safe area has already excluded its width.
@@ -115,7 +117,8 @@ struct ReaderColumns {
         split = (knownDuo || edge != nil || divider != nil) && size.width >= 760 && size.width > size.height
         locked = divider != nil && split
         gap = max(1, divider?.width ?? 0)
-        range = 280...max(280, size.width - gap - 380)
+        // Four 44pt segments, two 50pt buttons, two gaps and 18pt margins.
+        range = 332...max(332, size.width - gap - 380)
         let initial = preferred > 0 ? preferred : size.width * 0.35
         width = size.width
         listWidth = divider?.minX ?? min(range.upperBound, max(range.lowerBound, initial))
@@ -135,6 +138,21 @@ struct ReaderColumns {
 
     func expandedListWidth(sidebar: CGFloat, progress: CGFloat) -> CGFloat {
         listWidth + (width - sidebar - listWidth) * progress
+    }
+
+    // The SDK reports occlusions and folds, but no dedicated status kind.
+    // Leave space for the trailing clock even when there is no cutout.
+    func statusWidth(_ geo: GeometryProxy, bar: ReaderBarRegion?) -> CGFloat {
+        guard duo, !split, bar == nil, geo.size.width >= 520, geo.size.height > geo.size.width else { return 0 }
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            let corner = geo.reservedRegions(kind: .occlusion)
+                .filter { $0.isActive && $0.frame.midX > geo.size.width / 2 && $0.frame.minY <= 0 }
+                .map { geo.size.width - $0.frame.minX }.max() ?? 0
+            return max(148, corner)
+        }
+        #endif
+        return 148
     }
 
     init(_ geo: GeometryProxy, edge: Edge?, preferred: CGFloat, knownDuo: Bool) {
@@ -231,9 +249,9 @@ private struct DuoCapture: UIViewRepresentable {
         weak var view: UIView?
         private static let context = CIContext(options: [.cacheIntermediates: false])
 
-        func snapshot(leadingWidth: CGFloat, gap: CGFloat) -> (UIImage, UIImage)? {
+        private func capture(fullWindow: Bool) -> CIImage? {
             guard let view, let window = view.window, !view.bounds.isEmpty else { return nil }
-            let frame = view.convert(view.bounds, to: window)
+            let frame = fullWindow ? window.bounds : view.convert(view.bounds, to: window)
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
@@ -241,14 +259,25 @@ private struct DuoCapture: UIViewRepresentable {
                 context.cgContext.translateBy(x: -frame.minX, y: -frame.minY)
                 window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
             }
-            guard let original = image.cgImage else { return nil }
-            let source = CIImage(cgImage: original)
+            return image.cgImage.map { CIImage(cgImage: $0) }
+        }
+
+        private func blur(_ source: CIImage, in rect: CGRect) -> UIImage? {
+            let filtered = source.cropped(to: rect).clampedToExtent().applyingGaussianBlur(sigma: 6)
+            return Self.context.createCGImage(filtered, from: rect).map { UIImage(cgImage: $0) }
+        }
+
+        func veil() -> UIImage? {
+            guard let source = capture(fullWindow: true) else { return nil }
+            return blur(source, in: source.extent)
+        }
+
+        func snapshot(leadingWidth: CGFloat, gap: CGFloat) -> (UIImage, UIImage)? {
+            guard let source = capture(fullWindow: false) else { return nil }
             func blurred(from start: CGFloat, to end: CGFloat) -> UIImage? {
                 let rect = CGRect(x: start.rounded(), y: 0, width: end.rounded() - start.rounded(),
                                   height: source.extent.height)
-                let filtered = source.cropped(to: rect).clampedToExtent()
-                    .applyingGaussianBlur(sigma: 6)
-                return Self.context.createCGImage(filtered, from: rect).map { UIImage(cgImage: $0) }
+                return blur(source, in: rect)
             }
             guard let left = blurred(from: 0, to: leadingWidth),
                   let right = blurred(from: leadingWidth + gap, to: source.extent.width)
@@ -265,6 +294,44 @@ private struct DuoCapture: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: UIView, context: Context) {}
+}
+
+/// Hide the single layout jump at the hinge behind the last displayed frame.
+/// The source stays mounted across both rotation and hinge changes.
+struct DuoPostureTransition: ViewModifier {
+    let folded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var source = DuoCapture.Source()
+    @State private var image: UIImage?
+
+    func body(content: Content) -> some View {
+        content
+            .transaction(value: folded) { transaction in
+                transaction.disablesAnimations = true
+                transaction.animation = nil
+            }
+            .background(DuoCapture(source: source))
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable()
+                        .ignoresSafeArea(.container)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+            }
+            .onChange(of: folded) {
+                var instant = Transaction(animation: nil)
+                instant.disablesAnimations = true
+                withTransaction(instant) { image = reduceMotion ? nil : source.veil() }
+            }
+            .task(id: folded) {
+                guard image != nil else { return }
+                try? await Task.sleep(for: .milliseconds(48))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.28)) { image = nil }
+            }
+    }
 }
 
 struct DuoDivider: View {
@@ -356,6 +423,24 @@ struct DuoResizeGrip: View {
     }
 }
 
+/// Keep UIKit's rotated pickers mounted through an entire handoff. Each
+/// stack needs its own accessibility container or a hidden ScrollView can
+/// still intercept the active stack's VoiceOver and touch targets.
+private struct RailVisibility: ViewModifier {
+    let cover: CGFloat
+    let surface: PaneControlTransition.Surface
+
+    func body(content: Content) -> some View {
+        let active = surface == .reader ? cover < 0.5 : cover >= 0.5
+        content
+            .modifier(PaneControlTransition(cover: cover, surface: surface))
+            .accessibilityElement(children: .contain)
+            .accessibilityHidden(!active)
+            .allowsHitTesting(active)
+            .zIndex(active ? 0 : -1)
+    }
+}
+
 /// Interpolate the same two phases as the phone dock. Keep the bar in
 /// window coordinates while the underlying panes slide past it.
 struct DuoRail<Actions: View, Add: View>: View {
@@ -370,16 +455,16 @@ struct DuoRail<Actions: View, Add: View>: View {
         let cover = split ? (gallery ? 1 : track.side) : track.cover
         ZStack {
             if let reader {
-                reader.modifier(PaneControlTransition(cover: cover, surface: .reader, drawer: true))
+                reader.modifier(PaneControlTransition(cover: cover, surface: .reader))
                     .transition(.opacity)
             }
             VStack(spacing: 6) {
                 ZStack {
                     actions(false)
-                        .modifier(PaneControlTransition(cover: split ? 0 : track.side, surface: .reader, drawer: true))
+                        .modifier(RailVisibility(cover: split ? 0 : track.side, surface: .reader))
                     if !split {
                         actions(true)
-                            .modifier(PaneControlTransition(cover: track.side, surface: .list, drawer: true))
+                            .modifier(RailVisibility(cover: track.side, surface: .list))
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -390,7 +475,7 @@ struct DuoRail<Actions: View, Add: View>: View {
             .labelStyle(.iconOnly)
             .foregroundStyle(Theme.text1)
             .environment(\.paneControlsOnRail, true)
-            .modifier(PaneControlTransition(cover: cover, surface: .list, drawer: true))
+            .modifier(RailVisibility(cover: cover, surface: .list))
         }
     }
 }

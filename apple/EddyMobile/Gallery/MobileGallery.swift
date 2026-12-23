@@ -201,7 +201,7 @@ private struct GalleryTile: View {
                 .clipped()
                 .overlay(alignment: .bottomLeading) { badge }
                 .overlay(alignment: .topTrailing) {
-                    if !post.read {
+                    if post.readingState == .unread {
                         Circle().fill(.tint).frame(width: 10, height: 10)
                             .overlay(Circle().stroke(.white, lineWidth: 1.5))
                             .padding(8)
@@ -213,14 +213,12 @@ private struct GalleryTile: View {
         .buttonStyle(.plain)
         .onAppear { listing.resolve(post) }
         .accessibilityLabel(post.item.title)
-        .accessibilityValue(post.read ? "Read" : "Unread")
+        .accessibilityValue(post.readingState == .read ? "Read" : (post.readingState == .reading ? "Reading" : "Unread"))
         .contextMenu {
             Button(post.starred ? "Unstar" : "Star", systemImage: post.starred ? "star.slash" : "star") {
                 listing.toggleStar(post)
             }
-            Button(post.read ? "Mark as Unread" : "Mark as Read", systemImage: post.read ? "envelope" : "envelope.open") {
-                listing.setRead(post, !post.read)
-            }
+            GalleryReadActions(post: post, listing: listing)
             if let url = galleryWebURL(post.item.url) {
                 Link("Open in Eddy", destination: url)
                 Button("Copy Link", systemImage: "doc.on.doc") { UIPasteboard.general.url = url }

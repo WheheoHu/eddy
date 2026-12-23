@@ -171,12 +171,12 @@ struct PaneBrowsing {
         }
     }
 
-    func volumes(_ volumes: [MobileVolume], in scope: PaneScope) -> [MobileVolume] {
+    func volumes(_ volumes: [MobileVolume], in scope: PaneScope, keep: Set<String> = []) -> [MobileVolume] {
         let matches = volumes.filter { volume in
             switch scope {
             case .all: true
             case .reading:
-                volume.inProgress && (readingScope == .all || (readingScope == .subscriptions) == (volume.source != nil))
+                (volume.inProgress || keep.contains(volume.id)) && (readingScope == .all || (readingScope == .subscriptions) == (volume.source != nil))
             case .saved: volume.entry != nil
             case .books, .pdfs, .web, .media: volume.entry?.kind.scope == scope
             case .subscriptions: volume.source != nil
@@ -238,8 +238,8 @@ struct MobileReading {
         }
         let selected = items.first { $0.id == current }
         let resume = items.first { $0.id == volume.entry?.resumeItemId }
-        let started = items.first { $0.progress > 0.02 && !$0.finished }
-        let choice = selected ?? resume ?? started ?? items.first { !$0.read } ?? items.first
+        let started = items.first { $0.readingState == .reading }
+        let choice = selected ?? resume ?? started ?? items.first { $0.readingState == .unread } ?? items.first
         guard let item = choice else { return nil }
         return MobileReading(item: item, contents: items, volumeID: volume.id, hasMore: hasMore)
     }

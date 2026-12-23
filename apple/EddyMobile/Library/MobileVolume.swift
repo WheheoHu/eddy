@@ -8,23 +8,24 @@ struct MobileVolume: Identifiable {
     let source: SourceView?
     let entry: CollectionEntryView?
     private let stats: SourceStatsView?
-    let inProgress: Bool
+    let readingState: ReadingState
+    var inProgress: Bool { readingState == .reading }
 
     static func all(
         sources: [SourceView], entries: [CollectionEntryView], stats: [String: SourceStatsView],
-        readingSources: Set<String>? = nil
+        readingSources: Set<String> = []
     ) -> [MobileVolume] {
         let subscriptions = sources.filter { !$0.saved }.map { source in
             let counts = stats[source.id]
-            // Marking a feed article read and finishing its text are independent.
-            // Use the source IDs from Continue Reading whenever available.
-            let reading = readingSources?.contains(source.id)
-                ?? (counts?.lastReadAt != nil && source.unread > 0)
-            return MobileVolume(id: source.id, source: source, entry: nil, stats: counts, inProgress: reading)
+            // Source and collection summaries do not carry an ItemView.
+            // Continue Reading supplies exact source membership. Collection
+            // progress aggregates all chapters, including finished ones.
+            let state: ReadingState = readingSources.contains(source.id) ? .reading : (source.unread > 0 ? .unread : .read)
+            return MobileVolume(id: source.id, source: source, entry: nil, stats: counts, readingState: state)
         }
         return subscriptions + entries.map { entry in
-            MobileVolume(id: entry.id, source: nil, entry: entry, stats: nil,
-                         inProgress: entry.progress > 0.01 && entry.progress < 0.995)
+            let state: ReadingState = entry.progress >= 1 ? .read : (entry.progress > 0 ? .reading : .unread)
+            return MobileVolume(id: entry.id, source: nil, entry: entry, stats: nil, readingState: state)
         }
     }
 
@@ -82,7 +83,7 @@ struct MobileVolume: Identifiable {
 
     var status: String {
         if source != nil { return unread > 0 ? "\(unread) unread" : "All read" }
-        if progress >= 0.995 { return "Finished" }
-        return progress > 0.01 ? "\(Int(progress * 100))% read" : "New"
+        if readingState == .read { return "Finished" }
+        return inProgress ? "\(max(1, Int(progress * 100)))% read" : "New"
     }
 }

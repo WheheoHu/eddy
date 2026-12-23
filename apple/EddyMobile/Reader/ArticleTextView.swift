@@ -365,10 +365,11 @@ struct ArticleTextView: UIViewRepresentable {
             stableAnchor = target
             anchorY = nil
             positioning = false
-            if userJump || (target == nil && view.contentSize.height <= view.bounds.height) {
+            if userJump && target?.resetting != true {
                 report(view, force: true)
             } else {
                 measure(force: true)
+                if owner.visible { owner.session.reportInitialViewport() }
             }
             owner.onPositioned(view)
         }
@@ -432,6 +433,7 @@ struct ArticleTextView: UIViewRepresentable {
         }
 
         func scrollViewWillBeginDragging(_ scroll: UIScrollView) {
+            owner.session.showRemoteResumeBanner = false
             owner.session.pull = nil
             lastY = scroll.contentOffset.y
             travel = ReadingTravel()

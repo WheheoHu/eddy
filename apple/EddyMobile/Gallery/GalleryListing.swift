@@ -9,7 +9,7 @@ final class GalleryPost: Identifiable {
     private(set) var item: ItemView
     var media: MediaSetView?
     private var feedThumbnail: String?
-    var read: Bool
+    var readingState: ReadingState
     var starred: Bool
     var measuredAspect: CGFloat?
     var resolving = false
@@ -23,13 +23,13 @@ final class GalleryPost: Identifiable {
         item = entry.item
         media = entry.media
         feedThumbnail = entry.thumbnail
-        read = entry.item.read
+        readingState = entry.item.readingState
         starred = entry.item.starred
     }
 
     func update(_ entry: GalleryEntryView) {
         item = entry.item
-        if !settingRead { read = item.read }
+        if !settingRead { readingState = item.readingState }
         if !settingStar { starred = item.starred }
         if !resolving, let known = entry.media { media = known }
         feedThumbnail = entry.thumbnail
@@ -187,7 +187,7 @@ final class GalleryListing {
         failed = false
         // The SQL result excludes no-media posts and, under Unread Only,
         // everything read during this session. Neither consumes a page slot.
-        let count = posts.lazy.filter { $0.media?.status != .noMedia && (!self.unreadOnly || !$0.read) }.count
+        let count = posts.lazy.filter { $0.media?.status != .noMedia && (!self.unreadOnly || $0.readingState == .unread) }.count
         let offset = append ? count : 0
         let limit = append ? 80 : max(80, count)
         Task {
@@ -267,18 +267,24 @@ final class GalleryListing {
     }
 
     func setRead(_ post: GalleryPost, _ read: Bool) {
-        guard post.read != read, !post.settingRead else { return }
+        let previous = post.readingState
+        let target: ReadingState = read ? .read : .unread
+        guard previous != target, !post.settingRead else { return }
         post.settingRead = true
-        post.read = read
+        post.readingState = target
         if unreadOnly, read { retained.insert(post.id) }
         Task {
             defer { post.settingRead = false }
             do {
-                try await engine.setRead(itemId: post.id, read: read)
+                let id = post.id
+                try await Task.detached(priority: .utility) { [engine] in
+                    if read { try engine.markRead(itemIds: [id]) }
+                    else { try engine.markUnread(itemIds: [id]) }
+                }.value
                 if !read { retained.remove(post.id) }
                 notify()
             } catch {
-                post.read = !read
+                post.readingState = previous
                 if read { retained.remove(post.id) }
                 updateFailed = true
             }
@@ -308,5 +314,22 @@ final class GalleryListing {
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             changed()
         }
+    }
+}
+
+struct GalleryReadActions: View {
+    let post: GalleryPost
+    let listing: GalleryListing
+
+    var body: some View {
+        Group {
+            if post.readingState != .read {
+                Button("Mark as Read", systemImage: "envelope.open") { listing.setRead(post, true) }
+            }
+            if post.readingState != .unread {
+                Button("Mark as Unread", systemImage: "envelope") { listing.setRead(post, false) }
+            }
+        }
+        .disabled(post.settingRead)
     }
 }
