@@ -438,7 +438,7 @@ async fn state(State(s): State<Arc<AppState>>, _a: Session) -> Result<Json<State
                 base_url: a.base_url,
                 username: a.username,
             }),
-            refreshing: s.refreshing.load(Ordering::SeqCst),
+            refreshing: s.is_refreshing(),
             loading_history: overview.loading_history,
             last_refresh: overview.last_refresh,
             last_error: overview.last_error,
@@ -515,14 +515,7 @@ async fn refresh(State(s): State<Arc<AppState>>, _a: Session) -> Result<StatusCo
     if s.engine.server_account().is_none() {
         return Err(ApiError::bad("Set a FreshRSS account first."));
     }
-    if !s.refreshing.load(Ordering::SeqCst) {
-        let state = s.clone();
-        tokio::spawn(async move {
-            if let Err(e) = state.refresh().await {
-                tracing::warn!("refresh from the admin page failed: {e}");
-            }
-        });
-    }
+    s.spawn_refresh();
     Ok(StatusCode::ACCEPTED)
 }
 
