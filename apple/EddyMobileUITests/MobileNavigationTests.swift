@@ -1,24 +1,82 @@
+import UIKit
 import XCTest
 
 @MainActor
 final class MobileNavigationTests: XCTestCase {
-    private func capture(_ name: String, fullScreen: Bool = false) {
-        let picture = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : XCUIApplication().screenshot())
+    @discardableResult
+    private func capture(_ name: String, fullScreen: Bool = false) -> UIImage {
+        let shot = fullScreen ? XCUIScreen.main.screenshot() : XCUIApplication().screenshot()
+        let picture = XCTAttachment(screenshot: shot)
         picture.name = name
         picture.lifetime = .keepAlways
         add(picture)
+        return shot.image
     }
 
     #if compiler(>=6.4) && targetEnvironment(simulator)
-    private func launchReader(withPDF: Bool = false, withNeighbor: Bool = false) -> XCUIApplication {
+    private func launchReader(withPDF: Bool = false, withNeighbor: Bool = false, dark: Bool = true) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
         app.launchEnvironment["EDDY_TEST_READER"] = "1"
         if withPDF { app.launchEnvironment["EDDY_TEST_READER_PDF"] = "1" }
         if withNeighbor { app.launchEnvironment["EDDY_TEST_READER_NEIGHBOR"] = "1" }
-        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", "dark"]
+        app.launchArguments += ["-reader.appearance", "comfort", "-app.appearance", dark ? "dark" : "light"]
         app.launch()
         return app
+    }
+
+    private func checkBrowserChrome(_ app: XCUIApplication, halfFold: Bool, dark: Bool = true) throws {
+        let host = app.staticTexts["reader.example.invalid"].firstMatch
+        XCTAssertTrue(host.waitForExistence(timeout: 5))
+        let screen = app.windows.firstMatch.frame
+        let name = (halfFold ? "HalfWeb" : "Web") + (dark ? "DarkChrome" : "LightChrome")
+        let image = capture(name, fullScreen: true)
+        // Draw in window points to account for screenshot scale and orientation.
+        func check(_ area: String, x: CGFloat, y: CGFloat) throws {
+            let point = CGPoint(x: x.rounded(), y: y.rounded())
+            XCTAssertTrue(screen.contains(point))
+            var rgba = [UInt8](repeating: 0, count: 4)
+            try rgba.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                    bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                UIGraphicsPushContext(context)
+                defer { UIGraphicsPopContext() }
+                context.translateBy(x: 0, y: 1)
+                context.scaleBy(x: 1, y: -1)
+                image.draw(in: screen.offsetBy(dx: -point.x, dy: -point.y))
+            }
+            let rgb = rgba.prefix(3)
+            print("\(name) \(area) at \(point) RGB \(Array(rgb))")
+            XCTAssertEqual(rgba[3], 255)
+            let range: ClosedRange<UInt8> = dark ? 12...60 : 240...255
+            XCTAssertTrue(rgb.allSatisfy(range.contains), "\(name) \(area) got \(rgb)")
+        }
+        try check("header", x: host.frame.maxX + 32, y: host.frame.midY)
+        if !halfFold {
+            let focus = app.buttons["Focus"].firstMatch.frame
+            let reader = app.buttons["Reader"].firstMatch.frame
+            try check("rail", x: focus.midX, y: (focus.maxY + reader.minY) / 2)
+        }
+    }
+
+    func testDuoBrowserLight() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .portrait
+        hinge.angle = .pi
+        let app = launchReader(dark: false)
+        let more = app.buttons["More actions"].firstMatch
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        more.tap()
+        app.buttons["Open in Eddy"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Site navigation"].firstMatch.waitForExistence(timeout: 5))
+        try checkBrowserChrome(app, halfFold: false, dark: false)
     }
 
     func testDuoHalfFold() throws {
@@ -102,6 +160,106 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertFalse(numbers.firstMatch.exists)
     }
 
+    private func checkHalfSidebarMiddle(_ app: XCUIApplication) {
+        let settings = app.buttons["Settings"].firstMatch
+        let search = app.buttons["Search"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(search.isHittable)
+        XCTAssertTrue(sidebar.isHittable)
+        XCTAssertGreaterThan(settings.frame.minY, app.frame.midY)
+        XCTAssertGreaterThan(search.frame.minY, app.frame.midY)
+        XCTAssertLessThan(settings.frame.midX, app.frame.midX)
+        XCTAssertGreaterThan(search.frame.midX, app.frame.midX)
+        XCTAssertLessThan(settings.frame.maxX, sidebar.frame.minX)
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        XCTAssertFalse(pad.exists && pad.isHittable)
+        XCTAssertFalse(app.descendants(matching: .any)["Duo.padDivider"].firstMatch.exists)
+    }
+
+    func testDuoHalfFoldWithoutArticle() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = XCUIApplication()
+        app.launchEnvironment["EDDY_UI_TEST_ID"] = UUID().uuidString
+        app.launch()
+        let empty = app.staticTexts["Select an Article"].firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 15))
+        XCTAssertLessThan(empty.frame.midY, app.frame.midY)
+        capture("HalfEmptySidebarMiddle", fullScreen: true)
+        checkHalfSidebarMiddle(app)
+        let start = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.75))
+        start.press(forDuration: 0.08, thenDragTo: start.withOffset(CGVector(dx: -150, dy: 0)))
+        let grip = app.descendants(matching: .any)["Duo.padDivider"].firstMatch
+        XCTAssertTrue(grip.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(app.buttons["Settings"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+        capture("HalfEmptyTrackpad", fullScreen: true)
+    }
+
+    func testDuoHalfFoldNavigation() throws {
+        guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
+            throw XCTSkip("Only on the Duo simulator")
+        }
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let angle = hinge.angle
+        let orientation = device.orientation
+        defer { hinge.angle = angle; device.orientation = orientation }
+        device.orientation = .landscapeLeft
+        hinge.angle = .pi / 2
+        let app = launchReader()
+        let pad = app.descendants(matching: .any)["Duo.trackpad"].firstMatch
+        let grip = app.descendants(matching: .any)["Duo.padDivider"].firstMatch
+        let sidebar = app.buttons["Sidebar"].firstMatch
+        let text = app.textViews.firstMatch
+        func checkPad() {
+            XCTAssertTrue(pad.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(grip.isHittable)
+            XCTAssertTrue(sidebar.isHittable)
+            XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+            XCTAssertFalse(app.buttons["Settings"].firstMatch.isHittable)
+        }
+        func dragMiddle(by delta: CGFloat) {
+            // Window coordinates target the unfolded display. The application
+            // coordinate can send the gesture to the inactive cover display.
+            let window = app.windows.firstMatch
+            let x = (sidebar.frame.midX + app.buttons["Search"].firstMatch.frame.midX) / 2
+            let start = window.coordinate(withNormalizedOffset: CGVector(dx: x / window.frame.width, dy: 0.8))
+            start.press(forDuration: 0.08, thenDragTo: start.withOffset(CGVector(dx: delta, dy: 0)))
+        }
+        XCTAssertTrue(pad.waitForExistence(timeout: 15))
+        checkPad()
+        dragMiddle(by: 180)
+        checkHalfSidebarMiddle(app)
+        capture("HalfSidebarMiddle", fullScreen: true)
+        XCTAssertTrue(text.isHittable)
+        XCTAssertLessThan(text.frame.midY, app.frame.midY)
+        dragMiddle(by: -180)
+        checkPad()
+        sidebar.tap()
+        checkHalfSidebarMiddle(app)
+        sidebar.tap()
+        checkPad()
+        sidebar.tap()
+        app.buttons["Starred"].firstMatch.tap()
+        checkHalfSidebarMiddle(app)
+        XCTAssertTrue(text.isHittable)
+        app.buttons["All Articles"].firstMatch.tap()
+        let article = app.buttons.matching(NSPredicate(format: "label CONTAINS 'A quiet walk'")).firstMatch
+        XCTAssertTrue(article.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        article.tap()
+        checkPad()
+    }
+
     func testDuoHalfFoldTrackpad() throws {
         guard #available(iOS 27.1, *), let hinge = XCUIDevice.shared.hinge else {
             throw XCTSkip("Only on the Duo simulator")
@@ -173,6 +331,7 @@ final class MobileNavigationTests: XCTestCase {
         scroll()
         XCTAssertGreaterThan(position(slider), webStart)
         capture("HalfWeb")
+        try checkBrowserChrome(app, halfFold: true)
         close.tap()
         XCTAssertTrue(app.buttons["Summary"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(position(slider), saved, accuracy: 0.02)
@@ -387,6 +546,7 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(navigation.waitForNonExistence(timeout: 5))
         XCTAssertEqual(close.frame.midX, original.midX, accuracy: 3)
         capture("Web")
+        try checkBrowserChrome(app, halfFold: false)
         focus.tap()
         XCTAssertTrue(app.buttons["Show list"].waitForExistence(timeout: 5))
         point(0.02).press(forDuration: 0.05, thenDragTo: point(0.45))
@@ -409,6 +569,18 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertEqual(divider.frame.midX, 336, accuracy: 5)
         checkMiddlePane(app, divider: divider)
         capture("MiddleMinimum", fullScreen: true)
+
+        func pullPastMinimum(_ overshoot: CGFloat) {
+            let start = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = start.withOffset(CGVector(dx: 332 - overshoot - divider.frame.midX, dy: 0))
+            start.press(forDuration: 0.15, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.9)
+        }
+        pullPastMinimum(35)
+        XCTAssertTrue(focus.isHittable)
+        XCTAssertEqual(divider.frame.midX, 332, accuracy: 2)
+        pullPastMinimum(110)
+        XCTAssertTrue(app.buttons["Show list"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(divider.isHittable)
     }
 
     func testDuoSidebarWidthAndFold() throws {
@@ -661,6 +833,16 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 5))
     }
 
+    private func selectUnread(in app: XCUIApplication) {
+        if onDuo {
+            // UIKit reports the unrotated segment frame on the vertical rail.
+            let picker = app.segmentedControls.containing(.button, identifier: "Reading").firstMatch
+            picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.375)).tap()
+        } else {
+            app.segmentedControls.buttons["Unread"].tap()
+        }
+    }
+
     func testRotationKeepsListFilterAndControls() {
         startOnPhoneDisplay()
         continueAfterFailure = false
@@ -672,15 +854,7 @@ final class MobileNavigationTests: XCTestCase {
         app.launch()
         let unread = app.segmentedControls.buttons["Unread"]
         XCTAssertTrue(unread.waitForExistence(timeout: 15))
-        func selectUnread() {
-            if onDuo {
-                let picker = app.segmentedControls.containing(.button, identifier: "Reading").firstMatch
-                picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.375)).tap()
-            } else {
-                unread.tap()
-            }
-        }
-        selectUnread()
+        selectUnread(in: app)
         for orientation in [UIDeviceOrientation.landscapeLeft, .portrait, .landscapeRight, .portrait] {
             device.orientation = orientation
             XCTAssertEqual(app.frame.width > app.frame.height, orientation.isLandscape)
@@ -804,7 +978,7 @@ final class MobileNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["All Articles"].waitForExistence(timeout: 5))
         app.buttons["All Articles"].tap()
         XCTAssertTrue(segments["Starred"].waitForExistence(timeout: 5))
-        segments["Unread"].tap()
+        selectUnread(in: app)
         XCTAssertTrue(segments["Unread"].isSelected)
     }
 

@@ -26,6 +26,9 @@ struct ThreePaneView: View {
     @State private var listTable = TableHandle()
     /// The collection entry picked in the middle column.
     @State private var entryID: String?
+    /// Shared by the middle column and reader. Progress updates shouldn't
+    /// move a row or change its neighbors while it's being read.
+    @State private var collectionOrder: [String: Int] = [:]
     /// Articles opened or marked here stay in the filtered list until
     /// the next sidebar selection, filter change or bulk mark.
     @State private var readHere: Set<String> = []
@@ -97,15 +100,16 @@ struct ThreePaneView: View {
     }
 
     var body: some View {
-        PaneContainer(
+        let entries = collectionEntries
+        return PaneContainer(
             arrangement: arrangement, canRead: canRead,
             gesturesEnabled: !model.overlayVisible && model.mediaRequest == nil, drag: drag, go: go
         ) {
             sidebarColumn
         } list: {
-            listColumn
+            listColumn(entries)
         } reader: {
-            detail
+            detail(entries)
         }
         .onGeometryChange(for: PaneTier.self) { PaneTier.at($0.size.width, from: tier) } action: { fit($0) }
         .onAppear {
@@ -137,7 +141,9 @@ struct ThreePaneView: View {
         }
         .onChange(of: model.currentItemID) { old, new in
             pageTarget = nil
-            history.opened(new)
+            // Collection navigation follows adjacent rows. A chapter or
+            // previously clicked entry must not override that order.
+            if selection?.kinds == nil { history.opened(new) }
             if new != landAtEnd { landAtEnd = nil }
             // Nothing to read: back at the list, and still there when its
             // selection moves to another article.
@@ -155,6 +161,8 @@ struct ThreePaneView: View {
             history.reset(model.currentItemID)
             startOver()
         }
+        .onChange(of: selection?.kinds, initial: true) { reorderCollection() }
+        .onChange(of: collectionSort) { reorderCollection() }
         .onChange(of: filter) { startOver() }
         .onChange(of: readingScope) { startOver() }
         .onChange(of: model.listsReset) { startOver() }
@@ -356,13 +364,8 @@ struct ThreePaneView: View {
         } else {
             go(.list)
         }
-        if let kinds = selection?.kinds {
-            guard entryID == nil else { return }
-            // In the order the list shows them: Saved by kind.
-            let first = kinds.lazy.compactMap { kind in
-                model.collection.filter { $0.kind == kind }.sorted(by: collectionSort.inOrder).first
-            }.first
-            if let first { openEntry(first.id) }
+        if selection?.kinds != nil {
+            if entryID == nil, let first = collectionEntries.first { openEntry(first.id) }
         } else {
             let rows = rowsForSelection
             // The row the keys arrive at shows, if the list had been
@@ -438,7 +441,7 @@ struct ThreePaneView: View {
 
     /// The middle column: its strip, its name in large type, the list, and
     /// under a list of articles the switch that filters it.
-    private var listColumn: some View {
+    private func listColumn(_ entries: [CollectionEntryView]) -> some View {
         let kinds = selection?.kinds
         let rows = kinds == nil ? rowsForSelection : []
         return VStack(spacing: 0) {
@@ -465,7 +468,7 @@ struct ThreePaneView: View {
             ColumnTitle(title: listTitle, note: listNote(kinds: kinds, rows: rows))
             if let kinds {
                 CollectionList(
-                    kinds: kinds, sort: collectionSort, selection: Binding(get: { entryID }, set: openEntry),
+                    kinds: kinds, entries: entries, selection: Binding(get: { entryID }, set: openEntry),
                     active: focus == .list || (readerFocused && !contentsBeside), reading: readerFocused,
                     focus: $focus, onReturn: read, onEscape: leaveList, onLeft: backToSidebar
                 )
@@ -589,13 +592,40 @@ struct ThreePaneView: View {
         keepIfListed(model.currentItemID)
     }
 
-    /// The list `old` and `new` are both in, to tell which side `new`
-    /// comes in from: a book's chapters, else the middle column's articles.
+    private func reorderCollection() {
+        guard selection?.kinds != nil else { collectionOrder = [:]; return }
+        collectionOrder = Dictionary(uniqueKeysWithValues: model.collection.sorted(by: collectionSort.inOrder).enumerated().map { ($1.id, $0) })
+    }
+
+    /// Saved groups by kind. Within each group, newly added entries precede
+    /// those in the order captured when the list or sort was chosen.
+    private var collectionEntries: [CollectionEntryView] {
+        guard let kinds = selection?.kinds else { return [] }
+        let entries = model.collection.filter { kinds.contains($0.kind) }
+        let new = entries.filter { collectionOrder[$0.id] == nil }.sorted(by: collectionSort.inOrder)
+        let known = entries.compactMap { entry in collectionOrder[entry.id].map { (entry, $0) } }.sorted { $0.1 < $1.1 }.map(\.0)
+        let ordered = new + known
+        guard kinds.count > 1 else { return ordered }
+        let groups = Dictionary(grouping: ordered, by: \.kind)
+        return kinds.flatMap { groups[$0] ?? [] }
+    }
+
+    /// Use the cached saved-items query instead of a lookup per row.
+    private func standaloneItems(_ entries: [CollectionEntryView], current: String) -> [ItemView] {
+        let singles = entries.filter { !$0.isSeries }
+        guard singles.count > 1, singles.contains(where: { $0.id == current }) else { return [] }
+        let saved = Dictionary(uniqueKeysWithValues: model.items(.saved, limit: .max).map { ($0.id, $0) })
+        guard saved[current] != nil else { return [] }
+        return singles.compactMap { saved[$0.id] }
+    }
+
+    /// The list both items are in, to tell which side the new one comes from.
     private func order(_ old: String?, _ new: String) -> [ItemView] {
-        if let old, let series = model.item(new)?.seriesId, model.item(old)?.seriesId == series {
+        guard let old else { return [] }
+        if let series = model.item(new)?.seriesId, model.item(old)?.seriesId == series {
             return model.chapters(series)
         }
-        return selection?.kinds == nil ? rowsForSelection : []
+        return selection?.kinds == nil ? rowsForSelection : standaloneItems(collectionEntries, current: new)
     }
 
     /// Opens an entry where reading stopped; the reader restores the position.
@@ -606,6 +636,9 @@ struct ThreePaneView: View {
     }
 
     private func open(_ itemID: String?) {
+        if selection?.kinds != nil, let itemID, model.entry(itemID)?.isSeries == false {
+            entryID = itemID
+        }
         scrollTarget = nil
         pageTarget = nil
         model.currentItemID = itemID
@@ -637,9 +670,10 @@ struct ThreePaneView: View {
     }
 
     @ViewBuilder
-    private var detail: some View {
+    private func detail(_ entries: [CollectionEntryView]) -> some View {
         if let id = model.currentItemID, let item = model.item(id) {
             let entry = model.entry(containing: item)
+            let siblings = entry?.isSeries == false ? standaloneItems(entries, current: id) : []
             // Beside the text where there is room; over it, on request, in
             // the narrowest tier.
             let beside = showContents && tier != .narrowest
@@ -658,7 +692,7 @@ struct ThreePaneView: View {
                     ReaderPane(
                         itemID: id, scrollTarget: $scrollTarget, pageTarget: pageTarget, openItem: open,
                         showContents: entry == nil ? nil : (tier == .narrowest ? $contentsDrawer : $showContents),
-                        neighbors: neighbors(of: item, in: entry), startAtEnd: landAtEnd == id,
+                        neighbors: neighbors(of: item, in: entry, siblings: siblings), startAtEnd: landAtEnd == id,
                         arrival: Arrival.side(arrival, for: id), leftLeaves: true,
                         onEscape: { leaveReader(contentsShown: entry != nil && beside) },
                         focused: readerFocused, onFocus: { readerFocused = true },
@@ -668,6 +702,9 @@ struct ThreePaneView: View {
                     if let seriesID = item.seriesId, let info = model.series.first(where: { $0.id == seriesID }) {
                         Hairline()
                         SequenceBar(title: info.title, items: model.chapters(seriesID), current: id) { open($0) }
+                    } else if siblings.count > 1 {
+                        Hairline()
+                        SequenceBar(title: collectionTitle, items: siblings, current: id) { open($0) }
                     }
                 }
             }
@@ -714,12 +751,23 @@ struct ThreePaneView: View {
         }
     }
 
-    /// A chapter's book, or the articles of the middle column; nothing to
-    /// move to from a page or PDF saved on its own, unless it is one of the
-    /// rows of Continue Reading.
-    private func neighbors(of item: ItemView, in entry: CollectionEntryView?) -> Neighbors? {
+    private var collectionTitle: String {
+        switch selection {
+        case .kind(.webPage): String(localized: "Saved Web")
+        case let .kind(kind): kind.pluralName
+        default: String(localized: "Saved")
+        }
+    }
+
+    /// Chapters stay in their book. Standalone entries follow the collection
+    /// column, or the article list when opened from Continue Reading.
+    private func neighbors(of item: ItemView, in entry: CollectionEntryView?, siblings: [ItemView]) -> Neighbors? {
         if let seriesID = item.seriesId {
             return .chapters({ model.chapters(seriesID) }, current: item.id, open: travel)
+        }
+        if selection?.kinds != nil {
+            guard siblings.count > 1 else { return nil }
+            return .articles({ siblings }, current: item.id, history: history, item: { model.item($0) }, open: travel)
         }
         guard entry == nil || selection == .smart(.continueReading) else { return nil }
         return .articles({ rowsForSelection }, current: item.id, history: history, item: { model.item($0) }, open: travel)
@@ -1052,7 +1100,7 @@ private struct ThreePaneArticles: View, Equatable {
 struct CollectionList: View {
     @Environment(AppModel.self) private var model
     let kinds: [CollectionKindView]
-    let sort: CollectionSort
+    let entries: [CollectionEntryView]
     @Binding var selection: String?
     /// The keys are with the entries: the one selected carries the mark,
     /// on the side of the text while they are in it.
@@ -1065,13 +1113,8 @@ struct CollectionList: View {
     var onEscape: (() -> Void)?
     /// Left: back a level, to the sidebar.
     var onLeft: (() -> Void)?
-    /// The order taken when the list appears or its filter or sort changes.
-    /// Reading an entry changes its last-read time and progress; re-sorting
-    /// on that would move rows away from under the pointer.
-    @State private var order: [String: Int] = [:]
 
     var body: some View {
-        let entries = ordered(model.collection.filter { kinds.contains($0.kind) })
         List(selection: $selection) {
             if kinds.count == 1 {
                 rows(entries)
@@ -1128,20 +1171,6 @@ struct CollectionList: View {
                 ContentUnavailableView("Nothing Here", systemImage: "tray", description: Text("Save a page with ⌘L, or import an EPUB or PDF with ⌘O."))
             }
         }
-        .onAppear(perform: reorder)
-        .onChange(of: kinds) { reorder() }
-        .onChange(of: sort) { reorder() }
-    }
-
-    private func reorder() {
-        order = Dictionary(uniqueKeysWithValues: model.collection.sorted(by: sort.inOrder).enumerated().map { ($1.id, $0) })
-    }
-
-    /// Entries in the order taken last; ones added since come first.
-    private func ordered(_ entries: [CollectionEntryView]) -> [CollectionEntryView] {
-        let new = entries.filter { order[$0.id] == nil }.sorted(by: sort.inOrder)
-        let known = entries.compactMap { entry in order[entry.id].map { (entry, $0) } }.sorted { $0.1 < $1.1 }.map(\.0)
-        return new + known
     }
 
     private func rows(_ entries: [CollectionEntryView]) -> some View {

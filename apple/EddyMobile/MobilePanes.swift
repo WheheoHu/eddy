@@ -40,6 +40,7 @@ struct MobilePanes: View {
     @Environment(\.colorScheme) private var inheritedScheme
     @State private var systemScheme: ColorScheme?
     @State private var settledReaderStatus = false
+    @State private var browserActive = false
     private var resolvedAppScheme: ColorScheme { appAppearance.scheme ?? systemScheme ?? inheritedScheme }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
@@ -70,6 +71,10 @@ struct MobilePanes: View {
     @AppStorage("reader.duoListWidth") private var listWidth: Double = 0
     @AppStorage("reader.duoSidebarWidth") private var duoSidebarWidth: Double = 336
     @AppStorage("reader.duoPadListFraction") private var padFraction: Double = 0.5
+    @State private var padActive = false
+    @State private var padDrag = PaneDrag()
+    @State private var padSidebar = false
+    @State private var padShowsContents = true
     @State private var chapters = false
     @State private var sidebarOpenWide: Bool = true
     @State private var drag = PaneDrag()
@@ -97,11 +102,13 @@ struct MobilePanes: View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
             let columns = ReaderColumns(geo, edge: readerBar?.edge, preferred: listWidth, knownDuo: knownDuo)
-            let tier = columns.split ? WidthTier.duo : paneTier(for: width)
-            let visible = Self.readerVisible(split: columns.split, docked: tier == .wide && surfaceMode == .feeds,
-                                             place: place, sources: sources, mode: surfaceMode)
+            let folded = columns.horizontalFold != nil
+            let tier = columns.split ? WidthTier.duo : (folded ? .compact : paneTier(for: width))
+            let visible = folded || Self.readerVisible(split: columns.split, docked: tier == .wide && surfaceMode == .feeds,
+                                                       place: place, sources: sources, mode: surfaceMode)
             let readerOwnsStatusBar = canRead && visible
                 && (columns.split || tier == .compact || (tier == .medium && surfaceMode == .feeds))
+            let readerUsesComfort = readerOwnsStatusBar && !browserActive
 
             ZStack(alignment: .leading) {
                 PaneBackdrop(drag: drag, place: place)
@@ -128,20 +135,27 @@ struct MobilePanes: View {
             // Keep the mounted columns in the app's scheme throughout a drag.
             .environment(\.colorScheme, resolvedAppScheme)
             .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
-            .task(id: readerOwnsStatusBar) {
+            .onPreferenceChange(ReaderBrowserActive.self) { browserActive = $0 }
+            .task(id: readerUsesComfort) {
                 if !reduceMotion { try? await Task.sleep(for: .milliseconds(320)) }
-                if !Task.isCancelled { settledReaderStatus = readerOwnsStatusBar }
+                if !Task.isCancelled { settledReaderStatus = readerUsesComfort }
             }
             .preferredColorScheme(settledReaderStatus ? readerAppearance.scheme ?? appAppearance.scheme : appAppearance.scheme)
             // The rail and content must agree even when unfolding from the outer list.
             .backgroundPreferenceValue(ReaderBarContent.self) { controls in
-                if controls != nil {
-                    (readerOwnsStatusBar ? Color(uiColor: readerAppearance.palette(for: resolvedAppScheme).page) : Theme.list)
-                        .environment(\.colorScheme, (readerOwnsStatusBar ? readerAppearance.scheme : nil) ?? resolvedAppScheme)
+                if readerOwnsStatusBar && browserActive {
+                    Theme.page.environment(\.colorScheme, resolvedAppScheme).ignoresSafeArea(.container)
+                } else if controls != nil {
+                    (readerUsesComfort ? Color(uiColor: readerAppearance.palette(for: resolvedAppScheme).page) : Theme.list)
+                        .environment(\.colorScheme, (readerUsesComfort ? readerAppearance.scheme : nil) ?? resolvedAppScheme)
                         .ignoresSafeArea(.container)
                 }
             }
-            .modifier(DuoPostureTransition(folded: columns.horizontalFold != nil && place == .reader && canRead))
+            .modifier(DuoPostureTransition(folded: folded))
+            .onChange(of: folded, initial: true) { _, folded in
+                padActive = folded
+                setPadSidebar(folded && !canRead, animated: false)
+            }
             .onChange(of: tier, initial: true) { _, tier in
                 drag.distance = 0
                 if tier == .duo {
@@ -197,7 +211,11 @@ struct MobilePanes: View {
             return .handled
         })
         .sheet(item: $browser) { link in
-            if let engine = store.engine { InAppBrowser(url: link.url, engine: engine) }
+            if let engine = store.engine {
+                InAppBrowser(url: link.url, engine: engine)
+                    .environment(\.colorScheme, resolvedAppScheme)
+                    .preferredColorScheme(resolvedAppScheme)
+            }
         }
         .fullScreenCover(item: $galleryBrowser.opened) { session in
             GalleryViewer(listing: session.listing, position: session.position)
@@ -284,8 +302,7 @@ struct MobilePanes: View {
                 Hairline(vertical: true)
             }
             GeometryReader { column in
-                let pad = DuoPadLayout(fold: canRead && place == .reader ? columns.horizontalFold : nil,
-                                       size: column.size, fraction: padFraction)
+                let pad = DuoPadLayout(fold: columns.horizontalFold, size: column.size, fraction: padFraction)
                 layeredPanes(width: max(1, column.size.width), tier: tier, dockList: dockList || duo,
                              duo: duo, pad: pad, visible: visible)
                     .environment(\.readerTrackpad, pad != nil)
@@ -305,7 +322,6 @@ struct MobilePanes: View {
                     if sources {
                         duoSidebarWidth = width
                     } else if width < columns.range.lowerBound && canRead {
-                        Haptics.light()
                         setDuoPlace(.reader, animated: false)
                     } else {
                         listWidth = max(columns.range.lowerBound, width)
@@ -407,14 +423,17 @@ struct MobilePanes: View {
         let track = PaneTrack(drag: drag, place: place,
                               width: drawer ? min(width - 96, Self.sidebarWidth + 336) : width,
                               sidebar: compact ? min(width * 0.82, 300) : 0, canRead: canRead)
+        let padTrack = PaneTrack(drag: padDrag, place: padSidebar ? .sidebar : .list,
+                                 width: width, sidebar: pad?.sidebar ?? 0, canRead: false)
         let back: () -> Void = { withAnimation(.snappy(duration: 0.26)) { place = .list } }
         return ZStack(alignment: .leading) {
-            readerPane(visible: visible, track: dockList ? nil : track, onBack: dockList || (duo && focus) ? nil : back)
+            readerPane(visible: visible, track: dockList || pad != nil ? nil : track,
+                       onBack: dockList || pad != nil || (duo && focus) ? nil : back)
                 .frame(height: pad?.top)
                 .clipped()
                 .frame(maxHeight: .infinity, alignment: .top)
                 .accessibilityHidden(!visible)
-                .modifier(ReaderDepth(track: compact || drawer ? track : nil, compact: compact))
+                .modifier(ReaderDepth(track: pad == nil && (compact || drawer) ? track : nil, compact: compact))
                 .overlay {
                     if drawer && !visible && canRead {
                         Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -423,9 +442,11 @@ struct MobilePanes: View {
                     }
                 }
 
-            if compact {
-                compactColumns(track: track, pad: pad)
-                    .environment(\.paneControlsOnRail, pad != nil || readerBar != nil)
+            if let pad {
+                padColumns(pad, track: padTrack)
+            } else if compact {
+                compactColumns(track: track)
+                    .environment(\.paneControlsOnRail, readerBar != nil)
             } else if drawer {
                 feedDrawer(track: track)
             } else if !dockList && !(duo && focus && surfaceMode != .gallery) {
@@ -455,15 +476,7 @@ struct MobilePanes: View {
         }
         .overlayPreferenceValue(ReaderBarContent.self) { controls in
             if let pad {
-                ZStack(alignment: .trailing) {
-                    controls.frame(width: pad.width - pad.list)
-                    DuoResizeGrip(leadingWidth: pad.list, gap: 0, label: "Article list width",
-                                  identifier: "Duo.padDivider", width: pad.resized) { value in
-                        padFraction = value / pad.width
-                    }
-                }
-                .frame(height: pad.bottom)
-                .frame(maxHeight: .infinity, alignment: .bottom)
+                padControls(pad, track: padTrack, controls: controls)
             }
         }
         .transformPreference(ReaderBarContent.self) { if pad != nil { $0 = nil } }
@@ -504,28 +517,103 @@ struct MobilePanes: View {
         .modifier(PaneOffset(track: track))
     }
 
-    @ViewBuilder private func compactColumns(track: PaneTrack, pad: DuoPadLayout?) -> some View {
-        let showingList = place == .list || pad != nil
-        let listTrack = pad == nil ? track : PaneTrack(drag: drag, place: .list, width: track.width, canRead: canRead)
-        // Layer 1 (middle): List or Library Shelf
-        Group {
-            if pad != nil, let reading, reading.isBook || (reading.volumeID != nil && reading.item.kind == .feed) {
+    private func setPadSidebar(_ show: Bool, animated: Bool = true) {
+        withAnimation(reduceMotion || !animated ? nil : .snappy(duration: 0.28)) {
+            padDrag.distance = 0
+            padSidebar = show
+        }
+    }
+
+    private func togglePadSidebar() {
+        Haptics.light()
+        setPadSidebar(!padSidebar)
+    }
+
+    private func padSwipe(enabled: Bool) -> PaneSwipe {
+        PaneSwipe(enabled: enabled) { distance in
+            padDrag.distance = distance
+        } finish: { distance, commit in
+            if commit && (distance > 0) != padSidebar {
+                togglePadSidebar()
+            } else {
+                setPadSidebar(padSidebar)
+            }
+        }
+    }
+
+    @ViewBuilder private func padColumns(_ pad: DuoPadLayout, track: PaneTrack) -> some View {
+        sidebarColumn(visible: padSidebar)
+            .overlay(alignment: .bottom) { sidebarDock }
+            .overlay(alignment: .trailing) { Hairline(vertical: true) }
+            .contentShape(Rectangle())
+            .gesture(padSwipe(enabled: padSidebar))
+            .accessibilityElement(children: .contain)
+            .accessibilityHidden(!padSidebar)
+            .allowsHitTesting(padSidebar)
+            .modifier(DuoPadLayer(pane: .sidebar, pad: pad, track: track))
+
+        ZStack {
+            if padShowsContents, !searching, let reading,
+               reading.isBook || (reading.volumeID != nil && reading.item.kind == .feed) {
                 readingList(reading)
-                    .modifier(PaneColumnBars(title: reading.isBook ? "Chapters" : "Articles", visible: true, isList: true))
+                    .modifier(PaneColumnBars(title: reading.isBook ? "Chapters" : "Articles", visible: true,
+                                             isList: true, onSidebar: togglePadSidebar, toggleSearch: toggleSearch))
             } else {
                 ScrollViewReader { proxy in
-                    collectionColumn(visible: showingList) {
-                        guard place == .list else { return }
-                        withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
-                    }
-                    .onChange(of: pad == nil ? nil : selectedItemID) { _, selected in
-                        if let selected { proxy.scrollTo(selected) }
-                    }
+                    collectionColumn(onSidebar: togglePadSidebar)
+                        .onChange(of: selectedItemID) { _, selected in
+                            if let selected { proxy.scrollTo(selected) }
+                        }
                 }
             }
         }
-        .frame(width: pad?.list ?? track.width, height: pad?.bottom)
-        .modifier(ListDepth(track: listTrack))
+        .background(Theme.list)
+        .contentShape(Rectangle())
+        .gesture(padSwipe(enabled: true))
+        .modifier(DuoPadLayer(pane: .middle, pad: pad, track: track))
+    }
+
+    private func padControls(_ pad: DuoPadLayout, track: PaneTrack, controls: AnyView?) -> some View {
+        ZStack {
+            Group {
+                if let controls {
+                    controls
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "hand.draw").font(.title)
+                        Text("Select an Article").font(.subheadline)
+                    }
+                    .foregroundStyle(Theme.text3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.track, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+                    .padding(12)
+                    .background(Theme.page)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityHidden(padSidebar)
+            .allowsHitTesting(!padSidebar)
+            .modifier(DuoPadLayer(pane: .trackpad, pad: pad, track: track))
+
+            if !padSidebar {
+                DuoResizeGrip(leadingWidth: pad.list, gap: 0, label: "Article list width",
+                              identifier: "Duo.padDivider", resize: { .bounded(pad.resized($0)) }) { value in
+                    padFraction = value / pad.width
+                }
+                .modifier(DuoPadLayer(pane: .divider, pad: pad, track: track))
+            }
+        }
+        .clipped()
+    }
+
+    @ViewBuilder private func compactColumns(track: PaneTrack) -> some View {
+        // Layer 1 (middle): List or Library Shelf
+        collectionColumn(visible: place == .list) {
+            guard place == .list else { return }
+            withAnimation(.snappy(duration: 0.26)) { place = .sidebar }
+        }
+        .frame(width: track.width)
+        .modifier(ListDepth(track: track))
         .overlay {
             if place == .sidebar {
                 Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -533,10 +621,10 @@ struct MobilePanes: View {
                 }
             }
         }
-        .modifier(PaneOffset(track: listTrack))
+        .modifier(PaneOffset(track: track))
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .accessibilityHidden(!showingList)
-        .allowsHitTesting(place != .reader || pad != nil)
+        .accessibilityHidden(place != .list)
+        .allowsHitTesting(place != .reader)
 
         // Layer 2 (top-left): Sidebar slides in beside the sinking list
         sidebarColumn(visible: place == .sidebar) {
@@ -938,10 +1026,9 @@ struct MobilePanes: View {
             guard mode != surfaceMode else { return }
             // The mode switch lives in the sidebar. Keep it open while its rows change.
             opening?.cancel()
-            reading = nil
+            leaveReadingList()
             searching = false
             browsing.switchMode(mode)
-            if place == .reader { place = .list }
             sidebarOpenWide = true
         }
     }
@@ -1173,9 +1260,19 @@ struct MobilePanes: View {
 
     private func choose(_ next: PaneScope) {
         searching = false
-        guard next != scope else { return }
+        guard next != scope || (padActive && padShowsContents) else { return }
         browsing.choose(next, sources: store.feeds)
         opening?.cancel()
+        leaveReadingList()
+    }
+
+    // Half-fold navigation changes only the lower panes, including when
+    // leaving a volume's contents to browse another shelf or feed.
+    private func leaveReadingList() {
+        if padActive {
+            padShowsContents = false
+            return
+        }
         reading = nil
         if place == .reader { place = .list }
     }
@@ -1219,6 +1316,8 @@ struct MobilePanes: View {
         }
         lastItemID = next.item.id
         reading = next
+        padShowsContents = true
+        if padActive { setPadSidebar(false) }
         withAnimation(.snappy(duration: 0.26)) { place = .reader; sources = false }
     }
 

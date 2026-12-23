@@ -29,6 +29,14 @@ struct ReaderBarContent: PreferenceKey {
     }
 }
 
+struct ReaderBrowserActive: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct BarEdgeObserver: UIViewRepresentable {
     @Binding var region: ReaderBarRegion?
 
@@ -124,10 +132,37 @@ struct ReaderColumns {
         listWidth = divider?.minX ?? min(range.upperBound, max(range.lowerBound, initial))
     }
 
-    // Only the preview can shrink below the normal minimum. Keep the last
-    // docked width when a drag is released in the full-screen region.
+    static let collapsePull: CGFloat = 76
+
+    struct ResizePreview: Equatable {
+        let width: CGFloat
+        let atMinimum: Bool
+        let willCollapse: Bool
+        let collapseProgress: CGFloat
+
+        static func bounded(_ width: CGFloat) -> Self {
+            Self(width: width, atMinimum: false, willCollapse: false, collapseProgress: 0)
+        }
+    }
+
+    // Raw, undamped travel. The grip needs the full overshoot even when
+    // the finger travels beyond the left edge of the pane.
     func previewWidth(translation: CGFloat, canRead: Bool) -> CGFloat {
         min(range.upperBound, max(canRead ? 0 : range.lowerBound, listWidth + translation))
+    }
+
+    func resizePreview(translation: CGFloat, canRead: Bool) -> ResizePreview {
+        let proposed = listWidth + translation
+        let minimum = range.lowerBound
+        guard canRead, proposed < minimum else {
+            return ResizePreview(width: previewWidth(translation: translation, canRead: canRead),
+                                 atMinimum: canRead && proposed <= minimum, willCollapse: false, collapseProgress: 0)
+        }
+        let overshoot = minimum - proposed
+        let armed = overshoot >= Self.collapsePull
+        let damped = armed ? 42 + (overshoot - Self.collapsePull) * 0.55 : 42 * (1 - exp(-overshoot / 52))
+        return ResizePreview(width: max(0, minimum - damped), atMinimum: true, willCollapse: armed,
+                             collapseProgress: min(1, overshoot / Self.collapsePull))
     }
 
     // At 320 pt the two buttons leave 176 pt for the three mode segments.
@@ -180,6 +215,7 @@ struct DuoPadLayout {
     let bottom: CGFloat
     let width: CGFloat
     let list: CGFloat
+    let sidebar: CGFloat
 
     init?(fold: CGRect?, size: CGSize, fraction: Double) {
         guard let fold, size.width >= 520, fold.minY >= 160, size.height - fold.maxY >= 180 else { return nil }
@@ -187,6 +223,7 @@ struct DuoPadLayout {
         bottom = size.height - fold.maxY
         width = size.width
         list = Self.clamp(size.width * fraction, width: size.width)
+        sidebar = min(276, max(236, size.width * 0.44))
     }
 
     func resized(_ distance: CGFloat) -> CGFloat {
@@ -196,6 +233,49 @@ struct DuoPadLayout {
     private static func clamp(_ value: CGFloat, width: CGFloat) -> CGFloat {
         // Keep room for five touch targets in the browser and a readable title.
         min(width - 270, max(230, value))
+    }
+}
+
+/// The middle pane fills the space between two fixed-width neighbors.
+/// Both boundaries move with the same progress, including on snap-back.
+struct DuoPadBottomLayout {
+    let sidebarX, sidebarWidth: CGFloat
+    let middleX, middleWidth: CGFloat
+    let trackpadX, trackpadWidth: CGFloat
+
+    init(pad: DuoPadLayout, progress: CGFloat) {
+        let p = min(1, max(0, progress))
+        sidebarWidth = pad.sidebar
+        sidebarX = (p - 1) * sidebarWidth
+        middleX = p * sidebarWidth
+        trackpadWidth = pad.width - pad.list
+        trackpadX = pad.list + trackpadWidth * p
+        middleWidth = trackpadX - middleX
+    }
+}
+
+struct DuoPadLayer: ViewModifier {
+    enum Pane { case sidebar, middle, trackpad, divider }
+
+    let pane: Pane
+    let pad: DuoPadLayout
+    let track: PaneTrack
+
+    func body(content: Content) -> some View {
+        let layout = DuoPadBottomLayout(pad: pad, progress: track.side)
+        let (x, width): (CGFloat, CGFloat) = switch pane {
+        case .sidebar: (layout.sidebarX, layout.sidebarWidth)
+        case .middle: (layout.middleX, layout.middleWidth)
+        case .trackpad: (layout.trackpadX, layout.trackpadWidth)
+        case .divider: (0, pad.width)
+        }
+        content
+            .frame(width: width, height: pad.bottom)
+            .clipped()
+            .opacity(pane == .divider ? max(0, 1 - track.side * 4) : 1)
+            .offset(x: x)
+            .frame(width: pad.width, alignment: .leading)
+            .frame(maxHeight: .infinity, alignment: .bottom)
     }
 }
 
@@ -347,10 +427,10 @@ struct DuoDivider: View {
                       gap: sidebar ? 0 : columns.gap,
                       label: sidebar ? "Sidebar width" : "Article list width",
                       identifier: sidebar ? "Duo.sidebarDivider" : "Duo.divider",
-                      collapseBelow: sidebar ? 0 : columns.range.lowerBound,
-                      width: { delta in
-            if sidebar { return columns.clampedSidebarWidth(track.sidebar + delta) }
-            return columns.previewWidth(translation: delta, canRead: track.canRead)
+                      collapseBelow: sidebar || !track.canRead ? 0 : columns.range.lowerBound,
+                      resize: { delta in
+            if sidebar { return .bounded(columns.clampedSidebarWidth(track.sidebar + delta)) }
+            return columns.resizePreview(translation: delta, canRead: track.canRead)
         }, commit: commit)
         .opacity(max(0, 1 - travel / 32))
         .allowsHitTesting(active)
@@ -364,20 +444,47 @@ struct DuoResizeGrip: View {
     let label: LocalizedStringKey
     let identifier: String
     var collapseBelow: CGFloat = 0
-    let width: (CGFloat) -> CGFloat
+    let resize: (CGFloat) -> ReaderColumns.ResizePreview
     let commit: (CGFloat) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Preview {
         let images: (UIImage, UIImage)?
-        var width: CGFloat
+        var result: ReaderColumns.ResizePreview
+        var hitMinimum = false
     }
     @State private var source = DuoCapture.Source()
     @GestureState private var preview: Preview?
 
+    private func finish(_ translation: CGFloat) {
+        let result = resize(translation)
+        commit(result.willCollapse ? 0 : max(collapseBelow, result.width))
+    }
+
+    private func cue(armed: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: armed ? "arrow.up.left.and.arrow.down.right" : "arrow.left.to.line")
+                .foregroundStyle(armed ? Theme.accent : Theme.text2)
+            Text(armed ? "Release for Full Screen" : "Drag further for Full Screen")
+                .foregroundStyle(armed ? Theme.text1 : Theme.text2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .font(.subheadline.weight(armed ? .semibold : .medium))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        // The preview behind the glass can use the opposite reader scheme.
+        .background(Theme.card.opacity(0.84), in: Capsule())
+        .paneGlass()
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("Duo.collapseCue")
+        .allowsHitTesting(false)
+    }
+
     var body: some View {
-        let current = preview?.width ?? leadingWidth
-        let fullScreen = current < collapseBelow
+        let current = preview?.result.width ?? leadingWidth
+        let atMinimum = collapseBelow > 0 && preview?.result.atMinimum == true
+        let armed = preview?.result.willCollapse == true
         GeometryReader { geo in
             if let preview {
                 HStack(spacing: gap) {
@@ -391,31 +498,52 @@ struct DuoResizeGrip: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .background(Theme.line)
+                .overlay(alignment: .leading) {
+                    if armed { Color.black.opacity(0.28).frame(width: current) }
+                }
                 .transition(.asymmetric(insertion: .identity,
                     removal: .opacity.animation(reduceMotion ? nil : .easeOut(duration: 0.14))))
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             }
+            if atMinimum {
+                cue(armed: armed)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .padding(.leading, current + 40)
+                    .padding(.trailing, 16)
+            }
             ZStack {
                 Rectangle().fill(Theme.line).frame(width: max(1, gap))
-                Capsule().fill(fullScreen ? Theme.accent : Theme.text3).frame(width: 4, height: 40)
+                Capsule().fill(armed ? Theme.accent : (atMinimum ? Theme.text2 : Theme.text3))
+                    .frame(width: armed ? 6 : 4, height: armed ? 54 : 40)
             }
             .frame(width: 26, height: geo.size.height)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .updating($preview) { value, state, _ in
-                    let next = width(value.translation.width)
+                    let next = resize(value.translation.width)
+                    let wasArmed = state?.result.willCollapse ?? false
                     if state == nil {
-                        state = Preview(images: source.snapshot(leadingWidth: leadingWidth, gap: gap), width: next)
-                    } else { state?.width = next }
+                        state = Preview(images: source.snapshot(leadingWidth: leadingWidth, gap: gap), result: next)
+                    } else { state?.result = next }
+                    if next.collapseProgress > 0, state?.hitMinimum == false {
+                        state?.hitMinimum = true
+                        Haptics.light()
+                    }
+                    if next.willCollapse != wasArmed {
+                        if next.willCollapse { Haptics.medium() } else { Haptics.light() }
+                    }
                 }
-                .onEnded { commit(width($0.translation.width)) })
+                .onEnded { finish($0.translation.width) })
             .accessibilityElement()
             .accessibilityLabel(label)
             .accessibilityIdentifier(identifier)
             .accessibilityValue("\(Int(current))")
             .accessibilityAdjustableAction { direction in
-                commit(width(direction == .increment ? 24 : -24))
+                finish(direction == .increment ? 24 : -24)
+            }
+            .accessibilityActions {
+                if collapseBelow > 0 { Button("Full Screen") { commit(0) } }
             }
             .position(x: current + gap / 2, y: geo.size.height / 2)
         }

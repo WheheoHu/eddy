@@ -117,14 +117,14 @@ enum LibraryFilter: Hashable, RawRepresentable {
     }
 
     /// The name over the shelf.
-    var title: Text {
+    var title: String {
         switch self {
-        case .all: Text("Library")
-        case .continueReading: Text("Continue Reading")
-        case .saved: Text("Saved")
-        case let .kind(kind): Text(kind.title)
-        case .subscriptions: Text("All Subscriptions")
-        case let .category(name): Text(verbatim: name)
+        case .all: String(localized: "Library")
+        case .continueReading: String(localized: "Continue Reading")
+        case .saved: String(localized: "Saved")
+        case let .kind(kind): kind.pluralName
+        case .subscriptions: String(localized: "All Subscriptions")
+        case let .category(name): name
         }
     }
 
@@ -168,6 +168,8 @@ struct LibraryView: View {
     @State private var tableSelection: Set<Book.ID> = []
     @State private var query = ""
     @State private var open: Book?
+    /// Freeze the order at open so reading progress cannot reshuffle the sequence.
+    @State private var shelfEntryIDs: [String] = []
     /// The open book was being read in another mode before this one.
     @State private var openedBySwitch = false
     /// Scrolled back into view when the shelf returns.
@@ -183,8 +185,13 @@ struct LibraryView: View {
     var body: some View {
         Group {
             if let open {
-                LibraryReader(book: open, mode: $mode, dock: dock, startsInContents: openedBySwitch, close: close)
-                    .id(open.id)
+                LibraryReader(
+                    book: open, mode: $mode, dock: dock, startsInContents: openedBySwitch,
+                    shelfEntryIDs: shelfEntryIDs,
+                    shelfTitle: filter == .kind(.webPage) ? String(localized: "Saved Web") : filter.title,
+                    onEntryChange: { lastOpened = "entry:\($0)" }, close: close
+                )
+                .id(open.id)
             } else {
                 shelf
             }
@@ -206,7 +213,6 @@ struct LibraryView: View {
             if let book = allBooks.first(where: { $0.entry?.id == revealed }) { show(book) }
         }
         .onChange(of: model.revision) {
-            if let entry = open?.entry, model.entry(entry.id) == nil { open = nil }
             // A subscription unsubscribed from while it was open.
             if case let .feed(sourceID) = open?.kind, !model.feeds.contains(where: { $0.id == sourceID }) { open = nil }
         }
@@ -271,7 +277,7 @@ struct LibraryView: View {
                     )
                     .padding(.leading, 4)
                 }
-                ColumnTitle(title: filter.title, note: Text("^[\(books.count) Item](inflect: true)"))
+                ColumnTitle(title: Text(filter.title), note: Text("^[\(books.count) Item](inflect: true)"))
                 if layout == .list {
                     table(books)
                 } else {
@@ -371,9 +377,8 @@ struct LibraryView: View {
         return .handled
     }
 
-    private func table(_ books: [Book]) -> some View {
-        let rows = books.sorted(using: tableSort)
-        return ScrollViewReader { proxy in
+    private func table(_ rows: [Book]) -> some View {
+        ScrollViewReader { proxy in
             Table(rows, selection: $tableSelection, sortOrder: $tableSort, columnCustomization: $columns) {
                 TableColumn("Title", value: \.title) { book in
                     Label { Text(book.title).lineLimit(1).foregroundStyle(book.readingState == .read ? Theme.text2 : Theme.text1) } icon: {
@@ -493,6 +498,14 @@ struct LibraryView: View {
     /// here; not when it is only this mode catching up with what was being
     /// read there.
     private func show(_ book: Book, mirrored: Bool = true) {
+        if book.entry?.isSeries == false {
+            shelfEntryIDs = shelfBooks.compactMap { sibling in
+                guard let entry = sibling.entry, !entry.isSeries else { return nil }
+                return entry.id
+            }
+        } else {
+            shelfEntryIDs = []
+        }
         lastOpened = book.id
         openedBySwitch = !mirrored
         open = book
@@ -570,7 +583,7 @@ struct LibraryView: View {
         if dock.over, sidebarShows {
             withAnimation(.easeOut(duration: 0.24)) { model.sidebarPulled = false }
         }
-        let books = layout == .list ? shelfBooks.sorted(using: tableSort) : shelfBooks
+        let books = shelfBooks
         let pick = books.first { $0.id == lastOpened }?.id ?? books.first?.id
         selectedBook = pick
         tableSelection = pick.map { [$0] } ?? []
@@ -652,7 +665,7 @@ struct LibraryView: View {
         case .unread: books.sort { ($0.unread, $0.updated) > ($1.unread, $1.updated) }
         case .progress: books.sort { ($0.progress, $0.lastRead) > ($1.progress, $1.lastRead) }
         }
-        return books
+        return layout == .list ? books.sorted(using: tableSort) : books
     }
 }
 
