@@ -19,9 +19,7 @@ enum MobileAction: String, Identifiable {
 
 struct MobileActionSheet: View {
     let action: MobileAction
-    let engine: EddyEngine
-    let status: StatusView?
-    let changed: () -> Void
+    @Environment(MobileModel.self) private var store
     let saved: (String) -> Void
     let subscribed: (String) -> Void
 
@@ -29,29 +27,27 @@ struct MobileActionSheet: View {
     @State private var submitted: VideoJobView?
     @State private var addingVideo = false
     @State private var settings = false
-    @State private var updatedStatus: StatusView?
 
     var body: some View {
-        let current = updatedStatus ?? status
         Group {
             if action == .settings {
-                MobileAccounts(engine: engine, status: current, changed: changed)
+                MobileAccounts()
             } else if !addingVideo && (action == .jobs || submitted != nil) {
-                MobileVideoJobs(engine: engine, status: current, submitted: submitted,
+                MobileVideoJobs(submitted: submitted,
                                 newVideo: { addingVideo = true }, settings: { settings = true }) { item in
                     dismiss()
-                    changed()
+                    store.changed()
                     saved(item)
                 }
             } else {
-                MobileAddForm(action: addingVideo ? .video : action, engine: engine, status: current,
+                MobileAddForm(action: addingVideo ? .video : action,
                               settings: { settings = true }, saved: { id in
                     dismiss()
-                    changed()
+                    store.changed()
                     saved(id)
                 }, subscribed: { id in
                     dismiss()
-                    changed()
+                    store.changed()
                     subscribed(id)
                 }, queued: { job in
                     submitted = job
@@ -60,10 +56,7 @@ struct MobileActionSheet: View {
             }
         }
         .sheet(isPresented: $settings) {
-            MobileAccounts(engine: engine, status: current) {
-                updatedStatus = try? engine.status()
-                changed()
-            }
+            MobileAccounts()
         }
     }
 }
@@ -100,10 +93,23 @@ final class MobileSheetRequest {
     }
 }
 
+struct MobileRequestFeedback: View {
+    let request: MobileSheetRequest
+
+    var body: some View {
+        if let working = request.working {
+            HStack { ProgressView(); Text(working).font(.callout) }
+        } else if let problem = request.problem {
+            Text(problem).font(.callout).foregroundStyle(Theme.danger)
+        } else if let notice = request.notice {
+            Text(notice).font(.callout).foregroundStyle(Theme.text2)
+        }
+    }
+}
+
 struct MobileActionPage<Fields: View, Controls: View>: View {
     let title: String
     let request: MobileSheetRequest
-    var pushed = false
     @ViewBuilder let fields: () -> Fields
     @ViewBuilder let controls: () -> Controls
     @Environment(\.dismiss) private var dismiss
@@ -111,7 +117,7 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if !pushed { Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader) }
+                Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 fields()
             }
             .frame(maxWidth: 520, alignment: .leading)
@@ -120,15 +126,9 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
-                if let working = request.working {
-                    HStack { ProgressView(); Text(working).font(.callout) }
-                } else if let problem = request.problem {
-                    Text(problem).font(.callout).foregroundStyle(Theme.danger)
-                } else if let notice = request.notice {
-                    Text(notice).font(.callout).foregroundStyle(Theme.text2)
-                }
+                MobileRequestFeedback(request: request)
                 HStack {
-                    if !pushed { Button("Close") { dismiss() }.paneAction() }
+                    Button("Close") { dismiss() }.paneAction()
                     Spacer()
                     controls()
                 }
@@ -142,7 +142,6 @@ struct MobileActionPage<Fields: View, Controls: View>: View {
         .background(Theme.page)
         .disabled(request.working != nil)
         .interactiveDismissDisabled(request.working != nil)
-        .navigationBarBackButtonHidden(pushed && request.working != nil)
         .presentationDragIndicator(.visible)
     }
 }

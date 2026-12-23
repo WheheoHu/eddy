@@ -162,8 +162,10 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
         let settings = try? engine.aiSettings()
         needsSetup = nil
         message = nil
-        if engine.hasAiRoleKey(role: role),
-           role == .translation ? settings?.translationProvider != nil : settings?.summaryProvider != nil { return true }
+        let available = role == .translation
+            ? settings?.localTranslationEnabled == true && settings?.translationProvider != nil
+            : settings?.localSummaryEnabled == true && settings?.summaryProvider != nil
+        if available && engine.hasAiRoleKey(role: role) { return true }
         message = "Set up Local for live pages, or save the URL and use Server on the synced library copy."
         needsSetup = MobileAIPage(id: role)
         return false

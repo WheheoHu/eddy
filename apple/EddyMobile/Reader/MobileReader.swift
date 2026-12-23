@@ -339,6 +339,17 @@ private struct OpenReader: View {
             if input.visible && !session.switching && session.atTextEnd { session.reportInitialViewport() }
         }
         .task(id: reload) { if reload > 0 { await session.open() } }
+        .onChange(of: store.erased) {
+            guard store.erased else { return }
+            page = nil
+            browserSheet = nil
+            imageGallery = nil
+            playableMedia = nil
+            sheet = nil
+            setup = nil
+            summarySettings = false
+            session.close(erased: true)
+        }
         .onDisappear { session.close(erased: store.erased) }
         .onChange(of: phase) { _, phase in
             if phase != .active {
@@ -413,7 +424,8 @@ private struct OpenReader: View {
                             onReload: { Task { await session.reloadMedia(force: true) } },
                             onTapChrome: toggleControls, onOpenImage: { imageGallery = $0 })
         } else if let doc = session.document, !doc.blocks.isEmpty {
-            let edge = max(20, (width - 680) / 2)
+            let compactLayout = width < 640 || trackpad
+            let edge = typographyPreferences.style.margin.horizontalInset(containerWidth: width, compactLayout: compactLayout)
             let clearance: CGFloat = next == nil && !trackpad ? 48 : 0
             let style = MobileTextStyle(typography: typographyPreferences.style, language: session.language,
                                         translationRevision: session.translationRevision, palette: palette, thread: session.thread,
@@ -824,7 +836,7 @@ private struct OpenReader: View {
             if session.needsConfirmation {
                 Button("Continue with New Model") { session.confirmContinuation() }
             }
-            if session.paired {
+            if session.paired && session.localTranslationAvailable {
                 Button("Use Local") { session.choose(session.preferred, server: false) }
                 Button("Use Server") { session.choose(session.preferred, server: true) }
             }
@@ -894,7 +906,7 @@ private struct OpenReader: View {
                             ForEach(summary.points.indices, id: \.self) { index in Text("•  " + summary.points[index]) }
                         }
                         if let failure = session.summaryFailure {
-                            if session.paired {
+                            if session.paired && session.localSummaryAvailable {
                                 Button("Try Local") { session.summarize(force: true, server: false) }
                                 Button("Try Server") { session.summarize(force: true, server: true) }
                             }

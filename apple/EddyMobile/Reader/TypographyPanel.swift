@@ -1,3 +1,4 @@
+import EddyKit
 import SwiftUI
 import UIKit
 
@@ -13,11 +14,13 @@ struct ReaderTypographyPreferences: DynamicProperty {
     @AppStorage("reader.paragraphSpacing") private var paragraphSpacing = 0.8
     @AppStorage("reader.cjkLatinSpacing") private var mixedSpacing = true
 
+    @AppStorage(ReaderPageMargin.storageKey) private var pageMargin = ReaderPageMargin.defaultPreset
+
     var style: ReaderTypography {
         let chinese = chineseFont.flatMap(ReaderChineseFont.init(rawValue:)) ?? (usedWenKai ? .wenKai : .system)
         return ReaderTypography(size: fontSize, lineHeight: lineHeight, serif: serif, chinese: chinese,
                                 weight: weight, tracking: tracking, paragraphSpacing: paragraphSpacing,
-                                mixedSpacing: mixedSpacing)
+                                mixedSpacing: mixedSpacing, margin: pageMargin)
     }
 
     func apply(_ style: ReaderTypography) {
@@ -29,6 +32,7 @@ struct ReaderTypographyPreferences: DynamicProperty {
         tracking = style.tracking
         paragraphSpacing = style.paragraphSpacing
         mixedSpacing = style.mixedSpacing
+        pageMargin = style.margin
     }
 }
 
@@ -67,12 +71,13 @@ struct TypographyPanel: View {
                            height: wide ? nil : min(geo.size.height * 0.35, geo.size.width > 480 ? 146 : 176))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                     .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.outline))
+                    .padding(.horizontal, 20)
                 controls
             }
         }
         .padding(.top, 8)
-        .padding(.horizontal, 20)
         .frame(maxWidth: 760)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         // Preview each step, but reflow long documents only when the thumb lifts.
         .onChange(of: style) { if !dragging { apply(style) } }
         .onChange(of: dragging) { if !dragging { apply(style) } }
@@ -81,86 +86,101 @@ struct TypographyPanel: View {
     }
 
     private var controls: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                VStack(spacing: 0) {
-                    LabeledContent("Latin") {
-                        Picker("Latin", selection: $style.serif) {
-                            Text("Serif").tag(true)
-                            Text("Sans Serif").tag(false)
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(minHeight: 44)
-                    Hairline()
-                    HStack(spacing: 8) {
-                        Text("Chinese").lineLimit(1).minimumScaleFactor(0.75)
-                        Spacer(minLength: 0)
-                        Menu {
-                            Picker("Chinese", selection: $style.chinese) {
-                                ForEach(ReaderChineseFont.allCases, id: \.self) { family in
-                                    Text(family.title).tag(family)
-                                }
-                            }
-                            .pickerStyle(.inline)
-                            .labelsHidden()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(style.chinese.title)
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Page Margin")
+                    HStack(spacing: 2) {
+                        ForEach(ReaderPageMargin.allCases) { margin in
+                            Button {
+                                style.margin = margin
+                            } label: {
+                                Text(margin.label)
+                                    .font(.subheadline.weight(.medium))
                                     .lineLimit(1)
-                                    .allowsTightening(true)
                                     .minimumScaleFactor(0.68)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.tint)
+                                    .padding(.horizontal, 3)
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                    .foregroundStyle(style.margin == margin ? Color.white : Theme.text1)
+                                    .background(style.margin == margin ? Theme.accent : .clear,
+                                                in: RoundedRectangle(cornerRadius: 9))
+                                    .contentShape(Rectangle())
                             }
-                            .padding(.trailing, 12)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(style.margin == margin ? .isSelected : [])
                         }
-                        .accessibilityLabel("Chinese")
-                        .accessibilityValue(style.chinese.title)
-                        .accessibilityIdentifier("Typography.chinese")
                     }
-                    .frame(minHeight: 44)
-                    Hairline()
-                    LabeledContent("Weight") {
-                        Picker("Weight", selection: $style.weight) {
-                            ForEach(ReaderWeight.allCases, id: \.self) { weight in
-                                Text(weight.rawValue).tag(weight)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(minHeight: 44)
+                    .padding(3)
+                    .background(Theme.track, in: RoundedRectangle(cornerRadius: 12))
                 }
-                .pickerStyle(.menu)
-                .padding(.horizontal, 16)
                 .padding(.vertical, 4)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
-
-                VStack(spacing: 0) {
-                    adjustment("Text size", $style.size, 13...28, step: 1, unit: "pt")
-                    adjustment("Letter spacing", $style.tracking, -0.5...3, step: 0.1, unit: "pt")
-                    adjustment("Line height", $style.lineHeight, 1.1...1.9, step: 0.02, unit: "×")
-                    adjustment("Paragraph spacing", $style.paragraphSpacing, 0...1.8, step: 0.1, unit: "em")
-                    Hairline().padding(.vertical, 8)
-                    Toggle("Space between Chinese and Latin", isOn: $style.mixedSpacing)
+            }
+            Section {
+                LabeledContent("Latin") {
+                    Picker("Latin", selection: $style.serif) {
+                        Text("Serif").tag(true)
+                        Text("Sans Serif").tag(false)
+                    }
+                    .labelsHidden()
                 }
-                .padding(16)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
-
-                HStack {
-                    Button("Reset to Defaults") { style = ReaderTypography() }
-                        .disabled(style == ReaderTypography())
-                    Spacer()
-                    Button("Font License") { license = true }
+                .frame(minHeight: 44)
+                HStack(spacing: 8) {
+                    Text("Chinese").lineLimit(1).minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                    Menu {
+                        Picker("Chinese", selection: $style.chinese) {
+                            ForEach(ReaderChineseFont.allCases, id: \.self) { family in
+                                Text(family.title).tag(family)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(style.chinese.title)
+                                .lineLimit(1)
+                                .allowsTightening(true)
+                                .minimumScaleFactor(0.68)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tint)
+                        }
+                        .padding(.trailing, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Chinese")
+                    .accessibilityValue(style.chinese.title)
+                    .accessibilityIdentifier("Typography.chinese")
                 }
-                .font(.subheadline)
+                .frame(minHeight: 44)
+                LabeledContent("Weight") {
+                    Picker("Weight", selection: $style.weight) {
+                        ForEach(ReaderWeight.allCases, id: \.self) { weight in
+                            Text(weight.rawValue).tag(weight)
+                        }
+                    }
+                    .labelsHidden()
+                }
                 .frame(minHeight: 44)
             }
-            .padding(.bottom, 22)
+            .pickerStyle(.menu)
+            Section {
+                adjustment("Text size", $style.size, 13...28, step: 1, unit: "pt")
+                adjustment("Letter spacing", $style.tracking, -0.5...3, step: 0.1, unit: "pt")
+                adjustment("Line height", $style.lineHeight, 1.1...1.9, step: 0.02, unit: "×")
+                adjustment("Paragraph spacing", $style.paragraphSpacing, 0...1.8, step: 0.1, unit: "em")
+                Toggle("Space between Chinese and Latin", isOn: $style.mixedSpacing)
+            }
+            Section {
+                Button("Reset to Defaults") { style = ReaderTypography() }
+                    .disabled(style == ReaderTypography())
+                Button("Font License") { license = true }
+            }
         }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
+        .contentMargins(.top, 0, for: .scrollContent)
     }
 
     private func adjustment(_ title: LocalizedStringKey, _ value: Binding<CGFloat>,
@@ -193,11 +213,12 @@ struct TypographySample: UIViewRepresentable {
         view.isSelectable = false
         view.contentInsetAdjustmentBehavior = .never
         view.textContainer.lineFragmentPadding = 0
-        view.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        let inset = style.margin.compactSideInset * 0.8
+        view.textContainerInset = UIEdgeInsets(top: 12, left: inset, bottom: 12, right: inset)
         let scheme = appearance.scheme ?? appScheme
         let palette = appearance.palette(for: appScheme)
         view.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light

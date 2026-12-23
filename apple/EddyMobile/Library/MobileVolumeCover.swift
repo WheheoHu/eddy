@@ -4,7 +4,6 @@ import SwiftUI
 
 struct MobileVolumeCover: View {
     @Environment(MobileModel.self) private var model
-    let engine: EddyEngine
     let images: MobileImageCache
     let volume: MobileVolume
     let selected: Bool
@@ -49,7 +48,7 @@ struct MobileVolumeCover: View {
             .clipShape(shape)
             .overlay(shape.strokeBorder(.black.opacity(0.12), lineWidth: 0.5))
             .overlay(shape.inset(by: -3).stroke(selected ? Theme.accent : Color.clear, lineWidth: 2))
-            .task(id: "\(ObjectIdentifier(engine)):\(volume.id):\(volume.updated):\(volume.entry?.cover ?? "")") {
+            .task(id: "\(ObjectIdentifier(model)):\(volume.id):\(volume.updated):\(volume.entry?.cover ?? "")") {
                 artwork = nil
                 let result = await loadArtwork()
                 if !Task.isCancelled { artwork = result }
@@ -129,6 +128,7 @@ struct MobileVolumeCover: View {
     }
 
     private func loadArtwork() async -> Artwork? {
+        guard let engine = model.engine, !Task.isCancelled else { return nil }
         if let source = volume.source {
             // Gallery thumbnails are already extracted from the feed. Never
             // open an article just to find an illustration for a periodical.

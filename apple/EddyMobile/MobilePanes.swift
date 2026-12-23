@@ -35,6 +35,7 @@ struct MobilePanes: View {
     }
 
     @Environment(MobileModel.self) private var store
+    @Environment(MobileLibrary.self) private var library
     @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
     @AppStorage("reader.appearance") private var readerAppearance = ReaderAppearance.auto
     @Environment(\.colorScheme) private var inheritedScheme
@@ -190,18 +191,19 @@ struct MobilePanes: View {
         .onChange(of: phase) { cancelMarkAll() }
         .onChange(of: action) { cancelMarkAll() }
         .onChange(of: browsing.feeds) { readHere.removeAll() }
+        .onChange(of: store.erased) { if store.erased { releaseLibrary() } }
         .onDisappear {
-            if store.erased { galleryBrowser.releaseLibrary() }
+            if store.erased { releaseLibrary() }
         }
         .onChange(of: store.revision) {
             browsing.validateGallery(feeds: store.feeds, folders: store.galleryFolders)
         }
         .task(id: store.revision) {
-            guard let id = selectedItemID else { return }
+            guard !store.erased, let id = selectedItemID else { return }
             let current = await Task.detached(priority: .userInitiated) { [engine = store.engine] in
                 try? engine?.item(id: id)
             }.value
-            if !Task.isCancelled, let current, id == selectedItemID, current != reading?.item {
+            if !store.erased, !Task.isCancelled, let current, id == selectedItemID, current != reading?.item {
                 reading?.item = current
             }
         }
@@ -221,9 +223,8 @@ struct MobilePanes: View {
             GalleryViewer(listing: session.listing, position: session.position)
         }
         .sheet(item: $action) { selected in
-            if let engine = store.engine {
-                MobileActionSheet(action: selected, engine: engine, status: store.status,
-                                  changed: store.changed, saved: openSaved, subscribed: { id in
+            if !store.erased {
+                MobileActionSheet(action: selected, saved: openSaved, subscribed: { id in
                     Task {
                         await store.reload()
                         if surfaceMode == .gallery && !store.feeds.contains(where: { $0.id == id && store.included($0) }) {
@@ -266,6 +267,17 @@ struct MobilePanes: View {
                 }
             }
         }
+    }
+
+    private func releaseLibrary() {
+        action = nil
+        browser = nil
+        translationRules = nil
+        showImport = false
+        reading = nil
+        opening?.cancel()
+        opening = nil
+        galleryBrowser.releaseLibrary()
     }
 
     private enum WidthTier { case compact, medium, wide, duo }
@@ -811,15 +823,9 @@ struct MobilePanes: View {
                         action = .jobs
                     }
                 }
-                Button {
-                    action = .settings
-                } label: {
-                    Label(connectionTitle, systemImage: store.refreshing ? "arrow.triangle.2.circlepath" : "person.crop.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 16)
+                profileSwitcher
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 16)
             }
             .padding(10)
             // Animate the resolved preference so the arrow, sources and rows
@@ -831,6 +837,47 @@ struct MobilePanes: View {
         .background(Theme.side)
     }
 
+    private var profileSwitcher: some View {
+        Menu {
+            ForEach(library.profiles) { profile in
+                Button {
+                    Task {
+                        do { try await library.switchProfile(to: profile.id) }
+                        catch { store.message = "Couldn’t switch libraries." }
+                    }
+                } label: {
+                    if profile.id == library.activeProfile.id {
+                        Label(profile.displayName, systemImage: "checkmark")
+                    } else { Text(profile.displayName) }
+                }
+            }
+            Divider()
+            if !library.profileStore.isSingleDirectoryOverride {
+                Button("Add Server / Library…", systemImage: "plus") {
+                    Task {
+                        do { try await library.addProfileAndSwitch() }
+                        catch { store.message = "Couldn’t add a library." }
+                    }
+                }
+            }
+            Button("Settings…", systemImage: "gearshape") { action = .settings }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: store.refreshing ? "arrow.triangle.2.circlepath" : "person.crop.circle")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(library.activeProfile.displayName).font(.subheadline.weight(.semibold))
+                    Text(connectionTitle).font(.caption).foregroundStyle(Theme.text2)
+                }.lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").font(.footnote)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Switch Library")
+        .accessibilityValue(library.activeProfile.displayName + ", " + connectionTitle)
+    }
+
     private var connectionTitle: String {
         if store.refreshing { return "Refreshing…" }
         guard let status = store.status else { return "Settings" }
@@ -839,7 +886,7 @@ struct MobilePanes: View {
         case .standalone: return "FreshRSS"
         case .server:
             let state = MobileServerState(status)
-            return state.connected ? "Eddy Server" : state.title
+            return state.title
         }
     }
 
@@ -918,8 +965,8 @@ struct MobilePanes: View {
                                                      unreadOnly: browsing.galleryUnread, changed: store.changed)
                 MobileGallery(browser: galleryBrowser, session: session, rowHeight: galleryHeight, revision: store.revision)
                     .id(session.id)
-            } else if surfaceMode == .library || scope.isCollection || scope == .reading, let engine = store.engine {
-                MobileShelf(engine: engine, volumes: store.shelf(browsing, keep: readHere),
+            } else if surfaceMode == .library || scope.isCollection || scope == .reading {
+                MobileShelf(volumes: store.shelf(browsing, keep: readHere),
                             covers: surfaceMode == .library && browsing.layout == .covers,
                             selectedID: reading?.volumeID ?? reading?.item.sourceId, open: openVolume,
                             translationRules: showTranslationRules)
@@ -1312,6 +1359,7 @@ struct MobilePanes: View {
     }
 
     private func read(_ next: MobileReading) {
+        guard !store.erased else { return }
         cancelMarkAll()
         if !searching && scope == .reading {
             readHere.insert(next.volumeID ?? next.item.sourceId ?? next.item.id)

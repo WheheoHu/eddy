@@ -24,7 +24,17 @@ final class MobileModel {
     @ObservationIgnored private(set) var engine: EddyEngine?
     @ObservationIgnored private(set) weak var retiredEngine: EddyEngine?
     let feedIcons: MobileFeedIcons
-    private(set) var status: StatusView?
+    let profileID: String
+    @ObservationIgnored private weak var library: MobileLibrary?
+    private(set) var server: ServerStatusView? {
+        didSet { syncMetadata() }
+    }
+    private(set) var status: StatusView? {
+        didSet {
+            if status?.mode != .server { server = nil }
+            else { syncMetadata() }
+        }
+    }
     private(set) var erased = false
     private(set) var feeds: [SourceView] = []
     private(set) var folders: [String] = []
@@ -93,7 +103,13 @@ final class MobileModel {
     @ObservationIgnored private var active = false
     @ObservationIgnored private var live = false
 
-    init(engine: EddyEngine) {
+    @ObservationIgnored private var metadataRequest: Task<Void, Never>?
+    @ObservationIgnored private var autoRefresh: Task<Void, Never>?
+    @ObservationIgnored private var liveStart: Task<Void, Never>?
+
+    init(engine: EddyEngine, profileID: String = EddyProfile.defaultID, library: MobileLibrary? = nil) {
+        self.profileID = profileID
+        self.library = library
         self.engine = engine
         feedIcons = MobileFeedIcons(engine: engine)
         engine.setSyncListener(listener: MobileSync { [weak self] in
@@ -121,6 +137,20 @@ final class MobileModel {
         changed()
     }
 
+    private func syncMetadata() {
+        // StatusView has no URL. Keep the last known host when offline.
+        guard !erased, let status, status.mode != .server || server != nil else { return }
+        library?.syncMetadata(for: profileID, serverURL: server?.url)
+    }
+
+    func checkServer() async throws {
+        guard let engine else { throw CancellationError() }
+        defer { refreshStatus() }
+        let result = try await engine.serverStatus()
+        guard !erased, status?.mode == .server else { return }
+        server = result
+    }
+
     func disconnect() async throws {
         guard let engine else { throw CancellationError() }
         defer { refreshStatus() }
@@ -130,7 +160,9 @@ final class MobileModel {
     func pair(url: String, code: String, device: String) async throws -> ServerStatusView {
         guard let engine else { throw CancellationError() }
         defer { refreshStatus() }
-        return try await engine.connectServer(url: url, pairingCode: code, deviceName: device)
+        let result = try await engine.connectServer(url: url, pairingCode: code, deviceName: device)
+        server = result
+        return result
     }
 
     func signOut(discardUnsent: Bool) async throws -> SignOutView {
@@ -140,23 +172,41 @@ final class MobileModel {
             refreshStatus()
             return result
         }
-        // The marker is durable. Stop scheduling work against this library.
+        _ = retireForSwitch()
+        return result
+    }
+
+    func retireForSwitch() -> EddyEngine? {
+        guard let engine else { return nil }
         erased = true
         active = false
         ticket += 1
         pending?.cancel()
         pending = nil
+        metadataRequest?.cancel()
+        metadataRequest = nil
+        autoRefresh?.cancel()
+        autoRefresh = nil
+        liveStart?.cancel()
+        liveStart = nil
+        live = false
+        feedIcons.cancelAll()
+        engine.stopLiveSync()
         engine.setSyncListener(listener: nil)
         retiredEngine = engine
         self.engine = nil
-        return result
+        return engine
     }
 
     private func refreshIfStale() {
         guard active, let status, status.mode != .unconfigured else { return }
         let cutoff = Date.now.addingTimeInterval(-600).timeIntervalSince1970 * 1000
         if Double(status.lastRefresh ?? 0) < cutoff {
-            Task { await refresh(quiet: true) }
+            guard autoRefresh == nil else { return }
+            autoRefresh = Task {
+                defer { autoRefresh = nil }
+                await refresh(quiet: true)
+            }
         }
     }
 
@@ -189,8 +239,8 @@ final class MobileModel {
         guard next != live else { return }
         live = next
         if next {
-            Task {
-                guard live, !erased else { return }
+            liveStart = Task { [weak engine] in
+                guard let engine, live, !erased else { return }
                 await engine.startLiveSync()
                 if !live { engine.stopLiveSync() }
             }
@@ -310,7 +360,12 @@ final class MobileModel {
             // the in-flight first page or repeat it when the badges land.
             if !initial { articleRevision += 1 }
             updateLiveSync()
-            if first { refreshIfStale() }
+            if first {
+                refreshIfStale()
+                if snapshot.status.mode == .server, let library, library.activeProfile.serverHost == nil {
+                    metadataRequest = Task { try? await checkServer() }
+                }
+            }
         } catch {
             guard request == ticket else { return }
             libraryFailed = true
