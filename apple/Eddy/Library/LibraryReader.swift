@@ -12,13 +12,18 @@ struct LibraryReader: View {
     /// The book is open because another mode was reading it, not because
     /// it was just picked: the keys start in the contents column.
     var startsInContents = false
+    var shelfEntryIDs: [String] = []
+    var shelfTitle: String? = nil
+    var onEntryChange: ((String) -> Void)? = nil
     let close: () -> Void
 
     @AppStorage("library.contents") private var showContents = true
     @State private var currentID: String?
+    /// Resolve the shelf once, outside the reader's layout and gesture paths.
+    @State private var shelfItems: [ItemView] = []
     @State private var scrollTarget: ScrollTarget?
     @State private var pageTarget: PageTarget?
-    /// Back and forward through a subscription's articles; one per book.
+    /// Back and forward through this subscription or shelf.
     @State private var history = ReadingHistory()
     /// The side the text of the item being opened comes in from.
     @State private var arrival: Arrival?
@@ -28,9 +33,14 @@ struct LibraryReader: View {
     /// Keyboard focus is in the text; opening a book is going to read it.
     @State private var readerFocused = true
 
-    /// The entry as it is now, with current progress.
+    /// A chapter stays in its book. A standalone item is its own entry.
+    private var entryID: String? {
+        guard let initial = book.entry else { return nil }
+        return initial.isSeries ? initial.id : currentID ?? initial.id
+    }
+
     private var entry: CollectionEntryView? {
-        book.entry.map { model.entry($0.id) ?? $0 }
+        entryID.flatMap { model.entry($0) } ?? book.entry
     }
 
     private var entries: [ItemView] {
@@ -44,7 +54,7 @@ struct LibraryReader: View {
             }
             return page
         case let .entry(entry):
-            return entry.seriesId.map { model.chapters($0) } ?? model.item(entry.id).map { [$0] } ?? []
+            return entry.seriesId.map { model.chapters($0) } ?? shelfItems
         }
     }
 
@@ -61,7 +71,7 @@ struct LibraryReader: View {
             reader
         }
         .onAppear {
-            chooseStart()
+            if currentID == nil { chooseStart() }
             model.currentList = articleList
             if startsInContents, contentsShown.wrappedValue {
                 readerFocused = false
@@ -72,7 +82,16 @@ struct LibraryReader: View {
         .onDisappear { model.currentList = nil }
         .onChange(of: currentID) { _, new in
             history.opened(new)
+            if let new, book.entry?.isSeries == false { onEntryChange?(new) }
             if new != landAtEnd { landAtEnd = nil }
+        }
+        .onChange(of: model.revision) {
+            // A sync can remove either the active entry or a shelf neighbor.
+            if let entryID, model.entry(entryID) == nil { close(); return }
+            if shelfItems.count > 1 {
+                let available = Set(model.collection.map(\.id))
+                shelfItems.removeAll { !available.contains($0.id) }
+            }
         }
         .onChange(of: focus) { _, new in if new != nil { readerFocused = false } }
         // An item of this book picked elsewhere (the command palette).
@@ -168,7 +187,8 @@ struct LibraryReader: View {
                     .readerSlot(id)
                 if entries.count > 1 {
                     Hairline()
-                    SequenceBar(title: book.title, items: entries, current: id) { select($0) }
+                    let title = book.entry?.isSeries == false ? shelfTitle ?? book.title : book.title
+                    SequenceBar(title: title, items: entries, current: id) { select($0) }
                 }
             }
             .background(Theme.page)
@@ -183,6 +203,15 @@ struct LibraryReader: View {
     // MARK: Navigation
 
     private func chooseStart() {
+        if let initial = book.entry, !initial.isSeries {
+            // A palette or mode switch can open an item outside the current filter.
+            var ids = shelfEntryIDs.count > 1 ? shelfEntryIDs : [initial.id]
+            if !ids.contains(initial.id) { ids.insert(initial.id, at: 0) }
+            shelfItems = ids.compactMap { model.item($0) }
+            currentID = initial.id
+            model.currentItemID = initial.id
+            return
+        }
         let items = entries
         if let current = model.currentItemID, items.contains(where: { $0.id == current }) {
             currentID = current
@@ -215,15 +244,13 @@ struct LibraryReader: View {
         }
     }
 
-    /// A series' chapters or a subscription's articles; nothing to move to
-    /// in a page or PDF saved on its own.
+    /// Series keep chapter navigation. Standalone items follow the shelf.
     private func neighbors(of id: String) -> Neighbors? {
-        switch book.kind {
-        case .feed:
-            .articles({ entries }, current: id, history: history, item: { model.item($0) }, open: travel)
-        case let .entry(entry):
-            entry.isSeries ? .chapters({ entries }, current: id, open: travel) : nil
+        if let initial = book.entry {
+            if initial.isSeries { return .chapters({ entries }, current: id, open: travel) }
+            guard entries.count > 1 else { return nil }
         }
+        return .articles({ entries }, current: id, history: history, item: { model.item($0) }, open: travel)
     }
 
     /// Opens a neighbor; its text comes in from the side it lies on.

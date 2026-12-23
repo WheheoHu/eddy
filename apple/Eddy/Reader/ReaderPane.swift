@@ -28,8 +28,7 @@ struct ReaderPane: View {
     /// Shows or hides a contents panel beside the reader; the toggle leads
     /// the reader's toolbar.
     var showContents: Binding<Bool>?
-    /// The chapters or articles around this one; nil when there are none
-    /// to move to (a page or PDF saved on its own).
+    /// The chapters, articles or shelf items around this one.
     var neighbors: Neighbors?
     /// Open at the end of the text instead of the resume point: a previous
     /// chapter, reached by reading backwards.
@@ -171,6 +170,8 @@ struct ReaderPane: View {
     /// The content's own scheme; the toolbar keeps the app's.
     private var scheme: ColorScheme { appearance.scheme(in: appScheme) }
     private var palette: ReaderPalette { appearance.palette(in: appScheme) }
+    private var appPalette: ReaderPalette { ReaderAppearance.app.palette(in: appScheme) }
+    private var showsWebSurface: Bool { covered || showingWeb }
 
     private var item: ItemView? { model.item(itemID) }
     private var inGallery: Bool { item.map(model.inGallery) ?? false }
@@ -275,10 +276,12 @@ struct ReaderPane: View {
         }
     }
 
-    /// The text (or page, or media) and what shows over it, in the
-    /// content's own appearance; the strip above keeps the app's.
+    /// A link slides over the base renderer with its own appearance. Keep
+    /// the article and its panels in the reader's colors behind it.
     private var pane: some View {
-        ZStack {
+        let web = showingWeb
+        let panePalette = web ? appPalette : palette
+        return ZStack {
             VStack(spacing: 0) {
                 if showSummary {
                     SummaryPanel(
@@ -306,11 +309,11 @@ struct ReaderPane: View {
         }
         .clipped()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: palette.page))
-        .foregroundStyle(Color(nsColor: palette.ink))
-        .tint(Color(nsColor: palette.accent))
-        .environment(\.readerPalette, palette)
-        .environment(\.colorScheme, scheme)
+        .background(Color(nsColor: panePalette.page))
+        .foregroundStyle(Color(nsColor: panePalette.ink))
+        .tint(Color(nsColor: panePalette.accent))
+        .environment(\.readerPalette, panePalette)
+        .environment(\.colorScheme, web ? appScheme : scheme)
         .onGeometryChange(for: CGSize.self) { $0.size } action: {
             paneHeight = $0.height
             paneWidth = $0.width
@@ -340,7 +343,7 @@ struct ReaderPane: View {
             } else if showingWeb, let url = item.webURL {
                 WebPageView(
                     url: url, gestures: covered ? EdgeGestures() : gestures, onEscape: escape,
-                    focused: focused && !covered, onFocus: onFocus, appearance: appearance.nsAppearance, palette: palette,
+                    focused: focused && !covered, onFocus: onFocus, appearance: nil, palette: appPalette,
                     translator: webTranslator, onLink: openLinksInApp ? openLink : nil,
                     onNavigation: { _ in webMode = .original }
                 )
@@ -480,7 +483,7 @@ struct ReaderPane: View {
                 },
                 focused: focused && onTop,
                 onFocus: onFocus,
-                appearance: appearance.nsAppearance, palette: palette,
+                appearance: nil, palette: appPalette,
                 translator: page.translator,
                 onLink: openLinksInApp ? openLink : nil,
                 onPage: { url, title in
@@ -495,6 +498,11 @@ struct ReaderPane: View {
             )
             .overlay(alignment: .top) { linkBanners(page) }
         }
+        .background(Theme.page)
+        .foregroundStyle(Theme.text1)
+        .tint(Color.accentColor)
+        .environment(\.readerPalette, appPalette)
+        .environment(\.colorScheme, appScheme)
         .clipped()
         .offset(x: onTop ? 0 : -paneWidth)
         .allowsHitTesting(onTop)
@@ -907,7 +915,7 @@ struct ReaderPane: View {
             }
             .pickerStyle(.inline)
             Divider()
-            if links.isEmpty, !showingWeb, !translating {
+            if !showsWebSurface, !translating {
                 if translationStopped {
                     Button(providerChanged ? "Continue with New Model" : "Continue") {
                         resumeTranslation(acceptChange: providerChanged)
@@ -918,7 +926,7 @@ struct ReaderPane: View {
                     Button("Use Server") { resumeTranslation(server: true) }
                 }
             }
-            Button(providerChanged && !covered && !showingWeb ? "Translate Again" : "Retranslate", action: onRetry)
+            Button(providerChanged && !showsWebSurface ? "Translate Again" : "Retranslate", action: onRetry)
                 .disabled(!canRetry)
         }
     }
