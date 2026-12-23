@@ -254,6 +254,39 @@ async fn web_shell_auth_csrf_lockout_and_revocation() {
         assert!(html.contains(&format!("/assets/{version}/{path}")));
     }
     assert!(html.contains("Pair This Browser"));
+    assert_eq!(html.matches(r#"data-appearance="comfort""#).count(), 2);
+    for id in [
+        "lightbox",
+        "lightbox-img",
+        "lightbox-count",
+        "lightbox-caption",
+        "lightbox-prev",
+        "lightbox-next",
+        "lightbox-minus",
+        "lightbox-reset",
+        "lightbox-plus",
+        "lightbox-close",
+        "more-back-local",
+    ] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "missing {id}");
+    }
+    let css = browser
+        .http
+        .get(format!("{}/assets/{version}/web.css", server.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        css.matches(r#"#reader-pane[data-appearance="comfort"]"#)
+            .count(),
+        2
+    );
+    assert!(css.contains("--page: #EFF0D6") && css.contains("--page: #C8C9AE"));
+    assert!(css.contains("background: var(--mark-bg)"));
+    assert!(css.contains("#lightbox-stage") && css.contains("touch-action: none"));
     assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
     assert!(html.contains(r#"name="theme-color""#));
     assert!(
