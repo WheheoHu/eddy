@@ -1,5 +1,45 @@
 import { hostOf } from "./format.mjs";
 
+// Collection entries have a count of finished chapters. Older cached items
+// used "read" for opening a feed, even with a partial locator (migration 12).
+export function itemReadingState(item) {
+  if (["unread", "reading", "read"].includes(item.reading_state)) return item.reading_state;
+  if (item.finished === true || (item.chapters > 0 && item.finished === item.chapters) ||
+      item.progress >= 1) return "read";
+  if (item.progress > 0 || item.finished > 0) return "reading";
+  return item.read ? "read" : "unread";
+}
+
+// The first action is also the toolbar and keyboard shortcut.
+export function readingMarks(item) {
+  switch (itemReadingState(item)) {
+    case "read": return ["unread"];
+    case "reading": return ["read", "unread"];
+    default: return ["read"];
+  }
+}
+
+// A PDF locator uses a zero-based page, including in reflowed text.
+export function pdfPosition(document, page) {
+  const page_count = document?.pages?.length;
+  if (!page_count || !Number.isInteger(page) || page < 0 || page >= page_count) return null;
+  return { page, page_count, at_end: page === page_count - 1 };
+}
+
+export function pdfTextPosition(document, blockId, atEnd) {
+  const pages = document?.pages;
+  if (!pages?.length) return null;
+  if (atEnd) return pdfPosition(document, pages.length - 1);
+  // Empty pages share the next non-empty page's first block.
+  const starts = new Map(pages.map((id, index) => [id, index]));
+  let page = 0;
+  for (const block of document.blocks) {
+    page = starts.get(block.id) ?? page;
+    if (block.id === blockId) return pdfPosition(document, page);
+  }
+  return null;
+}
+
 export const KIND_ORDER = ["book", "web_series", "pdf", "web_page", "media"];
 export const KIND_META = {
   book: { plural: "Books", singular: "Book" },
