@@ -59,6 +59,7 @@ struct ArticleTextView: UIViewRepresentable {
     let onScroll: (Bool) -> Void
     let onPositioned: (UIView) -> Void
     var onOpenImage: ((ArticleImageGallery) -> Void)? = nil
+    var onOpenMedia: ((URL) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -242,6 +243,15 @@ struct ArticleTextView: UIViewRepresentable {
             owner.onOpenImage?(ArticleImageGallery(images: article.images, initialIndex: index, pageURL: owner.item.url))
         }
 
+        // TextKit may return an empty attachment frame during relayout.
+        // Block illustrations are centered, with tappable margins left clear.
+        static func hitRect(_ raw: CGRect, in fragment: CGRect, measured: CGSize) -> CGRect {
+            if !raw.isEmpty { return raw.offsetBy(dx: fragment.minX, dy: fragment.minY) }
+            if measured == .zero { return fragment }
+            return CGRect(x: fragment.midX - measured.width / 2, y: fragment.midY - measured.height / 2,
+                          width: measured.width, height: measured.height)
+        }
+
         @objc func tap(_ tap: UITapGestureRecognizer) {
             guard let view = textView, owner.visible, view.selectedRange.length == 0 else { return }
             let end = tap.location(in: nil)
@@ -253,13 +263,19 @@ struct ArticleTextView: UIViewRepresentable {
                     let start = manager.offset(from: manager.documentRange.location, to: frag.rangeInElement.location)
                     if start >= 0, start < view.textStorage.length {
                         let attrs = view.textStorage.attributes(at: start, effectiveRange: nil)
-                        if owner.onOpenImage != nil, let picture = attrs[.attachment] as? ReaderIllustration,
-                           picture.inlineSize == nil, let index = picture.imageIndex {
-                            let frame = frag.frameForTextAttachment(at: frag.rangeInElement.location)
-                                .offsetBy(dx: frag.layoutFragmentFrame.minX, dy: frag.layoutFragmentFrame.minY)
+                        if let picture = attrs[.attachment] as? ReaderIllustration, picture.inlineSize == nil {
+                            let raw = frag.frameForTextAttachment(at: frag.rangeInElement.location)
+                            let frame = Self.hitRect(raw, in: frag.layoutFragmentFrame, measured: picture.lastMeasuredSize)
                             if frame.contains(local) {
-                                openImage(index)
-                                return
+                                if let index = picture.imageIndex, owner.onOpenImage != nil {
+                                    openImage(index)
+                                    return
+                                }
+                                if let src = picture.mediaSource, let url = URL(string: src), let link = BrowserLink(url) {
+                                    if let openMedia = owner.onOpenMedia { openMedia(url) }
+                                    else { owner.session.browser = link }
+                                    return
+                                }
                             }
                         }
                         if let id = attrs[.readerReply] as? String {
@@ -283,6 +299,9 @@ struct ArticleTextView: UIViewRepresentable {
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
             guard case let .link(url) = textItem.content else { return defaultAction }
+            if isDirectPlayableMedia(url), let openMedia = owner.onOpenMedia {
+                return UIAction(title: "Play Media") { _ in openMedia(url) }
+            }
             if let link = BrowserLink(url) {
                 return UIAction(title: "Open in Eddy") { [weak self] _ in self?.owner.session.browser = link }
             }

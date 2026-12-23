@@ -18,6 +18,7 @@ struct GalleryViewer: View {
     @State private var landing: CGRect?
     @State private var closing = false
     @State private var faded = false
+    @FocusState private var focused: Bool
 
     @State private var browser: BrowserLink?
     var body: some View {
@@ -50,6 +51,12 @@ struct GalleryViewer: View {
             }
         })
         .onChange(of: closing) { if closing { finishClose() } }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focused)
+        .onAppear { focused = true }
+        .onKeyPress(.escape) { close(); return .handled }
+        .accessibilityAction(.escape) { close() }
         .allowsHitTesting(!closing)
         .presentationBackground(.clear)
         .environment(\.openURL, OpenURLAction { url in
@@ -232,7 +239,12 @@ private struct GalleryAlbum: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .onChange(of: items.count, initial: true) { if !items.indices.contains(page) { page = 0 } }
-                if items.count > 1 { strip(items).opacity(motion.controlsOpacity) }
+                if items.count > 1 {
+                    MediaStrip(items: items, page: $page) { preview in
+                        GalleryImage(listing: listing, post: post, url: preview, pixels: 160, thumbnail: true)
+                    }
+                    .opacity(motion.controlsOpacity)
+                }
             } else if post.resolving || !post.resolved && post.media == nil {
                 ProgressView()
             } else {
@@ -249,9 +261,9 @@ private struct GalleryAlbum: View {
         } else if selected, let url = galleryWebURL(item.src) {
             switch item.kind {
             case .video:
-                GalleryVideo(url: url, source: galleryWebURL(post.item.url)).id(url)
+                MediaPlayerView(url: url, source: galleryWebURL(post.item.url)).id(url)
             case .embed:
-                if url.scheme == "https", ["www.youtube-nocookie.com", "player.vimeo.com"].contains(url.host ?? "") {
+                if EmbeddedVideo.supports(url) {
                     EmbeddedVideo(url: url)
                         .id(url)
                         .aspectRatio(16 / 9, contentMode: .fit)
@@ -291,8 +303,14 @@ private struct GalleryAlbum: View {
         .multilineTextAlignment(.center)
         .padding()
     }
+}
 
-    private func strip(_ items: [MediaItemView]) -> some View {
+struct MediaStrip<Thumbnail: View>: View {
+    let items: [MediaItemView]
+    @Binding var page: Int
+    let thumbnail: (String) -> Thumbnail
+
+    var body: some View {
         HStack(spacing: 8) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -305,7 +323,7 @@ private struct GalleryAlbum: View {
                                     .frame(width: 46, height: 46)
                                     .overlay {
                                         if let preview = items[index].preview {
-                                            GalleryImage(listing: listing, post: post, url: preview, pixels: 160, thumbnail: true)
+                                            thumbnail(preview)
                                         } else {
                                             Image(systemName: "play.fill")
                                         }
@@ -318,7 +336,7 @@ private struct GalleryAlbum: View {
                                     .opacity(page == index ? 1 : 0.65)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Photo \(index + 1)")
+                            .accessibilityLabel("Media \(index + 1)")
                             .accessibilityAddTraits(page == index ? .isSelected : [])
                         }
                     }
@@ -346,35 +364,137 @@ private struct GalleryPicture: View {
     let src: String
     let selected: Bool
     let crop: GalleryCrop
-    @State private var zoom: UnitPoint?
+    @State private var picture: MobileImageCache.Picture?
+    @State private var failed = false
+    @State private var retry = 0
 
     var body: some View {
-        GeometryReader { bounds in
-            GalleryImage(listing: listing, post: post, url: src, pixels: 2400)
-                .background {
-                    if selected {
-                        GeometryReader { image in
-                            Color.clear.preference(key: GalleryMediaFrame.self, value: image.frame(in: .global))
-                        }
-                    }
+        Group {
+            if let picture {
+                GeometryReader { bounds in
+                    let viewport = bounds.frame(in: .local)
+                    let fit = AVMakeRect(aspectRatio: picture.naturalSize, insideRect: viewport)
+                    let global = bounds.frame(in: .global)
+                    // Leave the whole viewport available to a zoomed photo.
+                    // During dismissal, crop relative to the fitted image.
+                    let mask = GalleryCrop(x: crop.x + (crop.radius > 0 ? fit.minX : 0),
+                                           y: crop.y + (crop.radius > 0 ? fit.minY : 0), radius: crop.radius)
+                    GalleryZoom(picture: picture, selected: selected, title: post.item.title)
+                        .frame(width: bounds.size.width, height: bounds.size.height)
+                        .clipShape(mask)
+                        .preference(key: GalleryMediaFrame.self,
+                                    value: selected ? fit.offsetBy(dx: global.minX, dy: global.minY) : nil)
                 }
-                .clipShape(crop)
-                .frame(width: bounds.size.width, height: bounds.size.height)
-                .scaleEffect(zoom == nil ? 1 : 2, anchor: zoom ?? .center)
-                .clipped()
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) { point in
-                    guard bounds.size.width > 0, bounds.size.height > 0 else { return }
-                    let anchor = UnitPoint(x: point.x / bounds.size.width, y: point.y / bounds.size.height)
-                    withAnimation(.snappy) { zoom = zoom == nil ? anchor : nil }
+            } else if failed {
+                Button("Reload Image", systemImage: "arrow.clockwise") {
+                    listing.resolve(post, force: true)
+                    retry += 1
                 }
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: retry) {
+            failed = false
+            let result = await listing.images.picture(engine: listing.engine, url: src, page: post.item.url,
+                                                      pixels: 2560, animate: true)
+            guard !Task.isCancelled else { return }
+            picture = result
+            failed = result == nil
         }
     }
 }
 
-private struct GalleryVideo: View {
+struct GalleryZoom: UIViewRepresentable {
+    let picture: MobileImageCache.Picture
+    let selected: Bool
+    let title: String
+
+    func makeUIView(context: Context) -> Surface { Surface() }
+
+    func updateUIView(_ view: Surface, context: Context) {
+        view.photo.accessibilityLabel = title
+        view.show(picture, selected: selected)
+    }
+
+    final class Surface: UIScrollView, UIScrollViewDelegate {
+        let photo = MediaFrameView()
+        private var viewport = CGSize.zero
+        private var picture: MobileImageCache.Picture?
+
+        init() {
+            super.init(frame: .zero)
+            delegate = self
+            minimumZoomScale = 1
+            maximumZoomScale = 5
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            contentInsetAdjustmentBehavior = .never
+            photo.isAccessibilityElement = true
+            photo.contentMode = .scaleAspectFit
+            addSubview(photo)
+            let double = UITapGestureRecognizer(target: self, action: #selector(zoomed(_:)))
+            double.numberOfTapsRequired = 2
+            addGestureRecognizer(double)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func show(_ picture: MobileImageCache.Picture, selected: Bool) {
+            if self.picture !== picture {
+                self.picture = picture
+                viewport = .zero
+                setNeedsLayout()
+            }
+            if !selected, zoomScale != 1 { setZoomScale(1, animated: false) }
+            photo.show(picture, selected: selected)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard viewport != bounds.size, !bounds.isEmpty, let picture else { return }
+            viewport = bounds.size
+            setZoomScale(1, animated: false)
+            let fit = AVMakeRect(aspectRatio: picture.naturalSize, insideRect: CGRect(origin: .zero, size: viewport))
+            photo.frame = CGRect(origin: .zero, size: fit.size)
+            contentSize = fit.size
+            centerPhoto()
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) { centerPhoto() }
+
+        private func centerPhoto() {
+            let x = max(0, (bounds.width - photo.frame.width) / 2)
+            let y = max(0, (bounds.height - photo.frame.height) / 2)
+            contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+        }
+
+        @objc private func zoomed(_ tap: UITapGestureRecognizer) {
+            if zoomScale > 1.01 {
+                setZoomScale(1, animated: true)
+            } else {
+                let point = tap.location(in: photo)
+                let w = bounds.width / 2.5
+                let h = bounds.height / 2.5
+                zoom(to: CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h), animated: true)
+            }
+        }
+
+        override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            // At 1x both pagers and the viewer's edge swipe own their pans.
+            if gesture === panGestureRecognizer && zoomScale <= 1.01 { return false }
+            return super.gestureRecognizerShouldBegin(gesture)
+        }
+    }
+}
+
+struct MediaPlayerView: View {
     let url: URL
     let source: URL?
+    var muted = true
+    var onReload: (() -> Void)? = nil
     @State private var player: AVPlayer?
     @State private var failed = false
 
@@ -382,37 +502,53 @@ private struct GalleryVideo: View {
         ZStack {
             if failed {
                 VStack(spacing: 14) {
-                    Label("Couldn’t play this video.", systemImage: "video.slash")
-                    Button("Try Again", action: play).paneAction()
+                    Label("Couldn’t play this media.", systemImage: "video.slash")
+                    Button("Try Again", action: onReload ?? play).paneAction()
                     if let source { Link("Open in Eddy", destination: source) }
                 }
             } else if let player, let item = player.currentItem {
                 VideoPlayer(player: player)
                     .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
-                        if status == .failed { failed = true }
+                        if status == .failed { fail() }
                     }
+                    .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                     object: item)) { _ in fail() }
             } else {
                 ProgressView()
             }
         }
         .onAppear(perform: play)
-        .onDisappear {
-            player?.pause()
-            player = nil
-        }
+        .onDisappear(perform: stop)
     }
 
     private func play() {
+        guard player == nil else { return }
         failed = false
         let next = AVPlayer(url: url)
-        next.isMuted = true
+        next.isMuted = muted
         player = next
         next.play()
     }
+
+    private func fail() {
+        stop()
+        failed = true
+    }
+
+    private func stop() {
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+    }
 }
 
-private struct EmbeddedVideo: UIViewRepresentable {
+struct EmbeddedVideo: UIViewRepresentable {
     let url: URL
+
+    static func supports(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" &&
+            ["www.youtube-nocookie.com", "player.vimeo.com"].contains(url.host?.lowercased() ?? "")
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()

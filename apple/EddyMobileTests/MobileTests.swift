@@ -90,7 +90,7 @@ final class MobileTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyFullscreenImageDecodesGIFWithVariableFrameDelays() async throws {
+    private func animatedGIF() throws -> ImageData {
         let bytes = NSMutableData()
         let writer = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "com.compuserve.gif" as CFString, 2, nil))
         let rect = CGRect(x: 0, y: 0, width: 10, height: 10)
@@ -103,8 +103,13 @@ final class MobileTests: XCTestCase {
             CGImageDestinationAddImage(writer, try XCTUnwrap(frame.cgImage), properties as CFDictionary)
         }
         XCTAssertTrue(CGImageDestinationFinalize(writer))
+        return ImageData(bytes: bytes as Data, mime: "image/gif")
+    }
+
+    @MainActor
+    func testOnlyFullscreenImageDecodesGIFWithVariableFrameDelays() async throws {
         let engine = DelayedImages(noHandle: .init())
-        engine.response = ImageData(bytes: bytes as Data, mime: "image/gif")
+        engine.response = try animatedGIF()
         let cache = MobileImageCache()
         let still = await cache.picture(engine: engine, url: "gif", page: "story", pixels: 48)
         XCTAssertNotNil(still?.image)
@@ -118,6 +123,40 @@ final class MobileTests: XCTestCase {
         XCTAssertEqual(first?.index, 0)
         XCTAssertEqual(first?.delay ?? 0, 0.23, accuracy: 0.001)
         XCTAssertEqual(engine.requests, ["gif:story", "gif:story"])
+    }
+
+    @MainActor
+    func testGalleryZoomYieldsPansAtRestAndStopsGIFOffPage() async throws {
+        let engine = DelayedImages(noHandle: .init())
+        engine.response = try animatedGIF()
+        let result = await MobileImageCache().picture(engine: engine, url: "gif", page: nil, pixels: 2560, animate: true)
+        let picture = try XCTUnwrap(result)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let view = GalleryZoom.Surface()
+        view.frame = CGRect(x: 0, y: 0, width: 300, height: 500)
+        host.view.addSubview(view)
+        view.show(picture, selected: true)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.minimumZoomScale, 1)
+        XCTAssertEqual(view.maximumZoomScale, 5)
+        XCTAssertEqual(view.photo.frame.size, CGSize(width: 300, height: 300))
+        XCTAssertEqual(view.photo.frame.midY, view.bounds.midY, accuracy: 1)
+        XCTAssertFalse(view.gestureRecognizerShouldBegin(view.panGestureRecognizer))
+        view.setZoomScale(2, animated: false)
+        XCTAssertEqual(view.photo.frame.width, 600, accuracy: 1)
+        for _ in 0..<100 where view.photo.image === picture.image { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(view.photo.image)
+        XCTAssertFalse(view.photo.image === picture.image)
+        XCTAssertEqual(view.zoomScale, 2)
+        view.show(picture, selected: false)
+        XCTAssertEqual(view.zoomScale, 1)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(view.photo.image === picture.image)
     }
 
     @MainActor
@@ -204,6 +243,40 @@ final class MobileTests: XCTestCase {
     }
 
     @MainActor
+    func testArticlePostersReuseBadgesWithoutChangingTheOriginalImage() async throws {
+        let engine = PictureEngine(noHandle: .init())
+        let cache = MobileImageCache()
+        let updates = IllustrationUpdates()
+        let original = await cache.image(engine: engine, url: "poster", pixels: 64)
+        let photo = try XCTUnwrap(original)
+        func rendered(_ kind: MediaKindView) async throws -> UIImage {
+            let attachment = ReaderIllustration(engine: engine, cache: cache, source: "poster", page: nil, label: "",
+                                                width: 32, height: 48, displayScale: 2, mediaSource: "clip",
+                                                mediaKind: kind, updates: updates)
+            let view = UITextView(usingTextLayoutManager: true)
+            view.frame = CGRect(x: 0, y: 0, width: 160, height: 200)
+            view.attributedText = NSAttributedString(attachment: attachment)
+            let manager = try XCTUnwrap(view.textLayoutManager)
+            manager.ensureLayout(for: manager.documentRange)
+            var poster: UIImage?
+            for _ in 0..<100 where poster == nil {
+                poster = attachment.image(for: CGRect(origin: .zero, size: photo.size), attributes: [:],
+                                          location: manager.documentRange.location, textContainer: view.textContainer)
+                if poster == nil { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            return try XCTUnwrap(poster)
+        }
+        let video = try await rendered(.video)
+        let repeated = try await rendered(.video)
+        let audio = try await rendered(.audio)
+        XCTAssertTrue(video === repeated)
+        XCTAssertNotEqual(video.pngData(), photo.pngData())
+        XCTAssertNotEqual(video.pngData(), audio.pngData())
+        let cached = await cache.image(engine: engine, url: "poster", pixels: 64)
+        XCTAssertTrue(cached === photo)
+    }
+
+    @MainActor
     func testReaderCapsBlockImagesAtNaturalDimensions() throws {
         let view = UITextView(usingTextLayoutManager: true)
         let location = try XCTUnwrap(view.textLayoutManager?.documentRange.location)
@@ -251,12 +324,13 @@ final class MobileTests: XCTestCase {
         XCTAssertEqual((attachments[2] as? ReaderTable)?.firstImage, 1)
     }
 
+    private final class Tap: UITapGestureRecognizer {
+        var point = CGPoint.zero
+        override func location(in view: UIView?) -> CGPoint { view == nil ? .zero : point }
+    }
+
     @MainActor
     func testArticleTapUsesCenteredImageBoundsAndPageURL() throws {
-        final class Tap: UITapGestureRecognizer {
-            var point = CGPoint.zero
-            override func location(in view: UIView?) -> CGPoint { view == nil ? .zero : point }
-        }
         let engine = PictureEngine(noHandle: .init())
         let doc = DocumentView(contentHash: "image", origin: .feed, format: .article, sourceUrl: nil, blocks: [
             BlockView(id: "photo", quoteDepth: 0, commentDepth: 0,
@@ -300,6 +374,73 @@ final class MobileTests: XCTestCase {
     }
 
     @MainActor
+    func testArticleTapOpensMediaPosterAndHandlesImageHitFallback() throws {
+        let engine = PictureEngine(noHandle: .init())
+        let clip = try XCTUnwrap(URL(string: "http://192.168.1.5:8789/media/clip.MP4?token=sample"))
+        let doc = DocumentView(contentHash: "motion", origin: .feed, format: .article, sourceUrl: nil, blocks: [
+            BlockView(id: "clip", quoteDepth: 0, commentDepth: 0,
+                      kind: .media(media: .video, src: clip.absoluteString, poster: "poster", title: nil)),
+            BlockView(id: "photo", quoteDepth: 0, commentDepth: 0,
+                      kind: .image(src: "photo", alt: "Sea", width: 32, height: 48, caption: []))
+        ], pages: [])
+        let style = MobileTextStyle(typography: ReaderTypography(), language: .original, translationRevision: 0)
+        let article = MobileArticleBuilder(engine: engine, item: readerItem, style: style, translation: nil,
+                                           illustrations: MobileImageCache()).build(doc)
+        let session = ReadingSession(engine: engine, item: readerItem, changed: {})
+        let inset = UIEdgeInsets(top: 40, left: 20, bottom: 20, right: 20)
+        var opened: URL?
+        var gallery: ArticleImageGallery?
+        var chromeTaps = 0
+        let owner = ArticleTextView(session: session, item: readerItem, document: doc, style: style, target: nil,
+                                    visible: true, trackpad: false, width: 360, insets: inset, previous: nil, next: nil,
+                                    navigate: { _ in }, onTap: { chromeTaps += 1 }, onScroll: { _ in },
+                                    onPositioned: { _ in }, onOpenImage: { gallery = $0 }, onOpenMedia: { opened = $0 })
+        let coordinator = owner.makeCoordinator()
+        let view = ArticleTextView.ReaderTextView(usingTextLayoutManager: true)
+        coordinator.article = article
+        coordinator.textView = view
+        view.frame = CGRect(x: 0, y: 0, width: 360, height: 700)
+        view.isEditable = false
+        view.textContainerInset = inset
+        view.attributedText = article.text
+        view.layoutIfNeeded()
+        let manager = try XCTUnwrap(view.textLayoutManager)
+        manager.ensureLayout(for: manager.documentRange)
+        let tap = Tap()
+        func frame(_ index: Int) throws -> CGRect {
+            let offset = article.blocks[index].range.location
+            let location = try XCTUnwrap(manager.location(manager.documentRange.location, offsetBy: offset))
+            return try XCTUnwrap(manager.textLayoutFragment(for: location)).layoutFragmentFrame
+        }
+        tap.point = CGPoint(x: 180, y: try frame(0).midY + inset.top)
+        coordinator.tap(tap)
+        XCTAssertEqual(opened, clip)
+        XCTAssertNil(gallery)
+        XCTAssertNil(session.browser)
+        coordinator.owner.onOpenMedia = nil
+        coordinator.tap(tap)
+        XCTAssertEqual(session.browser?.url, clip)
+
+        let photo = try frame(1)
+        let fallback = ArticleTextView.Coordinator.hitRect(.zero, in: photo, measured: CGSize(width: 32, height: 48))
+        XCTAssertEqual(fallback.midX, photo.midX, accuracy: 0.1)
+        XCTAssertEqual(fallback.midY, photo.midY, accuracy: 0.1)
+        XCTAssertEqual(fallback.width, 32)
+        XCTAssertEqual(ArticleTextView.Coordinator.hitRect(.zero, in: photo, measured: .zero), photo)
+        tap.point.y = fallback.midY + inset.top
+        coordinator.tap(tap)
+        XCTAssertEqual(gallery?.images.map(\.src), ["photo"])
+        XCTAssertEqual(chromeTaps, 0)
+        XCTAssertTrue(isDirectPlayableMedia(clip))
+        for suffix in ["mp4", "m4v", "mov", "webm", "m3u8", "mp3", "m4a", "aac", "wav", "ogg", "flac"] {
+            XCTAssertTrue(isDirectPlayableMedia(try XCTUnwrap(URL(string: "https://example.invalid/audio.\(suffix)"))))
+        }
+        for link in ["https://example.invalid/a.html?clip=b.mp4", "file:///a.mp4", "ftp://example.invalid/b.mp3"] {
+            XCTAssertFalse(isDirectPlayableMedia(try XCTUnwrap(URL(string: link))))
+        }
+    }
+
+    @MainActor
     func testArticleViewerStartsAtSelectedPhotoAndZooms() async throws {
         let gallery = ArticleImageGallery(images: [
             ArticleImageItem(id: "a", src: "a", alt: "Sea", caption: nil),
@@ -325,6 +466,8 @@ final class MobileTests: XCTestCase {
         for _ in 0..<100 where selectedPhoto(in: host.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
         let image = try XCTUnwrap(selectedPhoto(in: host.view))
         let scroll = try XCTUnwrap(image.superview as? UIScrollView)
+        // A decoded frame can arrive just before its first layout pass.
+        scroll.layoutIfNeeded()
         XCTAssertEqual(scroll.minimumZoomScale, 1)
         XCTAssertEqual(scroll.maximumZoomScale, 5)
         XCTAssertEqual(image.frame.midX, scroll.bounds.midX, accuracy: 1)
@@ -424,7 +567,7 @@ final class MobileTests: XCTestCase {
     }
 
     @MainActor
-    private func pdfFixture(pages: Int = 4) throws -> (URL, () throws -> EddyEngine) {
+    private func temporaryLibrary() throws -> (URL, () throws -> EddyEngine) {
         let id = UUID().uuidString
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         let data = root.appendingPathComponent("library")
@@ -439,7 +582,12 @@ final class MobileTests: XCTestCase {
             try EddyEngine(dataDir: data.path, platform: KeychainPlatform(service: service),
                            defaultCacheLimit: 64 * 1024 * 1024)
         }
+        return (root, open)
+    }
 
+    @MainActor
+    private func pdfFixture(pages: Int = 4) throws -> (URL, () throws -> EddyEngine) {
+        let (root, open) = try temporaryLibrary()
         let file = root.appendingPathComponent("Field Notes.pdf")
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 320, height: 480))
         try renderer.writePDF(to: file) { context in
@@ -451,6 +599,158 @@ final class MobileTests: XCTestCase {
         }
 
         return (file, open)
+    }
+
+    @MainActor
+    func testSavedWebShelfBuildsReadingSequenceAndListBoundaries() async throws {
+        let (_, open) = try temporaryLibrary()
+        let engine = try open()
+        for title in ["North", "East", "West"] {
+            _ = try await engine.saveSelection(body: "\(title) shore", sourceUrl: "https://example.invalid/\(title)")
+        }
+        let entries = try engine.collection().sorted { $0.title < $1.title }
+        let shelf = MobileVolume.all(sources: [], entries: entries, stats: [:])
+        XCTAssertEqual(shelf.count, 3)
+        let first = try XCTUnwrap(shelf.first)
+        let second = try XCTUnwrap(shelf.dropFirst().first)
+        let reading = try XCTUnwrap(MobileReading.open(second, in: shelf, current: first.id, engine: engine))
+        XCTAssertEqual(reading.item.id, second.id)
+        XCTAssertEqual(reading.contents.map(\.id), shelf.map(\.id))
+        XCTAssertEqual(reading.boundary(next: true), "End of list")
+        XCTAssertEqual(reading.boundary(next: false), "Start of list")
+        let single = try XCTUnwrap(MobileReading.open(second, in: [second], current: first.id, engine: engine))
+        XCTAssertEqual(single.boundary(next: true), "End of article")
+        XCTAssertEqual(single.boundary(next: false), "Start of article")
+        let missing = try XCTUnwrap(MobileReading.open(second, in: [first], current: first.id, engine: engine))
+        XCTAssertEqual(missing.item.id, second.id)
+        XCTAssertEqual(missing.contents.map(\.id), [first.id, second.id])
+    }
+
+    private final class MediaEngine: ReaderEngine, @unchecked Sendable {
+        var documents = 0
+        var forces: [Bool] = []
+        var mediaStatus = MediaStatusView.ready
+
+        override func document(itemId: String) async throws -> DocumentView? {
+            documents += 1
+            return nil
+        }
+
+        override func resolveMedia(itemId: String, force: Bool) async throws -> MediaSetView {
+            forces.append(force)
+            let entry = MediaItemView(kind: itemId.hasSuffix(".mp4") ? .video : .image,
+                                      src: "https://example.invalid/\(itemId)", poster: nil,
+                                      width: nil, height: nil, duration: nil, hasAudio: false, provider: nil)
+            return MediaSetView(status: mediaStatus, items: mediaStatus == .ready ? [entry] : [], thumbnail: nil)
+        }
+
+        override func markRead(itemIds: [String]) throws {
+            XCTAssertFalse(Thread.isMainThread)
+            readWrites += 1
+        }
+    }
+
+    private func savedItem(_ name: String) -> ItemView {
+        ItemView(id: name, kind: .saved, format: .article, title: name, url: "https://example.invalid/\(name)",
+                 author: nil, sourceId: nil, sourceTitle: nil, publishedAt: 0, readingState: .unread, read: false,
+                 starred: false, progress: 0, finished: false, excerpt: nil, lang: nil, textLen: 0,
+                 seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
+    }
+
+    @MainActor
+    func testInlineMediaFitsStageAndOpensOnlyAlbumImages() async throws {
+        let item = savedItem("mixed")
+        func entry(_ kind: MediaTypeView, _ src: String) -> MediaItemView {
+            MediaItemView(kind: kind, src: src, poster: nil, width: nil, height: nil, duration: nil,
+                          hasAudio: false, provider: nil)
+        }
+        let album = MediaSetView(status: .ready, items: [
+            entry(.image, "photo.png"), entry(.video, "clip.mp4"), entry(.image, "photo.png")
+        ], thumbnail: nil)
+        var gallery: ArticleImageGallery?
+        let stage = MobileMediaView(engine: PictureEngine(noHandle: .init()), item: item, media: album,
+                                    topInset: 48, bottomInset: 64, onReload: {}, onTapChrome: {}, onOpenImage: { gallery = $0 })
+        stage.openImage(at: 1)
+        XCTAssertNil(gallery)
+        stage.openImage(at: 2)
+        XCTAssertEqual(gallery?.images.map(\.src), ["photo.png", "photo.png"])
+        XCTAssertEqual(gallery?.initialIndex, 1)
+        XCTAssertEqual(gallery?.pageURL, item.url)
+        XCTAssertNotEqual(gallery?.images.first?.id, gallery?.images.last?.id)
+
+        let host = UIHostingController(rootView: stage)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func findPhoto(_ view: UIView) -> MediaFrameView? {
+            if let photo = view as? MediaFrameView, photo.image != nil,
+               photo.convert(photo.bounds, to: window).intersects(window.bounds) { return photo }
+            for child in view.subviews {
+                if let photo = findPhoto(child) { return photo }
+            }
+            return nil
+        }
+        for _ in 0..<100 where findPhoto(host.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let photo = try XCTUnwrap(findPhoto(host.view))
+        let frame = photo.convert(photo.bounds, to: window)
+        XCTAssertGreaterThan(frame.width, 100)
+        XCTAssertGreaterThanOrEqual(frame.minY, 48)
+        XCTAssertLessThanOrEqual(frame.maxY, window.bounds.height - 64)
+    }
+
+    @MainActor
+    func testReadingSessionOpensSavedMediaItem() async throws {
+        for name in ["photo.png", "anim.gif", "clip.mp4", "album"] {
+            let engine = MediaEngine(noHandle: .init())
+            var changes = 0
+            let session = ReadingSession(engine: engine, item: savedItem(name)) { changes += 1 }
+            await session.open()
+            XCTAssertEqual(engine.documents, name == "album" ? 1 : 0)
+            XCTAssertEqual(engine.ruleRuns, 0)
+            XCTAssertEqual(session.mediaSet?.items.first?.kind, name == "clip.mp4" ? .video : .image)
+            XCTAssertTrue(session.isMedia)
+            XCTAssertTrue(session.hasMedia)
+            XCTAssertFalse(session.resolvingMedia)
+            XCTAssertFalse(session.loading)
+            XCTAssertNil(session.failure)
+            XCTAssertTrue(session.finished)
+            XCTAssertEqual(session.progress, 1)
+            XCTAssertEqual(changes, 1)
+            await session.open()
+            XCTAssertEqual(engine.forces, [false])
+            await session.reloadMedia()
+            XCTAssertEqual(engine.forces, [false, true])
+            XCTAssertEqual(engine.readWrites, 1)
+            session.close()
+        }
+    }
+
+    @MainActor
+    func testUnavailableMediaOnlyMarksReadAfterSuccessfulRetry() async {
+        let engine = MediaEngine(noHandle: .init())
+        engine.mediaStatus = .needsSignIn
+        let session = ReadingSession(engine: engine, item: savedItem("clip.mp4"), changed: {})
+        await session.open()
+        XCTAssertEqual(session.mediaSet?.status, .needsSignIn)
+        XCTAssertFalse(session.hasMedia)
+        XCTAssertFalse(session.finished)
+        XCTAssertEqual(engine.readWrites, 0)
+        engine.mediaStatus = .ready
+        await session.reloadMedia()
+        XCTAssertEqual(engine.forces, [false, true])
+        XCTAssertTrue(session.hasMedia)
+        XCTAssertEqual(engine.readWrites, 1)
+        session.close()
+
+        engine.mediaStatus = .noMedia
+        let empty = ReadingSession(engine: engine, item: savedItem("empty"), changed: {})
+        await empty.open()
+        XCTAssertFalse(empty.isMedia)
+        XCTAssertEqual(empty.failure, "This item has no readable content on this device yet.")
+        XCTAssertEqual(engine.readWrites, 1)
+        empty.close()
     }
 
     @MainActor

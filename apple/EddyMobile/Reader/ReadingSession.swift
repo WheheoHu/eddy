@@ -40,6 +40,8 @@ final class ReadingSession {
     private let changed: () -> Void
     private(set) var document: DocumentView?
     private(set) var pdf: PDFDocument?
+    private(set) var mediaSet: MediaSetView?
+    private(set) var resolvingMedia = false
     private(set) var page = 0
     private(set) var pageTarget: PageTarget?
     private(set) var textTarget: ReadingTarget?
@@ -148,6 +150,8 @@ final class ReadingSession {
     private(set) var translationRevision = 0
     var showsPDF: Bool { pdf != nil && !reflow }
     var hasText: Bool { document?.blocks.isEmpty == false }
+    var isMedia: Bool { isMediaLink || mediaSet != nil }
+    var hasMedia: Bool { mediaSet?.items.isEmpty == false }
     var canTranslate: Bool { hasText && (canGenerateTranslation || translation?.segments.isEmpty == false) }
     var canSummarize: Bool { summary != nil || (hasText && canGenerateSummary) }
     var sourceURL: URL? {
@@ -170,6 +174,7 @@ final class ReadingSession {
     private let itemURL: URL?
     private let isPDF: Bool
     private let isFeed: Bool
+    private let isMediaLink: Bool
     @ObservationIgnored private var active = false
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -193,6 +198,7 @@ final class ReadingSession {
         self.itemURL = item.url.flatMap(URL.init(string:))
         self.isPDF = item.format == .pdf
         self.isFeed = item.kind == .feed
+        self.isMediaLink = item.url.map(isMediaUrl(url:)) == true
         self.starred = item.starred
         self.readingState = item.readingState
         self.progress = item.progress
@@ -213,8 +219,15 @@ final class ReadingSession {
 
     func open() async {
         active = true
+        guard !resolvingMedia else { return }
         generation += 1
         let visit = generation
+        if isMedia {
+            // A forced refresh may have been interrupted by closing the pane.
+            loading = mediaSet == nil
+            if mediaSet == nil { await loadMedia(force: false, visit: visit) }
+            return
+        }
         if document == nil && pdf == nil {
             loading = true
             failure = nil
@@ -239,19 +252,25 @@ final class ReadingSession {
                 canRecoverFullText = isFeed && !isPDF && sourceURL != nil
                 failure = "The document could not be loaded. Check your connection and try again."
             }
-            loading = false
             pdf = file
             guard body?.blocks.isEmpty == false || file != nil else {
                 // A link-only feed still has a valid version. Run its rules
                 // before deciding there's nothing to read, even on older items.
                 if canRecoverFullText {
+                    loading = false
                     emptyFeedVersion = body?.origin == .feed
                     await applyRules()
-                } else if failure == nil {
-                    failure = "This item has no readable content on this device yet."
+                } else {
+                    // A saved page may resolve to an album even when its URL
+                    // isn't itself a recognizable media link.
+                    if !isPDF { await loadMedia(force: false, visit: visit) }
+                    guard current(visit), !isMedia else { return }
+                    loading = false
+                    if failure == nil { failure = "This item has no readable content on this device yet." }
                 }
                 return
             }
+            loading = false
             install(body)
         } else {
             // A feed can have acquired a new version while the list was
@@ -270,8 +289,37 @@ final class ReadingSession {
         await applyRules()
     }
 
+    func reloadMedia(force: Bool = true) async {
+        guard active, isMedia, !resolvingMedia else { return }
+        await loadMedia(force: force, visit: generation)
+    }
+
+    private func loadMedia(force: Bool, visit: Int) async {
+        resolvingMedia = true
+        loading = true
+        defer {
+            if generation == visit {
+                resolvingMedia = false
+                loading = false
+            }
+        }
+        let resolved = try? await engine.resolveMedia(itemId: itemID, force: force)
+        guard current(visit) else { return }
+        guard let resolved, resolved.status == .ready, !resolved.items.isEmpty else {
+            // Preserve document errors for unsuccessful speculative lookups.
+            if isMedia {
+                mediaSet = resolved ?? MediaSetView(status: .failed, items: [], thumbnail: nil)
+            }
+            return
+        }
+        mediaSet = resolved
+        failure = nil
+        loading = false
+        if !finished { _ = await markRead() }
+    }
+
     func applyRules() async {
-        guard active, !isPDF, hasText || canRecoverFullText, !manualSwitch else { return }
+        guard active, !isPDF, !isMedia, hasText || canRecoverFullText, !manualSwitch else { return }
         let visit = generation
         let hash = document?.contentHash
         // This hint only controls the spinner. A background fetch could
@@ -312,6 +360,7 @@ final class ReadingSession {
 
     func close(erased: Bool = false) {
         active = false
+        resolvingMedia = false
         opening?.cancel()
         opening = nil
         pull = nil

@@ -191,8 +191,10 @@ struct MobileArticleBuilder {
                 range = NSRange(location: start, length: 1)
                 append("\n", bodyFont, paragraph, palette.ink)
             case let .media(kind, source, poster, title):
-                if let poster { picture(poster, label: title ?? "", paragraph: paragraph) }
                 let label = title ?? (kind == .audio ? "Open audio" : "Open video")
+                if let poster {
+                    picture(poster, label: label, paragraph: paragraph, mediaSource: source, mediaKind: kind)
+                }
                 append(label + " ↗\n", bodyFont, paragraph, palette.accent, link: source)
             case let .commentHeader(author, op, floor, time, score):
                 paragraph.paragraphSpacingBefore = first ? 0 : (level == 0 ? 18 : 6)
@@ -299,11 +301,12 @@ struct MobileArticleBuilder {
     }
 
     private func picture(_ src: String, label: String, width: UInt32? = nil, height: UInt32? = nil,
-                         paragraph: NSParagraphStyle, inline: Bool = false, imageIndex: Int? = nil) {
+                         paragraph: NSParagraphStyle, inline: Bool = false, imageIndex: Int? = nil,
+                         mediaSource: String? = nil, mediaKind: MediaKindView? = nil) {
         let attachment = ReaderIllustration(engine: engine, cache: illustrations, source: src, page: item.url,
                                             label: label, placeholderTint: palette.muted,
                                             width: width, height: height, displayScale: displayScale,
-                                            imageIndex: imageIndex, updates: updates)
+                                            imageIndex: imageIndex, mediaSource: mediaSource, mediaKind: mediaKind, updates: updates)
         let layout = NSMutableParagraphStyle()
         layout.setParagraphStyle(paragraph)
         if inline {
@@ -322,6 +325,17 @@ struct MobileArticleBuilder {
 /// single TextKit editing transaction. Rebuilds replace the attachments.
 final class IllustrationUpdates {
     private var pending: [Int: ObjectIdentifier] = [:]
+
+    // Composites have the same lifetime as the article and never replace
+    // unadorned originals in the reader's shared thumbnail cache.
+    fileprivate lazy var videoPosters = posterCache()
+    fileprivate lazy var audioPosters = posterCache()
+
+    private func posterCache() -> NSCache<UIImage, UIImage> {
+        let cache = NSCache<UIImage, UIImage>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }
 
     @MainActor
     func resize(_ attachment: ReaderIllustration, at index: Int, in storage: NSTextStorage) {
@@ -359,16 +373,19 @@ final class ReaderIllustration: NSTextAttachment {
     private var requestedPixels = 0
     private var naturalWidth: CGFloat?
     private var naturalHeight: CGFloat?
-    private var lastMeasuredSize = CGSize.zero
+    private(set) var lastMeasuredSize = CGSize.zero
     private var lineWidth: CGFloat = 0
     // Inline smilies and media posters have no gallery index.
     let imageIndex: Int?
+    let mediaSource: String?
+    let mediaKind: MediaKindView?
     var inlineSize: CGFloat?
     var ratio: CGFloat = 0.625
 
     init(engine: EddyEngine, cache: MobileImageCache, source: String, page: String?, label: String,
          placeholderTint: UIColor = Theme.uiText3, width: UInt32? = nil, height: UInt32? = nil,
-         displayScale: CGFloat = 2, imageIndex: Int? = nil, updates: IllustrationUpdates = IllustrationUpdates()) {
+         displayScale: CGFloat = 2, imageIndex: Int? = nil, mediaSource: String? = nil,
+         mediaKind: MediaKindView? = nil, updates: IllustrationUpdates = IllustrationUpdates()) {
         self.engine = engine
         self.cache = cache
         self.source = source
@@ -376,6 +393,8 @@ final class ReaderIllustration: NSTextAttachment {
         self.placeholderTint = placeholderTint
         self.displayScale = displayScale
         self.imageIndex = imageIndex
+        self.mediaSource = mediaSource
+        self.mediaKind = mediaKind
         self.updates = updates
         if let width, width > 0 { naturalWidth = CGFloat(width) }
         if let height, height > 0 { naturalHeight = CGFloat(height) }
@@ -404,7 +423,7 @@ final class ReaderIllustration: NSTextAttachment {
                   (storage.attribute(.attachment, at: index, effectiveRange: nil) as? ReaderIllustration) === self else { return }
             let before = self.lastMeasuredSize
             if let result {
-                self.bitmap = result.image
+                self.bitmap = self.mediaSource == nil ? result.image : self.badgedPoster(result.image)
                 self.requestedPixels = pixels
                 let natural = result.naturalSize
                 self.ratio = natural.height / natural.width
@@ -437,6 +456,32 @@ final class ReaderIllustration: NSTextAttachment {
             }
         }
         return bitmap
+    }
+
+    @MainActor private func badgedPoster(_ image: UIImage) -> UIImage {
+        let audio = mediaKind == .audio
+        let cache = audio ? updates.audioPosters : updates.videoPosters
+        if let poster = cache.object(forKey: image) { return poster }
+        let bounds = CGRect(origin: .zero, size: image.size)
+        let diameter = min(58 * displayScale, min(bounds.width, bounds.height) * 0.4)
+        let circle = CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2,
+                            width: diameter, height: diameter)
+        let config = UIImage.SymbolConfiguration(pointSize: diameter * 0.4, weight: .semibold)
+        let symbol = UIImage(systemName: audio ? "speaker.wave.2.fill" : "play.fill", withConfiguration: config)?
+            .withTintColor(.white, renderingMode: .alwaysOriginal)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        let poster = UIGraphicsImageRenderer(bounds: bounds, format: format).image { context in
+            image.draw(in: bounds)
+            context.cgContext.setFillColor(UIColor.black.withAlphaComponent(0.62).cgColor)
+            context.cgContext.fillEllipse(in: circle)
+            if let symbol {
+                symbol.draw(at: CGPoint(x: bounds.midX - symbol.size.width / 2 + (audio ? 0 : diameter * 0.035),
+                                        y: bounds.midY - symbol.size.height / 2))
+            }
+        }
+        cache.setObject(poster, forKey: image, cost: Int(bounds.width * bounds.height) * 4)
+        return poster
     }
 
     private var displaySize: CGSize {
