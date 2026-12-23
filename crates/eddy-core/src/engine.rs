@@ -49,7 +49,6 @@ pub enum Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncBlock {
-    UpgradePending { message: String },
     UpgradeRequired { message: String },
     Revoked { message: String },
     Offline { message: String },
@@ -746,16 +745,6 @@ impl Inner {
             Err(e @ EngineError::Unauthorized) => Some(SyncBlock::Revoked {
                 message: e.to_string(),
             }),
-            // The server uses the same HTTP 426 for the administrative hold
-            // and an incompatible protocol. Only the former waits for peers.
-            Err(EngineError::UpgradeRequired(message))
-                if message.starts_with("Waiting for all paired devices to upgrade")
-                    || message.starts_with("Upgrade pending") =>
-            {
-                Some(SyncBlock::UpgradePending {
-                    message: message.clone(),
-                })
-            }
             Err(EngineError::UpgradeRequired(message)) => Some(SyncBlock::UpgradeRequired {
                 message: message.clone(),
             }),

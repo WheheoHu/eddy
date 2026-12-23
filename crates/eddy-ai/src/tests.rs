@@ -458,6 +458,49 @@ fn protocol_resolution_and_gemini_url_normalization() {
 }
 
 #[test]
+fn local_execution_migrates_each_role_independently_and_preserves_explicit_overrides() {
+    let empty: AiSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty, AiSettings::default());
+    assert!(!empty.local_translation_enabled && !empty.local_summary_enabled);
+    assert_eq!(
+        (empty.translation_daily_limit, empty.summary_daily_limit),
+        (None, None)
+    );
+
+    let provider =
+        serde_json::json!({"base_url":"https://example.org/v1","model":"test","max_concurrency":3});
+    let legacy: AiSettings = serde_json::from_value(serde_json::json!({
+        "translation_provider": provider, "summary_provider":null,
+        "translation_daily_limit":0, "summary_daily_limit":4294967296_u64
+    }))
+    .unwrap();
+    assert!(legacy.local_translation_enabled && !legacy.local_summary_enabled);
+    assert_eq!(legacy.translation_daily_limit, Some(0));
+    assert_eq!(legacy.summary_daily_limit, Some(u32::MAX));
+
+    let disabled: AiSettings = serde_json::from_value(serde_json::json!({
+        "translation_provider": provider, "summary_provider": provider,
+        "local_translation_enabled":false, "local_summary_enabled":false,
+        "daily_auto_limit":9, "translation_daily_limit":null
+    }))
+    .unwrap();
+    assert!(!disabled.local_translation_enabled && !disabled.local_summary_enabled);
+    assert_eq!(disabled.translation_provider, legacy.translation_provider);
+    assert_eq!(disabled.summary_provider, legacy.translation_provider);
+    assert_eq!(
+        (
+            disabled.translation_daily_limit,
+            disabled.summary_daily_limit
+        ),
+        (None, Some(9))
+    );
+    assert_eq!(
+        serde_json::from_value::<AiSettings>(serde_json::to_value(&disabled).unwrap()).unwrap(),
+        disabled
+    );
+}
+
+#[test]
 fn legacy_ai_settings_migrate_to_independent_translation_and_summary_providers() {
     let legacy = serde_json::json!({
         "provider": {
@@ -484,22 +527,23 @@ fn legacy_ai_settings_migrate_to_independent_translation_and_summary_providers()
     assert_eq!(migrated.summary_provider, migrated.translation_provider);
     assert_eq!(migrated.target_language, "English");
     assert_eq!(migrated.summary_language, "English");
-    assert_eq!(migrated.translation_daily_limit, 250);
-    assert_eq!(migrated.summary_daily_limit, 250);
+    assert!(migrated.local_translation_enabled && migrated.local_summary_enabled);
+    assert_eq!(migrated.translation_daily_limit, Some(250));
+    assert_eq!(migrated.summary_daily_limit, Some(250));
     assert!(!migrated.sync_summaries);
 
     // Once saved in the new schema, clearing one provider keeps the other intact.
     let mut split = migrated.clone();
     split.translation_provider = None;
     split.summary_language = "简体中文".into();
-    split.translation_daily_limit = 50;
+    split.translation_daily_limit = Some(50);
     let round_trip: AiSettings =
         serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
     assert!(round_trip.translation_provider.is_none());
     assert!(round_trip.summary_provider.is_some());
     assert_eq!(round_trip.summary_language, "简体中文");
-    assert_eq!(round_trip.translation_daily_limit, 50);
-    assert_eq!(round_trip.summary_daily_limit, 250);
+    assert_eq!(round_trip.translation_daily_limit, Some(50));
+    assert_eq!(round_trip.summary_daily_limit, Some(250));
 }
 
 #[tokio::test]

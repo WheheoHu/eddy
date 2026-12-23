@@ -619,6 +619,84 @@ async fn cli_revocation_closes_idle_websocket() {
 }
 
 #[tokio::test]
+async fn web_ai_settings_distinguish_omitted_limits_from_null_and_validate_rule_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let mut web = WebBrowser::new(&server);
+    web.pair(&server.code(), "Browser").await;
+    let initial: Value = web.get("ai/settings").await.json().await.unwrap();
+    for field in ["translation_daily_limit", "summary_daily_limit"] {
+        assert_eq!(initial["settings"].get(field), Some(&Value::Null));
+    }
+    assert_eq!(initial["translation_usage_today"], 0);
+    assert_eq!(initial["summary_usage_today"], 0);
+    let rules = json!([
+        {"scope":{"type":"source","id":"feed/1"},"action":"translate","min_chars":90,"only_foreign":true},
+        {"scope":{"type":"category","name":"Tech"},"action":"summarize","min_chars":1,"only_foreign":false},
+        {"scope":{"type":"all"},"action":"tag","min_chars":0,"only_foreign":false}
+    ]);
+    let legacy = json!({"target_language":"French","summary_language":"English"});
+    let mut draft = legacy.clone();
+    draft["rules"] = rules.clone();
+    draft["translation_daily_limit"] = json!(0);
+    draft["summary_daily_limit"] = json!(42);
+    let saved = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(saved["settings"]["rules"], rules);
+    assert_eq!(saved["settings"]["translation_daily_limit"], 0);
+    assert_eq!(saved["settings"]["summary_daily_limit"], 42);
+    let unchanged = web.post_json("ai/settings", legacy.clone()).await;
+    assert_eq!(unchanged, saved);
+    let cursor = server.state.engine.server_cursor().unwrap();
+    for scope in [
+        json!({"type":"source","id":" "}),
+        json!({"type":"category","name":""}),
+    ] {
+        let mut invalid = draft.clone();
+        invalid["rules"][0]["scope"] = scope;
+        invalid["translation_daily_limit"] = Value::Null;
+        assert_eq!(
+            web.post("ai/settings", invalid).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for invalid in [json!(-1), json!(1.5), json!(4294967296_u64)] {
+        let mut body = legacy.clone();
+        body["summary_daily_limit"] = invalid;
+        assert_eq!(
+            web.post("ai/settings", body).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(
+        web.get("ai/settings").await.json::<Value>().await.unwrap(),
+        saved
+    );
+    draft["translation_daily_limit"] = Value::Null;
+    draft["summary_daily_limit"] = json!(0);
+    let updated = web.post_json("ai/settings", draft.clone()).await;
+    assert_eq!(updated["settings"]["translation_daily_limit"], Value::Null);
+    assert_eq!(updated["settings"]["summary_daily_limit"], 0);
+    assert_eq!(
+        web.get("ai/settings").await.json::<Value>().await.unwrap(),
+        updated
+    );
+    assert_eq!(server.state.engine.server_cursor().unwrap(), cursor);
+    draft["translation_daily_limit"] = json!(12);
+    draft["summary_daily_limit"] = Value::Null;
+    draft["rules"] = json!([]);
+    web.post_json("ai/settings", draft).await;
+    let final_settings = web.get("ai/settings").await.json::<Value>().await.unwrap();
+    assert_eq!(final_settings["settings"]["translation_daily_limit"], 12);
+    assert_eq!(
+        final_settings["settings"]["summary_daily_limit"],
+        Value::Null
+    );
+    assert_eq!(final_settings["settings"]["rules"], json!([]));
+    assert!(server.state.engine.server_cursor().unwrap() > cursor);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn web_ai_keys_are_origin_bound_and_saved_together() {
     use eddy_core::{AiRole, Platform};
     let dir = tempfile::tempdir().unwrap();
@@ -751,17 +829,6 @@ async fn chapters_require_a_protected_prepare_and_export_announces_partial_chang
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    server
-        .state
-        .store
-        .add_device("legacy", "Legacy", "pending-token")
-        .unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("eddy.sqlite3")).unwrap();
-    db.execute(
-        "UPDATE devices SET client_kind='pending' WHERE id='legacy'",
-        [],
-    )
-    .unwrap();
     for route in [&prepare, &export] {
         assert_eq!(
             web.http
@@ -774,14 +841,20 @@ async fn chapters_require_a_protected_prepare_and_export_announces_partial_chang
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            web.post(route, json!({})).await.status(),
+            web.http
+                .post(format!("{}/api/{route}", server.url))
+                .header(WEB_HEADER, "4")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
     assert!(site.received_requests().await.unwrap().is_empty());
     assert_eq!(engine.server_cursor().unwrap(), before);
     assert!(rx.try_recv().is_err());
-    server.state.store.remove_device("legacy").unwrap();
     let ready = web.post_json(&prepare, json!({})).await;
     assert_eq!(ready["needs_prepare"], false);
     assert!(ready["document"].is_object());
@@ -1023,6 +1096,10 @@ async fn web_reader_and_native_client_sync_roundtrip() {
         .await
         .unwrap();
     assert_eq!(old.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let message = old.json::<Value>().await.unwrap();
+    let hint = message["error"].as_str().unwrap();
+    assert!(hint.contains("Upgrade pending") && hint.contains("Refresh"));
+    assert!(!hint.contains("paired devices"));
 
     // 1. Web lists feeds, folders, unread items, and opens a feed article.
     let feeds = web.rpc("feeds.list", None).await;
@@ -1526,6 +1603,8 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(saved_ai["has_summary_key"], true);
     assert_eq!(saved_ai["translation_configured"], true);
     assert_eq!(saved_ai["summary_configured"], true);
+    assert_eq!(saved_ai["settings"]["local_translation_enabled"], true);
+    assert_eq!(saved_ai["settings"]["local_summary_enabled"], true);
 
     // The server is the only endpoint with a provider. Native and Web
     // requests for the same edition share results, including after sync.
@@ -1637,7 +1716,9 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(sum_res["tldr"], "Mock one-sentence summary.");
     assert_eq!(sum_res["points"].as_array().unwrap().len(), 2);
 
-    // Removing key clears configured state.
+    let usage: Value = web.get("ai/settings").await.json().await.unwrap();
+    assert_eq!(usage["translation_usage_today"], 1);
+    assert_eq!(usage["summary_usage_today"], 1);
     let visible: Value = web.get(&reader).await.json().await.unwrap();
     assert_eq!(visible["summary"]["tldr"], "Mock one-sentence summary.");
     assert_eq!(
@@ -1673,6 +1754,10 @@ async fn web_reader_and_native_client_sync_roundtrip() {
     assert_eq!(cleared["has_translation_key"], false);
     assert_eq!(cleared["has_summary_key"], false);
     assert_eq!(cleared["translation_configured"], false);
+    assert_eq!(cleared["settings"]["local_translation_enabled"], false);
+    assert_eq!(cleared["settings"]["local_summary_enabled"], false);
+    assert_eq!(cleared["translation_usage_today"], 1);
+    assert_eq!(cleared["summary_usage_today"], 1);
 
     server.stop().await;
 }
@@ -1828,6 +1913,7 @@ async fn long_translation_survives_two_pauses_and_a_provider_switch() {
     let llm = MockServer::start().await;
     for (engine, name) in [(&local, "local"), (hub, "server")] {
         let mut a = engine.ai_settings().unwrap();
+        a.local_translation_enabled = true;
         a.translation_provider = Some(ProviderSettings {
             base_url: format!("{}/v1", llm.uri()),
             model: name.to_owned(),

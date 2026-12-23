@@ -42,7 +42,6 @@ pub struct OverviewView {
 
 #[derive(uniffi::Enum, Clone, Debug)]
 pub enum SyncBlock {
-    UpgradePending { message: String },
     UpgradeRequired { message: String },
     Revoked { message: String },
     Offline { message: String },
@@ -51,7 +50,6 @@ pub enum SyncBlock {
 impl From<eddy_core::SyncBlock> for SyncBlock {
     fn from(block: eddy_core::SyncBlock) -> Self {
         match block {
-            eddy_core::SyncBlock::UpgradePending { message } => Self::UpgradePending { message },
             eddy_core::SyncBlock::UpgradeRequired { message } => Self::UpgradeRequired { message },
             eddy_core::SyncBlock::Revoked { message } => Self::Revoked { message },
             eddy_core::SyncBlock::Offline { message } => Self::Offline { message },

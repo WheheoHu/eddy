@@ -244,6 +244,40 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn request_protocol(headers: &HeaderMap) -> u32 {
+    headers
+        .get(PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1)
+}
+
+// Shared by the normal extractor and requests rejected before extraction.
+fn native_device(state: &AppState, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return Ok(None);
+    };
+    let id = state
+        .store
+        .device_by_token(&sha256_hex(token.trim().as_bytes()))
+        .map_err(ApiError::internal)?;
+    if let Some(id) = &id {
+        state
+            .store
+            .confirm_device(id, false)
+            .map_err(ApiError::internal)?;
+        state
+            .store
+            .set_device_protocol(id, request_protocol(headers))
+            .map_err(ApiError::internal)?;
+    }
+    Ok(id)
+}
+
 /// A request from a paired device (bearer token).
 pub struct Device(pub String);
 
@@ -254,31 +288,9 @@ impl FromRequestParts<Arc<AppState>> for Device {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "需要设备令牌".into()))?;
-        match state
-            .store
-            .device_by_token(&sha256_hex(token.trim().as_bytes()))
-        {
-            Ok(Some(id)) => {
-                state
-                    .store
-                    .confirm_device(&id, false)
-                    .map_err(ApiError::internal)?;
-                if parts.uri.path() != "/v1/device"
-                    && state.store.upgrade_pending().map_err(ApiError::internal)?
-                {
-                    return Err(ApiError(StatusCode::UPGRADE_REQUIRED, "Waiting for all paired devices to upgrade. Check Devices in the server admin page. Local changes are kept.".into()));
-                }
-                Ok(Device(id))
-            }
-            Ok(None) => Err(ApiError(StatusCode::UNAUTHORIZED, "设备令牌无效".into())),
-            Err(e) => Err(ApiError::internal(e)),
-        }
+        native_device(state, &parts.headers)?
+            .map(Device)
+            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "设备令牌无效或缺失".into()))
     }
 }
 
@@ -322,7 +334,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(admin::routes())
         .merge(web::routes())
         .layer(DefaultBodyLimit::max(80 * 1024 * 1024))
-        .layer(axum::middleware::from_fn(require_protocol))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_protocol,
+        ))
         // A first sync is hundreds of megabytes of JSON, which shrinks
         // several times over; the fastest level keeps the server from
         // becoming the slow part on a quick network.
@@ -348,6 +363,7 @@ async fn health(State(s): State<Arc<AppState>>) -> Result<&'static str, ApiError
 /// before they push or pull anything. Clients older than the header do not
 /// send it and count as protocol 1.
 async fn require_protocol(
+    State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -357,12 +373,14 @@ async fn require_protocol(
     if !path.starts_with("/v1/") || path == "/v1/health" {
         return next.run(request).await;
     }
-    let protocol = request
-        .headers()
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1);
+    let protocol = request_protocol(request.headers());
+    // Compatible authenticated routes record this in Device. Pairing and
+    // early rejections bypass the extractor, but may still carry a token.
+    if (protocol < MIN_PROTOCOL || path == "/v1/pair")
+        && let Err(error) = native_device(&state, request.headers())
+    {
+        return error.into_response();
+    }
     if protocol < MIN_PROTOCOL {
         return ApiError(
             StatusCode::UPGRADE_REQUIRED,
@@ -393,6 +411,7 @@ pub fn spawn_poller(state: Arc<AppState>, interval: Duration) {
 
 async fn pair(
     State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PairRequest>,
 ) -> Result<Json<PairResponse>, ApiError> {
     let code = req.code.trim().to_uppercase();
@@ -417,6 +436,9 @@ async fn pair(
     let _ = s.store.remove_device(&device_id);
     s.store
         .add_device(&device_id, &name, &sha256_hex(token.as_bytes()))
+        .map_err(ApiError::internal)?;
+    s.store
+        .set_device_protocol(&device_id, request_protocol(&headers))
         .map_err(ApiError::internal)?;
     tracing::info!("paired device {name}");
     Ok(Json(PairResponse {
