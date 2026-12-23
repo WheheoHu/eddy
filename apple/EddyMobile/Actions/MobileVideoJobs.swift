@@ -28,6 +28,10 @@ struct MobileVideoJobs: View {
                 if loaded == nil {
                     Text("Video submitted. Refresh to see the latest progress and other server jobs.").mobileHint()
                 }
+                let finished = jobs.filter { $0.status == "succeeded" || $0.status == "canceled" }
+                if !finished.isEmpty {
+                    Button("Clear Finished") { dismiss(finished) }.paneAction()
+                }
                 ForEach(jobs, id: \.id) { job in
                     jobRow(job)
                     Divider()
@@ -73,11 +77,24 @@ struct MobileVideoJobs: View {
                     Button("Cancel") { pendingCancellation = job }.paneAction()
                 default: EmptyView()
                 }
+                if ["succeeded", "failed", "canceled"].contains(job.status) {
+                    Button("Dismiss", systemImage: "xmark") { dismiss([job]) }
+                        .labelStyle(.iconOnly).paneButton()
+                }
             }
-            if job.totalChapters > 0 {
+            if (job.status == "queued" || job.status == "running"), job.totalChapters > 0 {
                 ProgressView(value: Double(min(job.completedChapters, job.totalChapters)), total: Double(job.totalChapters))
                     .tint(Theme.accent)
                 Text("\(job.completedChapters) of \(job.totalChapters) chapters").mobileHint()
+            }
+        }
+    }
+
+    private func dismiss(_ finished: [VideoJobView]) {
+        request.run("Dismissing…", failure: "Couldn’t dismiss this job. Refresh to check its status.") {
+            for job in finished {
+                try await engine.dismissVideoJob(id: job.id, target: job.target)
+                loaded = jobs.filter { $0.id != job.id }
             }
         }
     }

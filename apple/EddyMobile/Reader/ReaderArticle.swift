@@ -27,6 +27,8 @@ struct ReaderArticle {
 
     let text: NSAttributedString
     let blocks: [Block]
+    let images: [ArticleImageItem]
+    let hasTables: Bool
     var fallback: [String: String] = [:]
 
     func anchor(at location: Int) -> ReadingTarget? {
@@ -63,20 +65,23 @@ struct MobileArticleBuilder {
     let style: MobileTextStyle
     let translations: [String: String]
     private let illustrations: MobileImageCache
+    private let displayScale: CGFloat
+    private let updates = IllustrationUpdates()
     private let output = NSMutableAttributedString()
     private var size: CGFloat { style.typography.size }
     private var palette: ReaderPalette { style.palette }
 
     init(engine: EddyEngine, item: ItemView, style: MobileTextStyle, translation: TranslationView?,
-         illustrations: MobileImageCache) {
+         illustrations: MobileImageCache, displayScale: CGFloat = 2) {
         self.engine = engine
         self.item = item
         self.style = style
         self.illustrations = illustrations
+        self.displayScale = displayScale
         translations = style.language == .original ? [:] : translation?.segments ?? [:]
     }
 
-    func build(_ doc: DocumentView) -> ReaderArticle {
+    func build(_ doc: DocumentView, openImage: ((Int) -> Void)? = nil) -> ReaderArticle {
         let source = item.mobileSource
         let meta = [source, item.author].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "   ·   ")
         line(meta, .systemFont(ofSize: 13, weight: .semibold), palette.secondary, spacing: 8)
@@ -88,6 +93,8 @@ struct MobileArticleBuilder {
         }
 
         var ranges: [ReaderArticle.Block] = []
+        var images: [ArticleImageItem] = []
+        var hasTables = false
         let projection = style.thread.project(doc.blocks)
         var started = false
         for entry in projection.entries {
@@ -150,18 +157,34 @@ struct MobileArticleBuilder {
                 range = NSRange(location: start, length: 1)
                 append("\n", bodyFont, paragraph, palette.ink)
             case let .image(src, alt, width, height, caption):
-                picture(src, label: alt, width: width, height: height, paragraph: paragraph)
+                picture(src, label: alt, width: width, height: height, paragraph: paragraph, imageIndex: images.count)
+                let original = caption.map(\.text).joined()
+                let translatedCaption = translations[block.id + "#caption"] ?? ""
+                let label = style.language == .translation && !translatedCaption.isEmpty ? translatedCaption : original
+                images.append(ArticleImageItem(id: block.id, src: src, alt: alt, caption: label.isEmpty ? nil : label))
                 range = NSRange(location: start, length: 1)
                 if !caption.isEmpty {
                     paragraph.alignment = .center
                     _ = prose(block.id + "#caption", caption, style.typography.font(size: size * 0.82), paragraph, muted: true)
                 }
             case let .table(rows):
+                hasTables = true
                 let displayed = readerRows(rows, id: block.id, translations: translations,
                                            translationOnly: style.language == .translation,
                                            parse: { engine.translatedRuns(text: $0) })
-                let table = ReaderTable(rows: displayed, style: style) { [engine, illustrations, page = item.url] url in
-                    await illustrations.image(engine: engine, url: url, page: page, pixels: 800)
+                let firstImage = images.count
+                for row in displayed {
+                    for cell in row.cells {
+                        for image in cell.images {
+                            images.append(ArticleImageItem(id: "\(block.id)#image\(images.count - firstImage)",
+                                                           src: image.src, alt: image.alt, caption: nil))
+                        }
+                    }
+                }
+                let table = ReaderTable(rows: displayed, style: style, firstImage: firstImage, openImage: openImage) {
+                    [engine, illustrations, page = item.url, displayScale] url, width in
+                    await illustrations.image(engine: engine, url: url, page: page,
+                                              pixels: Int(ceil(min(width, 680) * displayScale)))
                 }
                 paragraph.lineHeightMultiple = 1
                 output.append(NSAttributedString(attachment: table, attributes: [.paragraphStyle: paragraph]))
@@ -203,7 +226,7 @@ struct MobileArticleBuilder {
             }
         }
         style.typography.typeset(output)
-        return ReaderArticle(text: output, blocks: ranges, fallback: projection.fallback)
+        return ReaderArticle(text: output, blocks: ranges, images: images, hasTables: hasTables, fallback: projection.fallback)
     }
 
     private var bodyFont: UIFont { style.typography.font(size: size) }
@@ -276,9 +299,11 @@ struct MobileArticleBuilder {
     }
 
     private func picture(_ src: String, label: String, width: UInt32? = nil, height: UInt32? = nil,
-                         paragraph: NSParagraphStyle, inline: Bool = false) {
+                         paragraph: NSParagraphStyle, inline: Bool = false, imageIndex: Int? = nil) {
         let attachment = ReaderIllustration(engine: engine, cache: illustrations, source: src, page: item.url,
-                                            label: label, placeholderTint: palette.muted)
+                                            label: label, placeholderTint: palette.muted,
+                                            width: width, height: height, displayScale: displayScale,
+                                            imageIndex: imageIndex, updates: updates)
         let layout = NSMutableParagraphStyle()
         layout.setParagraphStyle(paragraph)
         if inline {
@@ -287,12 +312,34 @@ struct MobileArticleBuilder {
         } else {
             layout.alignment = .center
             layout.lineHeightMultiple = 1
-            if let width, let height, width > 0, height > 0 {
-                attachment.ratio = min(3, max(0.25, CGFloat(height) / CGFloat(width)))
-            }
         }
         output.append(NSAttributedString(attachment: attachment, attributes: [.paragraphStyle: layout]))
         if !inline { append("\n", bodyFont, layout, palette.secondary) }
+    }
+}
+
+/// One short batch per article keeps simultaneous aspect corrections in a
+/// single TextKit editing transaction. Rebuilds replace the attachments.
+final class IllustrationUpdates {
+    private var pending: [Int: ObjectIdentifier] = [:]
+
+    @MainActor
+    func resize(_ attachment: ReaderIllustration, at index: Int, in storage: NSTextStorage) {
+        let scheduled = !pending.isEmpty
+        pending[index] = ObjectIdentifier(attachment)
+        guard !scheduled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12)) { [weak self, weak storage] in
+            guard let self, let storage else { return }
+            let batch = self.pending
+            self.pending.removeAll()
+            storage.beginEditing()
+            defer { storage.endEditing() }
+            for (index, id) in batch where index < storage.length {
+                guard let current = storage.attribute(.attachment, at: index, effectiveRange: nil) as? ReaderIllustration,
+                      ObjectIdentifier(current) == id else { continue }
+                storage.edited(.editedAttributes, range: NSRange(location: index, length: 1), changeInLength: 0)
+            }
+        }
     }
 }
 
@@ -304,19 +351,35 @@ final class ReaderIllustration: NSTextAttachment {
     private let source: String
     private let page: String?
     private let placeholderTint: UIColor
+    private let updates: IllustrationUpdates
+    private let displayScale: CGFloat
     private var task: Task<Void, Never>?
     // Only the bounded cache retains bitmaps as the reader passes them.
     private weak var bitmap: UIImage?
+    private var requestedPixels = 0
+    private var naturalWidth: CGFloat?
+    private var naturalHeight: CGFloat?
+    private var lastMeasuredSize = CGSize.zero
+    private var lineWidth: CGFloat = 0
+    // Inline smilies and media posters have no gallery index.
+    let imageIndex: Int?
     var inlineSize: CGFloat?
     var ratio: CGFloat = 0.625
 
     init(engine: EddyEngine, cache: MobileImageCache, source: String, page: String?, label: String,
-         placeholderTint: UIColor = Theme.uiText3) {
+         placeholderTint: UIColor = Theme.uiText3, width: UInt32? = nil, height: UInt32? = nil,
+         displayScale: CGFloat = 2, imageIndex: Int? = nil, updates: IllustrationUpdates = IllustrationUpdates()) {
         self.engine = engine
         self.cache = cache
         self.source = source
         self.page = page
         self.placeholderTint = placeholderTint
+        self.displayScale = displayScale
+        self.imageIndex = imageIndex
+        self.updates = updates
+        if let width, width > 0 { naturalWidth = CGFloat(width) }
+        if let height, height > 0 { naturalHeight = CGFloat(height) }
+        if let naturalWidth, let naturalHeight { ratio = naturalHeight / naturalWidth }
         super.init(data: nil, ofType: nil)
         accessibilityLabel = label.isEmpty ? "Image" : label
     }
@@ -326,35 +389,68 @@ final class ReaderIllustration: NSTextAttachment {
 
     override func image(for bounds: CGRect, attributes: [NSAttributedString.Key: Any], location: any NSTextLocation,
                         textContainer: NSTextContainer?) -> UIImage? {
-        if let ready = bitmap ?? image { return ready }
+        if let image { return image }
+        let width = lastMeasuredSize.width > 0 ? lastMeasuredSize.width : bounds.width
+        let pixels = max(1, Int(ceil(min(width, 680) * displayScale)))
+        if let bitmap, requestedPixels >= pixels { return bitmap }
         guard task == nil, let manager = textContainer?.textLayoutManager,
-              let storage = (manager.textContentManager as? NSTextContentStorage)?.textStorage else { return nil }
+              let storage = (manager.textContentManager as? NSTextContentStorage)?.textStorage else { return bitmap }
         let index = manager.offset(from: manager.documentRange.location, to: location)
-        let pixels = inlineSize == nil ? 1600 : 128
-        task = Task { @MainActor [weak self, weak storage, cache, engine, source, page] in
-            let result = await cache.image(engine: engine, url: source, page: page, pixels: pixels)
+        task = Task { @MainActor [weak self, weak storage, weak manager, cache, engine, source, page] in
+            let result = await cache.picture(engine: engine, url: source, page: page, pixels: pixels)
             guard let self, !Task.isCancelled else { return }
             self.task = nil
-            // A style, language or article change can replace the whole string.
-            guard let storage, index >= 0, index < storage.length,
+            guard let storage, let manager, index >= 0, index < storage.length,
                   (storage.attribute(.attachment, at: index, effectiveRange: nil) as? ReaderIllustration) === self else { return }
-            if let result, result.size.width > 0, result.size.height > 0 {
-                self.bitmap = result
-                self.ratio = result.size.height / result.size.width
+            let before = self.lastMeasuredSize
+            if let result {
+                self.bitmap = result.image
+                self.requestedPixels = pixels
+                let natural = result.naturalSize
+                self.ratio = natural.height / natural.width
+                // HTML dimensions are CSS points. An absent or exaggerated
+                // width must never enlarge a 1x icon to the column width.
+                self.naturalWidth = min(self.naturalWidth ?? natural.width, natural.width)
+                self.naturalHeight = min(self.naturalHeight ?? natural.height, natural.height)
             } else {
                 self.image = UIImage(systemName: "photo")?.withTintColor(self.placeholderTint, renderingMode: .alwaysOriginal)
             }
-            storage.edited(.editedAttributes, range: NSRange(location: index, length: 1), changeInLength: 0)
+            let after = self.displaySize
+            if abs(after.height - before.height) >= 0.5 {
+                self.updates.resize(self, at: index, in: storage)
+            } else if let start = manager.location(manager.documentRange.location, offsetBy: index),
+                      let fragment = manager.textLayoutFragment(for: start) {
+                if abs(after.width - before.width) >= 0.5 {
+                    // A new inline aspect can shift the following glyphs.
+                    manager.invalidateLayout(for: fragment.rangeInElement)
+                } else {
+                    manager.invalidateRenderingAttributes(for: fragment.rangeInElement)
+                }
+                // Changing rendering attributes alone doesn't redraw an
+                // already composited UITextView fragment on iOS 26.
+                if let canvas = manager.textViewportLayoutController.delegate as? UIView {
+                    let view = canvas as? UITextView ?? canvas.superview as? UITextView
+                    let inset = view?.textContainerInset ?? .zero
+                    let frame = fragment.layoutFragmentFrame.offsetBy(dx: inset.left, dy: inset.top)
+                    canvas.setNeedsDisplay(view.map { canvas.convert(frame, from: $0) } ?? frame)
+                }
+            }
         }
-        return nil
+        return bitmap
+    }
+
+    private var displaySize: CGSize {
+        let aspect = image.map { $0.size.height / $0.size.width } ?? ratio
+        let widthLimit = inlineSize.map { $0 * 2.6 } ?? (image == nil ? min(680, naturalWidth ?? 680) : 32)
+        let heightLimit = inlineSize ?? min(1024, naturalHeight ?? 1024)
+        let width = min(max(1, lineWidth), widthLimit, heightLimit / aspect)
+        return CGSize(width: width, height: width * aspect)
     }
 
     override func attachmentBounds(for attributes: [NSAttributedString.Key: Any], location: any NSTextLocation,
                                    textContainer: NSTextContainer?, proposedLineFragment line: CGRect, position: CGPoint) -> CGRect {
-        let available = max(1, line.width)
-        let aspect = image.map { $0.size.height / $0.size.width } ?? ratio
-        let maxWidth = inlineSize.map { $0 * 2.6 } ?? (image == nil ? 680 : 32)
-        let width = min(available, maxWidth, (inlineSize ?? 1024) / aspect)
-        return CGRect(x: 0, y: inlineSize == nil ? 0 : -3, width: width, height: width * aspect)
+        lineWidth = line.width
+        lastMeasuredSize = displaySize
+        return CGRect(origin: CGPoint(x: 0, y: inlineSize == nil ? 0 : -3), size: lastMeasuredSize)
     }
 }

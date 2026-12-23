@@ -187,19 +187,20 @@ private struct SettingsSizing: PresentationSizing {
 
 private struct ReaderAppearancePage: View {
     @Binding var selection: ReaderAppearance
+    @Environment(\.colorScheme) private var appScheme
     private var preferences = ReaderTypographyPreferences()
 
     var body: some View {
         List {
             Section("Preview") {
-                TypographySample(style: preferences.style, appearance: selection)
+                TypographySample(style: preferences.style, appearance: selection, appScheme: appScheme)
                     .frame(height: 164)
                     .listRowInsets(EdgeInsets())
             }
             Section {
                 AppearanceChoices(selection: $selection) { $0.title }
             } footer: {
-                Text("Auto follows the app’s appearance. Comfort pairs reddish-brown text with a pale yellow-green page.")
+                Text("Auto follows the app’s appearance. Comfort pairs reddish-brown text with warm paper that dims in Dark Mode.")
             }
         }
         .listStyle(.insetGrouped)
