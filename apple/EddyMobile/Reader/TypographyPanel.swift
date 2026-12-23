@@ -33,6 +33,7 @@ struct ReaderTypographyPreferences: DynamicProperty {
 }
 
 struct TypographySettings: View {
+    var appScheme: ColorScheme?
     private var preferences = ReaderTypographyPreferences()
     @AppStorage("app.appearance") private var appAppearance = MobileAppearance.system
     @Environment(\.colorScheme) private var inheritedScheme
@@ -41,7 +42,7 @@ struct TypographySettings: View {
     var body: some View {
         // A sheet opened from Comfort inherits light traits even in a dark app.
         TypographyPanel(style: preferences.style, apply: preferences.apply,
-                        appScheme: appAppearance.scheme ?? systemScheme ?? inheritedScheme)
+                        appScheme: appScheme ?? appAppearance.scheme ?? systemScheme ?? inheritedScheme)
             .background(SceneAppearance(scheme: $systemScheme).allowsHitTesting(false))
     }
 }

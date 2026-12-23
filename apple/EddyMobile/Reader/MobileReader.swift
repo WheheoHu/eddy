@@ -18,8 +18,8 @@ struct MobileReader: View {
     @Environment(\.colorScheme) private var appScheme
 
     var body: some View {
-        OpenReader(input: self, motion: motion)
-            .environment(\.readerPalette, appearance.palette)
+        OpenReader(input: self, motion: motion, appScheme: appScheme)
+            .environment(\.readerPalette, appearance.palette(for: appScheme))
             .environment(\.colorScheme, appearance.scheme ?? appScheme)
             .id(item.id)
             .id(ObjectIdentifier(engine))
@@ -74,6 +74,7 @@ private struct DismissOnCover: ViewModifier {
 }
 
 private struct OpenReader: View {
+    let appScheme: ColorScheme
     let input: MobileReader
     let motion: ReaderMotion
     let previous: ItemView?
@@ -90,10 +91,19 @@ private struct OpenReader: View {
     @Environment(\.readerBar) private var readerBar
     @Environment(\.readerFocus) private var focus
     @Environment(\.readerBarPinned) private var pinned
+    @Environment(\.duoStatusWidth) private var statusWidth
+    private var compactHeader: Bool { statusWidth > 0 && !trackpad }
+    private var topPadding: CGFloat {
+        compactHeader ? max(6, (insets.top - Theme.paneControlSize) / 2) : insets.top + 2
+    }
+    private var topClearance: CGFloat {
+        readerBar == nil && !trackpad ? topPadding + Theme.paneControlSize + 8 : insets.top + 10
+    }
     @Environment(\.readerInlineBrowser) private var inlineBrowser
     @Environment(\.readerTrackpad) private var trackpad
     @State private var page: (browser: BrowserPage, articleSize: CGSize)?
     @State private var browserSheet: BrowserLink?
+    @State private var imageGallery: ArticleImageGallery?
     @State private var session: ReadingSession
     @State private var arrived = false
     @State private var expanded = true
@@ -104,7 +114,8 @@ private struct OpenReader: View {
     @State private var summarySettings = false
     @State private var reload = 0
 
-    init(input: MobileReader, motion: ReaderMotion) {
+    init(input: MobileReader, motion: ReaderMotion, appScheme: ColorScheme) {
+        self.appScheme = appScheme
         self.input = input
         self.motion = motion
         if let turn = motion.turn, turn.target == input.item.id {
@@ -128,7 +139,7 @@ private struct OpenReader: View {
             completion = .idle
             return
         }
-        if !trackpad { withAnimation(animation) { expanded.toggle() } }
+        if !trackpad && !pinned { withAnimation(animation) { expanded.toggle() } }
     }
 
     private func askToFinish() {
@@ -139,9 +150,12 @@ private struct OpenReader: View {
 
     private func finishReading() {
         guard completion == .confirming, input.visible, input.cover == 0 else { return }
-        guard session.markRead() else { completion = .idle; return }
-        Haptics.success()
-        completion = .checked
+        Task {
+            let marked = await session.markRead()
+            guard marked, completion == .confirming else { completion = .idle; return }
+            Haptics.success()
+            completion = .checked
+        }
     }
 
     private var turn: ReaderMotion.Turn? {
@@ -214,19 +228,19 @@ private struct OpenReader: View {
                         .opacity(turn == nil || arrived ? 1 : 0)
                         .allowsHitTesting(false)
                 }
-                if session.resumedRemotely && expanded && !session.showsPDF {
+                if session.showRemoteResumeBanner && expanded && !session.showsPDF {
                     VStack {
                         HStack(spacing: 10) {
                             Text("Continued from another device.").font(.footnote)
                             if session.localPosition != nil {
                                 Button("Go Back") { session.returnToLocalPosition() }
                             }
-                            Button("Dismiss", systemImage: "xmark") { session.resumedRemotely = false }
+                            Button("Dismiss", systemImage: "xmark") { session.showRemoteResumeBanner = false }
                                 .labelStyle(.iconOnly)
                         }
                         .padding(10)
                         .background(Color(uiColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(.top, insets.top + (trackpad ? 0 : Theme.paneControlSize) + 12)
+                        .padding(.top, topClearance)
                         Spacer()
                     }
                 }
@@ -262,6 +276,7 @@ private struct OpenReader: View {
             guard trackpad, input.visible, let actions = buttons else { return }
             buttons = AnyView(DuoTrackpad(session: session, web: page?.browser,
                                           viewport: { motion.viewport }, actions: actions,
+                                          previousID: previous?.id, nextID: next?.id,
                                           turn: { forward in
                                               if let item = forward ? next : previous { navigate(item.id) }
                                           },
@@ -275,6 +290,11 @@ private struct OpenReader: View {
         }
         .onChange(of: pinned) { if pinned { expanded = true } }
         .onChange(of: readerBar) { completion = .idle }
+        .task(id: session.showRemoteResumeBanner) {
+            guard session.showRemoteResumeBanner else { return }
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled { session.showRemoteResumeBanner = false }
+        }
         .task(id: turn?.id) {
             // Normally positioning starts the slide. If a fetch is slow,
             // slide to the loading state instead of freezing the old page.
@@ -294,7 +314,7 @@ private struct OpenReader: View {
             completion = .idle
             if sheet == nil { session.codeMenu = nil }
         }
-        .onChange(of: session.read) { if !session.read { completion = .idle } }
+        .onChange(of: session.readingState) { if !session.finished && completion == .checked { completion = .idle } }
     }
 
     var body: some View {
@@ -304,7 +324,12 @@ private struct OpenReader: View {
             if let target = motion.turn?.target, target != input.item.id || !input.visible {
                 motion.turn = nil
             }
+            if !input.visible { store.deferPendingReload() }
             session.setVisible(input.visible)
+            if input.visible && !session.loading { session.reportInitialViewport() }
+        }
+        .onChange(of: session.switching) {
+            if input.visible && !session.switching && session.atTextEnd { session.reportInitialViewport() }
         }
         .task(id: reload) { if reload > 0 { await session.open() } }
         .onDisappear { session.close(erased: store.erased) }
@@ -315,7 +340,7 @@ private struct OpenReader: View {
             }
         }
         .onChange(of: input.item.starred) { _, value in session.starred = value }
-        .onChange(of: input.item.read) { _, value in session.read = value }
+        .onChange(of: input.item.readingState) { _, value in session.readingState = value }
         .onChange(of: store.aiSettingsChange) { _, change in
             guard !session.loading else { return }
             session.refreshAI(role: change?.role)
@@ -328,6 +353,9 @@ private struct OpenReader: View {
         }
         .onChange(of: session.codeMenu) { _, id in
             if id != nil { sheet = .code }
+        }
+        .fullScreenCover(item: $imageGallery) { gallery in
+            ArticleImageViewer(engine: input.engine, gallery: gallery)
         }
         .sheet(item: $browserSheet) { InAppBrowser(url: $0.url, engine: session.engine) }
         .environment(\.openURL, OpenURLAction { url in
@@ -358,7 +386,7 @@ private struct OpenReader: View {
     }
 
     @ViewBuilder private func canvas(width: CGFloat) -> some View {
-        let top = insets.top + (readerBar == nil && !trackpad ? Theme.paneControlSize : 0) + 10
+        let top = topClearance
         let bottom = trackpad ? 10 : insets.bottom + (readerBar == nil ? ReaderDockLayout.clearance : 10)
         if session.loading || (!session.hasText && session.switching) {
             ProgressView(session.switching ? "Loading Full Text…" : "Loading…")
@@ -377,7 +405,8 @@ private struct OpenReader: View {
                             trackpad: trackpad, width: width,
                             insets: UIEdgeInsets(top: top, left: edge, bottom: bottom + clearance, right: edge),
                             previous: previous, next: next, navigate: navigate,
-                            onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned)
+                            onTap: toggleControls, onScroll: setExpanded, onPositioned: positioned,
+                            onOpenImage: { imageGallery = $0 })
         } else if session.canRecoverFullText {
             ContentUnavailableView {
                 Label(input.item.title, systemImage: "doc.text")
@@ -427,7 +456,7 @@ private struct OpenReader: View {
                 if doc.blocks.contains(where: { $0.commentDepth > 0 }) {
                     threadMenu(doc)
                 }
-                if session.resumedRemotely, session.localPosition != nil {
+                if session.localPosition != nil {
                     Button("Back to This Device’s Position", systemImage: "arrow.uturn.backward") {
                         session.returnToLocalPosition()
                     }
@@ -458,11 +487,16 @@ private struct OpenReader: View {
                 Button("Open in Eddy", systemImage: "safari") { session.browser = BrowserLink(url) }
                 ShareLink(item: url)
             }
-            Button(session.read ? "Mark as Unread" : "Mark as Read",
-                   systemImage: "circle.inset.filled") {
-                Task { await session.setRead(!session.read) }
+            if !session.finished {
+                Button("Mark as Read", systemImage: "checkmark.circle") {
+                    Task { _ = await session.markRead() }
+                }.disabled(session.savingRead)
             }
-            .disabled(session.savingRead)
+            if session.readingState != .unread {
+                Button("Mark as Unread", systemImage: "circle.inset.filled") {
+                    Task { _ = await session.markUnread() }
+                }.disabled(session.savingRead)
+            }
             if let previous {
                 Button("Previous", systemImage: "arrow.up") { navigate(previous.id) }
             }
@@ -533,7 +567,7 @@ private struct OpenReader: View {
         let available = max(0, height - 8)
         let spacing: CGFloat = 6
         let slots = Int((available - spacing) / (Theme.paneControlSize + spacing))
-        let extras = expanded ? slots - 3 - (input.back == nil ? 0 : 1) - (focus == nil ? 0 : 1) : 0
+        let extras = (pinned || expanded) ? slots - 3 - (input.back == nil ? 0 : 1) - (focus == nil ? 0 : 1) : 0
         let layout = ReaderDockLayout(width: 0, hasContents: hasContents, hasText: session.hasText,
                                       fullText: session.fullTextAction != nil, hasSummary: session.summary != nil)
         return ScrollView(.vertical) {
@@ -624,7 +658,8 @@ private struct OpenReader: View {
                     if session.translating || session.switching || session.summarizing { ProgressView().padding(.trailing, 8) }
                     more(layout)
                 }
-                .padding(.top, insets.top + 2)
+                .padding(.top, topPadding)
+                .padding(.trailing, compactHeader ? statusWidth - ReaderDockLayout.margin : 0)
                 .transition(.opacity)
                 .modifier(SlidingControls(track: input.track, surface: .reader, top: true))
             }
@@ -849,7 +884,7 @@ private struct OpenReader: View {
                     MobileAIPage(id: .summary).preferredColorScheme(scheme)
                 }
             case .typography:
-                TypographySettings()
+                TypographySettings(appScheme: appScheme)
             }
         }
         .foregroundStyle(Theme.text1)
@@ -919,6 +954,7 @@ private struct OpenReader: View {
 private struct ReadingFeedback: View {
     @Environment(\.readerPalette) private var palette
     let session: ReadingSession
+    @Environment(\.readerTrackpad) private var trackpad
     let reading: MobileReading
     let previous: ItemView?
     let next: ItemView?
@@ -949,7 +985,9 @@ private struct ReadingFeedback: View {
         let boundary = reading.boundary(next: pull.next)
         let arrow = pull.next ? "arrow.up" : "arrow.down"
         let stop = pull.next ? "arrow.down.to.line" : "arrow.up.to.line"
-        let inset = pull.next ? insets.bottom + ReaderDockLayout.clearance : insets.top + 62
+        let inset = pull.next
+            ? (trackpad ? 12 : insets.bottom + ReaderDockLayout.clearance)
+            : insets.top + (trackpad ? 8 : 62)
         let direction: CGFloat = pull.next ? 1 : -1
         // Move quickly out of the safe area, then slow down as the circle
         // grows. Only the change from circle to capsule gets a spring.
@@ -1154,10 +1192,15 @@ private struct ReadingProgress: View {
         let press = LongPressGesture(minimumDuration: 0.45)
         Group {
             if vertical {
-                Button(action: toggle) { ring }
-                    .buttonStyle(DockIconButtonStyle())
-                    .highPriorityGesture(press.onEnded { _ in hold() })
-                    .accessibilityLabel(expanded ? "Hide extra reading controls" : "Show extra reading controls")
+                // The pinned rail has no tap action. Give the entire slot to
+                // the hold so a button release cannot dismiss its confirmation.
+                ring.frame(width: width, height: Theme.paneControlSize)
+                    .contentShape(Circle())
+                    .onLongPressGesture(minimumDuration: 0.45, perform: hold)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Reading progress")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(.default, hold)
             } else {
                 // A release after a hold cannot toggle the dock or confirm the action.
                 ring.frame(width: width, height: ReaderDockLayout.height)

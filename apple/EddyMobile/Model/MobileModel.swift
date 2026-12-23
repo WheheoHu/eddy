@@ -171,7 +171,10 @@ final class MobileModel {
 
     @ObservationIgnored private var shelfCache: (key: ShelfKey, items: [MobileVolume])?
 
-    func shelf(_ browsing: PaneBrowsing) -> [MobileVolume] {
+    func shelf(_ browsing: PaneBrowsing, keep: Set<String> = []) -> [MobileVolume] {
+        if browsing.scope == .reading && !keep.isEmpty {
+            return browsing.volumes(volumes, in: .reading, keep: keep)
+        }
         let key = ShelfKey(revision: revision, mode: browsing.mode, scope: browsing.scope,
                            reading: browsing.readingScope, sort: browsing.sort)
         if let cached = shelfCache, cached.key == key { return cached.items }
@@ -212,10 +215,25 @@ final class MobileModel {
         await reload()
     }
 
-    func changed() {
+    func changed() { scheduleReload(after: .milliseconds(150)) }
+
+    // Final progress notifications can arrive in the middle of a pane slide.
+    // Coalesce with earlier samples and keep the list stable until it settles.
+    func readerChanged() {
+        pending?.cancel()
+        pending = nil
+        scheduleReload(after: .milliseconds(340))
+    }
+
+    func deferPendingReload() {
+        if pending != nil { readerChanged() }
+    }
+
+    private func scheduleReload(after delay: Duration) {
         guard !erased, pending == nil else { return }
         pending = Task {
-            try? await Task.sleep(for: .milliseconds(150))
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
             pending = nil
             await reload()
         }
@@ -329,7 +347,7 @@ final class MobileModel {
     // capture just the matching unread IDs before asking for confirmation.
     private func starredRequest(sources: Set<String>) throws -> MobileMarkAllRequest {
         guard let engine else { throw CancellationError() }
-        let query = ItemQueryView(filter: .starred, unreadOnly: true, keep: [], limit: .max, offset: 0)
+        let query = ItemQueryView(filter: .starred, unreadOnly: false, readingState: .unread, keep: [], limit: .max, offset: 0)
         return .starred(ids: try engine.items(query: query).compactMap { item in
             guard item.kind == .feed, let id = item.sourceId, sources.contains(id) else { return nil }
             return item.id
@@ -343,10 +361,8 @@ final class MobileModel {
             case let .list(filter, _, until):
                 _ = try await engine.markAllRead(filter: filter, until: until)
             case let .starred(ids):
-                for id in ids {
-                    guard !erased else { return false }
-                    try await engine.setRead(itemId: id, read: true)
-                }
+                guard !erased else { return false }
+                try await Task.detached(priority: .userInitiated) { try engine.markRead(itemIds: ids) }.value
             }
             await reload()
             return true

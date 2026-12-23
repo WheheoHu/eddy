@@ -5,7 +5,7 @@ struct MobileArticles: View {
     @Environment(MobileModel.self) private var model
     let scope: PaneScope
     let starred: Bool
-    let unread: Bool
+    let readingState: ReadingState?
     let keep: Set<String>
     let selectedID: String?
     let open: (MobileReading) -> Void
@@ -31,7 +31,8 @@ struct MobileArticles: View {
         default: filter = starred ? .starred : .all
         }
         return Request(revision: model.articleRevision,
-                       query: ItemQueryView(filter: filter, unreadOnly: unread, keep: unread ? keep.sorted() : [],
+                       query: ItemQueryView(filter: filter, unreadOnly: false, readingState: readingState,
+                                            keep: readingState == nil ? [] : keep.sorted(),
                                             limit: limit + 1, offset: 0))
     }
 
@@ -42,15 +43,22 @@ struct MobileArticles: View {
                     Button {
                         open(MobileReading(item: item, contents: rows, hasMore: more))
                     } label: {
-                        ArticleRow(item: item, selected: item.id == selectedID)
+                        ArticleRow(item: item, selected: item.id == selectedID, showCompletion: readingState == .reading)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button(item.starred ? "Remove Star" : "Star", systemImage: item.starred ? "star.slash" : "star") {
                             edit { try await model.engine?.setStarred(itemId: item.id, starred: !item.starred) }
                         }
-                        Button(item.read ? "Mark Unread" : "Mark Read", systemImage: "circle.inset.filled") {
-                            edit { try await model.engine?.setRead(itemId: item.id, read: !item.read) }
+                        if item.readingState != .read {
+                            Button("Mark as Read", systemImage: "checkmark.circle") {
+                                edit { try model.engine?.markRead(itemIds: [item.id]) }
+                            }
+                        }
+                        if item.readingState != .unread {
+                            Button("Mark as Unread", systemImage: "circle.inset.filled") {
+                                edit { try model.engine?.markUnread(itemIds: [item.id]) }
+                            }
                         }
                         if item.kind == .feed, let sourceID = item.sourceId, let feed = model.sourcesByID[sourceID] {
                             Divider()
@@ -77,7 +85,7 @@ struct MobileArticles: View {
                     ProgressView()
                 } else if failed || model.status == nil {
                     Button("Try Again") { model.changed() }.paneAction()
-                } else if !starred, !unread, scope == .all, model.feeds.isEmpty, model.volumes.isEmpty {
+                } else if !starred, readingState == nil, scope == .all, model.feeds.isEmpty, model.volumes.isEmpty {
                     ContentUnavailableView {
                         Label("Start Reading", systemImage: "books.vertical")
                     } description: {
@@ -89,7 +97,7 @@ struct MobileArticles: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView(unread ? "All Caught Up" : "No Articles", systemImage: "tray")
+                    ContentUnavailableView(readingState == .unread ? "All Caught Up" : "No Articles", systemImage: "tray")
                 }
             }
         }
@@ -161,7 +169,8 @@ struct MobileSubscriptionMenu: View {
 private struct ArticleRow: View {
     let item: ItemView
     let selected: Bool
-    private var started: Bool { item.progress > 0.02 && !item.finished }
+    let showCompletion: Bool
+    private var started: Bool { item.readingState == .reading }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -171,8 +180,10 @@ private struct ArticleRow: View {
                     Circle().trim(from: 0, to: item.progress)
                         .stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
-                } else if !item.read {
+                } else if item.readingState == .unread {
                     Circle().fill(Theme.accent).frame(width: 8, height: 8)
+                } else if showCompletion {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
                 }
             }
             .frame(width: 11, height: 11).frame(width: 14, height: 18)
@@ -189,9 +200,9 @@ private struct ArticleRow: View {
                     }
                 }
                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.text2)
-                ArticlePreview(title: item.title, excerpt: item.excerpt, read: item.read)
+                ArticlePreview(title: item.title, excerpt: item.excerpt, read: item.readingState == .read)
                 if started {
-                    Text("\(Int(item.progress * 100))% read").font(.caption).foregroundStyle(Theme.accent)
+                    Text("\(max(1, Int(item.progress * 100)))% read").font(.caption).foregroundStyle(Theme.accent)
                 }
             }
         }

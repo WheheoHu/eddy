@@ -424,7 +424,7 @@ final class MobileTests: XCTestCase {
     }
 
     @MainActor
-    private func pdfFixture() throws -> (URL, () throws -> EddyEngine) {
+    private func pdfFixture(pages: Int = 4) throws -> (URL, () throws -> EddyEngine) {
         let id = UUID().uuidString
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         let data = root.appendingPathComponent("library")
@@ -443,7 +443,7 @@ final class MobileTests: XCTestCase {
         let file = root.appendingPathComponent("Field Notes.pdf")
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 320, height: 480))
         try renderer.writePDF(to: file) { context in
-            for page in 1...4 {
+            for page in 1...pages {
                 context.beginPage()
                 ("Field notes, page \(page)" as NSString).draw(at: CGPoint(x: 24, y: 36),
                                                               withAttributes: [.font: UIFont.systemFont(ofSize: 16)])
@@ -451,6 +451,44 @@ final class MobileTests: XCTestCase {
         }
 
         return (file, open)
+    }
+
+    @MainActor
+    func testReadingFilterKeepsFinishedItemsOnlyForTheCurrentVisit() async throws {
+        let (file, open) = try pdfFixture()
+        let engine = try open()
+        let id = try await engine.importFile(path: file.path).itemId
+        func results(_ state: ReadingState, keep: [String] = []) throws -> [String] {
+            let query = ItemQueryView(filter: .all, unreadOnly: false, readingState: state, keep: keep, limit: 20, offset: 0)
+            return try engine.items(query: query).map(\.id)
+        }
+        XCTAssertEqual(try results(.unread), [id])
+        _ = try engine.recordPageProgress(itemId: id, page: 1, pageCount: 4, force: true)
+        XCTAssertTrue(try results(.unread).isEmpty)
+        XCTAssertEqual(try results(.reading), [id])
+        try engine.markRead(itemIds: [id])
+        XCTAssertTrue(try results(.reading).isEmpty)
+        XCTAssertEqual(try results(.reading, keep: [id]), [id])
+        XCTAssertEqual(try results(.read), [id])
+        try engine.markUnread(itemIds: [id])
+        XCTAssertEqual(try results(.unread), [id])
+    }
+
+    @MainActor
+    func testSinglePagePDFCompletesAndCanBeReset() async throws {
+        let (file, open) = try pdfFixture(pages: 1)
+        let engine = try open()
+        let id = try await engine.importFile(path: file.path).itemId
+        let reader = ReadingSession(engine: engine, item: try XCTUnwrap(engine.item(id: id)), changed: {})
+        await reader.open()
+        await reader.writing?.value
+        XCTAssertTrue(reader.finished)
+        XCTAssertEqual(try engine.item(id: id)?.readingState, .read)
+        let reset = await reader.markUnread()
+        XCTAssertTrue(reset)
+        reader.close()
+        XCTAssertEqual(try engine.item(id: id)?.readingState, .unread)
+        XCTAssertEqual(try engine.item(id: id)?.progress, 0)
     }
 
     @MainActor
@@ -480,18 +518,20 @@ final class MobileTests: XCTestCase {
             let reader = ReadingSession(engine: engine, item: item, changed: {})
             await reader.open()
             let opened = try XCTUnwrap(engine.item(id: itemID))
-            XCTAssertTrue(opened.read)
+            XCTAssertEqual(opened.readingState, .unread)
             XCTAssertFalse(opened.finished)
 
             reader.showPage(1)
-            XCTAssertTrue(reader.markRead())
+            let success = await reader.markRead()
+            XCTAssertTrue(success)
             reader.close()
-            XCTAssertFalse(reader.markRead())
+            let afterClose = await reader.markRead()
+            XCTAssertFalse(afterClose)
         }
 
         let reopened = try open()
         let saved = try XCTUnwrap(reopened.item(id: itemID))
-        XCTAssertTrue(saved.read)
+        XCTAssertEqual(saved.readingState, .read)
         XCTAssertTrue(saved.finished)
         XCTAssertEqual(try reopened.resumePoint(itemId: itemID)?.page, 1)
     }
@@ -516,6 +556,7 @@ final class MobileTests: XCTestCase {
         await reader.toggleStar()
         reader.showPage(1)
         reader.close()
+        await reader.writing?.value
 
         await model.reload()
         XCTAssertEqual(model.starredCount, 1)
@@ -959,8 +1000,9 @@ extension MobileTests {
         override func leaveTranslation(itemId: String) { leaves.append(itemId) }
         override func recordProgressVersioned(itemId: String, expectedHash: String, blockId: String,
                                               offset: UInt32, atEnd: Bool, force: Bool) throws -> Double? {
+            XCTAssertFalse(Thread.isMainThread)
             progressHash = expectedHash
-            return nil
+            return atEnd ? 1 : 0.001
         }
         override func readingMode(itemId: String, hash: String) -> String? { modes[itemId + hash] }
         override func rememberMode(itemId: String, hash: String, mode: String) throws { modes[itemId + hash] = mode }
@@ -1274,6 +1316,33 @@ extension MobileTests {
     }
 
     @MainActor
+    func testTrackpadPullAccumulatesOnlyExcessTravelAndReverses() {
+        let view = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.contentSize = CGSize(width: 300, height: 800)
+        view.contentInset = UIEdgeInsets(top: 30, left: 0, bottom: 10, right: 0)
+        let driver = DuoScrollDriver()
+        func pan(_ delta: CGFloat) -> ReadingPull? {
+            driver.pan(delta, in: view, previousID: "before", nextID: "after")
+        }
+        driver.seek(0, in: view)
+        XCTAssertNil(pan(-24))
+        XCTAssertEqual(pan(-71)?.armed, false)
+        XCTAssertEqual(pan(-1)?.armed, true)
+        XCTAssertEqual(pan(1)?.targetID, "before")
+        XCTAssertNil(pan(100))
+        XCTAssertEqual(view.contentOffset.y, -25)
+        XCTAssertNil(pan(435 + 20))
+        XCTAssertEqual(pan(72)?.targetID, "after")
+        XCTAssertEqual(pan(1)?.armed, true)
+        XCTAssertEqual(view.contentOffset.y, 410)
+        driver.stop()
+        XCTAssertNil(pan(5))
+        XCTAssertNil(driver.pan(120, in: view, previousID: "before", nextID: nil))
+        XCTAssertNil(pan(-10))
+        XCTAssertEqual(view.contentOffset.y, 400)
+    }
+
+    @MainActor
     func testDuoTrackpadStaysWithinVisibleContent() {
         let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
         scroll.contentSize = CGSize(width: 500, height: 1200)
@@ -1303,10 +1372,10 @@ extension MobileTests {
         }
         XCTAssertEqual(columns(470).previewWidth(translation: -60, canRead: true), 410)
         XCTAssertEqual(columns(410).listWidth, 410)
-        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: false), 280)
+        XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: false), 332)
         XCTAssertEqual(columns(410).previewWidth(translation: -300, canRead: true), 110)
         XCTAssertEqual(columns(410).previewWidth(translation: -500, canRead: true), 0)
-        XCTAssertEqual(columns(410).previewWidth(translation: -130, canRead: true), 280)
+        XCTAssertEqual(columns(410).previewWidth(translation: -78, canRead: true), 332)
         XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 0), 410)
         XCTAssertEqual(columns(410).expandedListWidth(sidebar: 336, progress: 1) + 336, size.width)
         XCTAssertEqual(columns(800).listWidth + columns(800).gap, size.width - 380)
@@ -1339,8 +1408,8 @@ extension MobileTests {
             XCTAssertEqual(columns.clampedSidebarWidth(210), 320)
             XCTAssertEqual(columns.clampedSidebarWidth(393), 393)
             let widest = columns.clampedSidebarWidth(900)
-            XCTAssertEqual(widest, width - 280)
-            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 1), 280)
+            XCTAssertEqual(widest, width - 332)
+            XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 1), 332)
             XCTAssertEqual(columns.expandedListWidth(sidebar: widest, progress: 0), columns.listWidth)
         }
     }
@@ -1358,6 +1427,7 @@ extension MobileTests {
         reader.report(block: "first", offset: 4)
         engine.backgroundFinished = true
         reader.setVisible(false)
+        await reader.writing?.value
         XCTAssertEqual(engine.progressHash, "v1")
         for _ in 0..<100 where reader.translation == nil { try await Task.sleep(for: .milliseconds(10)) }
         reader.setVisible(true)
@@ -1387,7 +1457,7 @@ extension MobileTests {
         defer { engine.translationGate.continuation.finish() }
         let store = MobileModel(engine: engine)
         let next = ItemView(id: "second", kind: .feed, format: .article, title: "Next", url: nil,
-                            author: nil, sourceId: nil, sourceTitle: nil, publishedAt: 0, read: true,
+                            author: nil, sourceId: nil, sourceTitle: nil, publishedAt: 0, readingState: .unread, read: false,
                             starred: false, progress: 0, finished: false, excerpt: nil, lang: nil,
                             textLen: 1000, seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
         func surface(_ item: ItemView, visible: Bool) -> some View {
@@ -1616,12 +1686,14 @@ extension MobileTests {
                                         device: "Another device", fromOtherDevice: true, localBlockId: "b2", localOffset: 3)
         let session = makeReader(engine)
         await session.open()
-        XCTAssertTrue(session.resumedRemotely)
+        XCTAssertTrue(session.showRemoteResumeBanner)
         XCTAssertEqual(session.textTarget?.block, "b40")
+        session.showRemoteResumeBanner = false
+        XCTAssertEqual(session.localPosition?.block, "b2")
         session.thread = ThreadViewOptions(opOnly: true, collapsed: ["b2"])
         session.returnToLocalPosition()
         XCTAssertEqual(session.thread, ThreadViewOptions())
-        XCTAssertFalse(session.resumedRemotely)
+        XCTAssertFalse(session.showRemoteResumeBanner)
         XCTAssertEqual(session.textTarget?.block, "b2")
         XCTAssertEqual(session.textTarget?.offset, 3)
         session.flush()
@@ -1746,7 +1818,7 @@ extension MobileTests {
 
     private var readerItem: ItemView {
         ItemView(id: "story", kind: .feed, format: .article, title: "Example", url: "https://example.invalid/story", author: nil,
-                 sourceId: nil, sourceTitle: nil, publishedAt: 0, read: true, starred: false,
+                 sourceId: nil, sourceTitle: nil, publishedAt: 0, readingState: .unread, read: false, starred: false,
                  progress: 0, finished: false, excerpt: nil, lang: nil, textLen: 1000, seriesId: nil,
                  chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
     }
@@ -1758,13 +1830,13 @@ extension MobileTests {
         engine.linkOnly = true
         let item = ItemView(id: "story", kind: .feed, format: .article, title: "Only a link",
                             url: "https://example.invalid/article", author: nil, sourceId: "one", sourceTitle: nil,
-                            publishedAt: 0, read: false, starred: false, progress: 0, finished: false, excerpt: nil,
+                            publishedAt: 0, readingState: .unread, read: false, starred: false, progress: 0, finished: false, excerpt: nil,
                             lang: nil, textLen: 0, seriesId: nil, chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
         return ReadingSession(engine: engine, item: item, changed: {})
     }
 
     @MainActor
-    func testLinkOnlySubscriptionAppliesFullTextBeforeMarkingRead() async {
+    func testLinkOnlySubscriptionAppliesFullTextWithoutMarkingRead() async {
         let engine = ReaderEngine(noHandle: .init())
         engine.fetchFullText = true
         let reader = makeReader(engine, linkOnly: true)
@@ -1777,7 +1849,7 @@ extension MobileTests {
         XCTAssertEqual(reader.document?.origin, .extracted)
         XCTAssertEqual(engine.ruleRuns, 1)
         XCTAssertEqual(engine.manualFetches, 0)
-        XCTAssertEqual(engine.readWrites, 1)
+        XCTAssertEqual(engine.readWrites, 0)
         reader.close()
     }
 
@@ -1856,7 +1928,7 @@ extension MobileTests {
         let reader = makeReader(engine, linkOnly: true)
         await reader.open()
         XCTAssertTrue(reader.canRecoverFullText)
-        XCTAssertFalse(reader.read)
+        XCTAssertEqual(reader.readingState, .unread)
         XCTAssertEqual(engine.ruleRuns, 1)
         XCTAssertNil(reader.failure)
         XCTAssertEqual(engine.manualFetches, 0)
@@ -1866,8 +1938,8 @@ extension MobileTests {
         await reader.applyRules()
         XCTAssertTrue(reader.hasText)
         XCTAssertEqual(reader.language, reader.preferred)
-        XCTAssertTrue(reader.read)
-        XCTAssertEqual(engine.readWrites, 1)
+        XCTAssertEqual(reader.readingState, .unread)
+        XCTAssertEqual(engine.readWrites, 0)
         reader.close()
     }
 
@@ -1891,7 +1963,7 @@ extension MobileTests {
             XCTAssertTrue(reader.hasText)
             XCTAssertNil(reader.failure)
             XCTAssertEqual(reader.fullTextAction, .refresh)
-            XCTAssertEqual(engine.readWrites, 1)
+            XCTAssertEqual(engine.readWrites, 0)
             XCTAssertEqual(engine.manualFetches, 2)
             reader.close()
         }
@@ -1958,17 +2030,54 @@ extension MobileTests {
     }
 
     @MainActor
-    func testReaderCompletionReversesOnScrollAndResize() {
+    func testSingleScreenArticleReportsImmediatelyAndOnlyOnce() async {
         let reader = makeReader(ReaderEngine(noHandle: .init()))
-        XCTAssertTrue(reader.read)
+        await reader.open()
+        reader.updateViewport(offset: 0, limit: 0)
+        reader.reportInitialViewport()
+        await reader.writing?.value
+        XCTAssertEqual(reader.readingState, .read)
+        reader.readingState = .unread
+        reader.reportInitialViewport()
+        await reader.writing?.value
+        XCTAssertEqual(reader.readingState, .unread)
+        reader.close()
+    }
+
+    @MainActor
+    func testReaderOnlyFinishesAfterReportingTheEnd() async {
+        let reader = makeReader(ReaderEngine(noHandle: .init()))
+        await reader.open()
+        XCTAssertEqual(reader.readingState, .unread)
+        reader.updateViewport(offset: 2, limit: 2400)
+        reader.report(block: "first", offset: 1)
+        reader.setVisible(false)
+        await reader.writing?.value
+        XCTAssertEqual(reader.readingState, .reading)
+        reader.setVisible(true)
+        reader.updateViewport(offset: 2400, limit: 2400)
+        reader.report(block: "first", offset: 10)
+        await reader.writing?.value
+        XCTAssertTrue(reader.finished)
+        reader.updateViewport(offset: 0, limit: 2400)
+        XCTAssertTrue(reader.finished)
+        reader.close()
+    }
+
+    @MainActor
+    func testReaderResizeAloneCannotChangeCompletion() {
+        let reader = makeReader(ReaderEngine(noHandle: .init()))
+        XCTAssertEqual(reader.readingState, .unread)
         XCTAssertFalse(reader.finished)
         reader.updateViewport(offset: 890, limit: 860)
-        XCTAssertTrue(reader.finished)
+        XCTAssertTrue(reader.atTextEnd)
+        XCTAssertFalse(reader.finished)
         reader.updateViewport(offset: 430, limit: 860)
         XCTAssertEqual(reader.progress, 0.5)
         XCTAssertFalse(reader.finished)
         reader.updateViewport(offset: -50, limit: 0)
-        XCTAssertTrue(reader.finished)
+        XCTAssertTrue(reader.atTextEnd)
+        XCTAssertFalse(reader.finished)
         reader.updateViewport(offset: 0, limit: 860)
         XCTAssertFalse(reader.finished)
         XCTAssertFalse(reader.atTextEnd)
@@ -2161,12 +2270,23 @@ extension MobileTests {
         }
         override func itemCount(query: ItemQueryView) throws -> UInt32 { 0 }
         override func items(query: ItemQueryView) throws -> [ItemView] {
-            query.filter == .starred && query.unreadOnly ? stars : []
+            query.filter == .starred && query.readingState == .unread ? stars : []
         }
-        override func setRead(itemId: String, read: Bool) async throws {
-            XCTAssertTrue(read)
-            reads.append(itemId)
+        override func markRead(itemIds: [String]) throws {
+            reads.append(contentsOf: itemIds)
         }
+    }
+
+    @MainActor
+    func testCoverDefersPendingReloadAndCoalescesFinalProgress() async throws {
+        let model = MobileModel(engine: MarkAllEngine(noHandle: .init()))
+        model.changed()
+        model.deferPendingReload()
+        model.readerChanged()
+        try await Task.sleep(for: .milliseconds(265))
+        XCTAssertEqual(model.articleRevision, 0)
+        for _ in 0..<50 where model.articleRevision == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(model.articleRevision, 1)
     }
 
     @MainActor
@@ -2242,7 +2362,7 @@ extension MobileTests {
     func testStarredInAFeedDoesNotMarkOtherFeedsOrNewArrivals() async throws {
         func story(_ id: String, _ source: String) -> ItemView {
             ItemView(id: id, kind: .feed, format: .article, title: id, url: nil, author: nil,
-                     sourceId: source, sourceTitle: nil, publishedAt: 0, read: false, starred: true,
+                     sourceId: source, sourceTitle: nil, publishedAt: 0, readingState: .unread, read: false, starred: true,
                      progress: 0, finished: false, excerpt: nil, lang: nil, textLen: 0, seriesId: nil,
                      chapterIndex: nil, chapterLevel: 0, lastReadAt: nil)
         }

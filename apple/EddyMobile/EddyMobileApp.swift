@@ -38,6 +38,10 @@ enum ReaderFixture {
                 return MobileReading(item: item, contents: [notes, item])
             }
         }
+        if ProcessInfo.processInfo.environment["EDDY_TEST_READER_NEIGHBOR"] == "1" {
+            let short = try await engine.saveSelection(body: "Crossing the bridge\n\nThe far bank is quiet.", sourceUrl: nil)
+            return MobileReading(item: item, contents: [short, item])
+        }
         return MobileReading(item: item, contents: [item])
     }
 }

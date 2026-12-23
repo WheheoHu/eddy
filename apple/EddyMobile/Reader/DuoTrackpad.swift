@@ -11,6 +11,7 @@ final class DuoScrollDriver {
     private var timer: CADisplayLink?
     private var lastTime: CFTimeInterval = 0
     private var velocity: CGFloat = 0
+    private var overscroll: CGFloat = 0
 
     static func range(_ view: UIScrollView) -> ClosedRange<CGFloat> {
         let start = -view.adjustedContentInset.top
@@ -28,6 +29,7 @@ final class DuoScrollDriver {
         timer?.invalidate()
         timer = nil
         moving = nil
+        overscroll = 0
     }
 
     func seek(_ fraction: Double, in view: UIScrollView) {
@@ -63,6 +65,21 @@ final class DuoScrollDriver {
         return true
     }
 
+    // Keep excess finger travel outside the clamped viewport. Reversing a
+    // pull first unwinds the excess, then resumes normal scrolling.
+    func pan(_ delta: CGFloat, in view: UIScrollView, previousID: String?, nextID: String?) -> ReadingPull? {
+        let bounds = Self.range(view)
+        let proposed = view.contentOffset.y + delta + overscroll
+        move(delta + overscroll, in: view)
+        overscroll = proposed - min(bounds.upperBound, max(bounds.lowerBound, proposed))
+        guard overscroll != 0 else { return nil }
+        guard (overscroll > 0 ? nextID : previousID) != nil else {
+            overscroll = 0
+            return nil
+        }
+        return ReadingPull(offset: overscroll, limit: 0, previousID: previousID, nextID: nextID)
+    }
+
     func coast(_ speed: CGFloat, in view: UIScrollView) {
         stop()
         guard abs(speed) > 40 else { return }
@@ -94,6 +111,10 @@ final class DuoScrollDriver {
 
 private struct PadSurface: UIViewRepresentable {
     let driver: DuoScrollDriver
+    let session: ReadingSession
+    let previousID: String?
+    let nextID: String?
+    let canPull: Bool
     let scroll: () -> UIScrollView?
     let turn: (Bool) -> Void
 
@@ -116,25 +137,44 @@ private struct PadSurface: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError() }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            pad.driver.stop()
+            clearPull()
             pad.scroll()?.stopScrollingAndZooming()
             super.touchesBegan(touches, with: event)
         }
 
         @objc private func panned(_ gesture: UIPanGestureRecognizer) {
-            guard let scroll = pad.scroll() else { return }
+            guard let scroll = pad.scroll() else { clearPull(); return }
             switch gesture.state {
             case .began, .changed:
-                pad.driver.move(-gesture.translation(in: self).y, in: scroll)
+                let delta = -gesture.translation(in: self).y
                 gesture.setTranslation(.zero, in: self)
+                pad.session.showRemoteResumeBanner = false
+                if pad.canPull {
+                    let pull = pad.driver.pan(delta, in: scroll, previousID: pad.previousID, nextID: pad.nextID)
+                    if pull?.armed == true && pad.session.pull?.armed != true { Haptics.medium() }
+                    if pull != pad.session.pull { pad.session.pull = pull }
+                } else {
+                    pad.driver.move(delta, in: scroll)
+                }
             case .ended:
-                pad.driver.coast(-gesture.velocity(in: self).y, in: scroll)
-            default: pad.driver.stop()
+                let pull = pad.session.pull
+                clearPull()
+                if pad.canPull, let pull, pull.armed, pull.targetID == (pull.next ? pad.nextID : pad.previousID) {
+                    pad.turn(pull.next)
+                } else if pull == nil {
+                    pad.driver.coast(-gesture.velocity(in: self).y, in: scroll)
+                }
+            default: clearPull()
             }
         }
 
-        @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
+        private func clearPull() {
             pad.driver.stop()
+            pad.session.pull = nil
+        }
+
+        @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
+            clearPull()
             pad.turn(gesture.direction == .left)
         }
     }
@@ -171,6 +211,8 @@ struct DuoTrackpad: View {
     let web: BrowserPage?
     let viewport: () -> UIView?
     let actions: AnyView
+    let previousID: String?
+    let nextID: String?
     let turn: (Bool) -> Void
     let confirming: Bool
     let checked: Bool
@@ -180,6 +222,7 @@ struct DuoTrackpad: View {
     @Environment(\.paneInsets) private var insets
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var driver = DuoScrollDriver()
+    @GestureState private var scrubbing = false
     @State private var webProgress = WebScrollProgress()
 
     private func scroll() -> UIScrollView? {
@@ -201,6 +244,7 @@ struct DuoTrackpad: View {
     }
 
     private func seek(_ value: Double) {
+        session.showRemoteResumeBanner = false
         driver.stop()
         if let pageCount {
             let index = Int((value * Double(pageCount - 1)).rounded())
@@ -217,37 +261,14 @@ struct DuoTrackpad: View {
                 .labelStyle(.iconOnly)
                 .foregroundStyle(Theme.text1)
                 .tint(Theme.accent)
-            PadSurface(driver: driver, scroll: scroll, turn: turn)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .fill(Theme.track)
-                        .stroke(Theme.line, lineWidth: 1)
+            HStack(spacing: 10) {
+                surface
+                VStack(spacing: 6) {
+                    scrubber
+                    completion
                 }
-                .overlay {
-                    VStack(spacing: 14) {
-                        Image(systemName: "chevron.up")
-                        Image(systemName: "hand.draw").font(.system(size: 30, weight: .light))
-                        Image(systemName: "chevron.down")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.text3)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Reading trackpad")
-                .accessibilityIdentifier("Duo.trackpad")
-                .accessibilityHint("Swipe vertically to scroll. Swipe left or right with two fingers to change articles.")
-                .accessibilityAdjustableAction { direction in
-                    if let view = scroll() {
-                        driver.stop()
-                        driver.move(view.bounds.height * (direction == .increment ? 0.8 : -0.8), in: view)
-                    }
-                }
-                .accessibilityAction(named: "Previous") { turn(false) }
-                .accessibilityAction(named: "Next") { turn(true) }
-            progress
+                .frame(width: 44)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 12)
@@ -256,49 +277,113 @@ struct DuoTrackpad: View {
         .background(Theme.page)
         .onChange(of: web?.view.scrollView, initial: true) { _, view in
             driver.stop()
+            session.pull = nil
             webProgress.attach(view)
         }
-        .onChange(of: session.showsPDF) { driver.stop() }
-        .onDisappear { driver.stop(); webProgress.attach(nil) }
+        .onChange(of: session.showsPDF) { driver.stop(); session.pull = nil }
+        .onDisappear { driver.stop(); session.pull = nil; webProgress.attach(nil) }
     }
 
-    private var progress: some View {
-        HStack(spacing: 10) {
-            if !confirming {
-                Slider(value: Binding(get: { fraction }, set: seek), in: 0...1) { editing in
-                    if editing, let view = scroll() { driver.beginScrubbing(view) }
-                }
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Reading position")
-                    .accessibilityIdentifier("Duo.scrubber")
-                let value = pageCount.map { "\(session.page + 1) / \($0)" }
-                    ?? fraction.formatted(.percent.precision(.fractionLength(0)))
-                Group {
-                    if checked {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
-                    } else {
-                        Text(value)
-                    }
-                }
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Theme.text1)
-                .frame(minWidth: 48, minHeight: 44)
-                .contentShape(Rectangle())
-                .onLongPressGesture(minimumDuration: 0.45) { driver.stop(); hold() }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Reading progress")
-                .accessibilityValue(checked ? "Completed" : value)
-                .accessibilityIdentifier("Duo.progress")
-                .accessibilityAction(named: "Mark as Read", hold)
-            } else {
-                ReadConfirmation(title: "Mark as Read", confirm: confirm, cancel: cancel)
-                    .frame(width: 154)
-                    .paneGlass(interactive: true)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .trailing)))
+    private var surface: some View {
+        PadSurface(driver: driver, session: session, previousID: previousID, nextID: nextID,
+                   canPull: web == nil && !session.showsPDF && session.hasText, scroll: scroll, turn: turn)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                    .fill(Theme.track)
+                    .stroke(Theme.line, lineWidth: 1)
             }
+            .overlay {
+                VStack(spacing: 14) {
+                    Image(systemName: "chevron.up")
+                    Image(systemName: "hand.draw").font(.system(size: 30, weight: .light))
+                    Image(systemName: "chevron.down")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.text3)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Reading trackpad")
+            .accessibilityIdentifier("Duo.trackpad")
+            .accessibilityHint("Swipe vertically to scroll. Swipe left or right with two fingers to change articles.")
+            .accessibilityAdjustableAction { direction in
+                if let view = scroll() {
+                    session.showRemoteResumeBanner = false
+                    driver.stop()
+                    driver.move(view.bounds.height * (direction == .increment ? 0.8 : -0.8), in: view)
+                }
+            }
+            .accessibilityAction(named: "Previous") { turn(false) }
+            .accessibilityAction(named: "Next") { turn(true) }
+    }
+
+    private var position: String {
+        pageCount.map { "\(session.page + 1) / \($0)" }
+            ?? fraction.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private var scrubber: some View {
+        GeometryReader { geo in
+            let radius: CGFloat = 11
+            let length = max(1, geo.size.height - 2 * radius)
+            let fill = length * fraction
+            ZStack(alignment: .top) {
+                Capsule().fill(Theme.track).frame(width: 5, height: length)
+                Capsule().fill(Theme.accent).frame(width: 5, height: fill)
+                Circle().fill(Theme.accent)
+                    .overlay(Circle().strokeBorder(Theme.page, lineWidth: 2))
+                    .frame(width: radius * 2, height: radius * 2)
+                    .scaleEffect(scrubbing ? 1.15 : 1)
+                    .offset(y: fill - radius)
+            }
+            .padding(.vertical, radius)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($scrubbing) { _, active, _ in
+                    if !active, let view = scroll() { driver.beginScrubbing(view) }
+                    active = true
+                }
+                .onChanged { value in
+                    seek(min(1, max(0, (value.location.y - radius) / length)))
+                })
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .frame(height: Theme.paneControlSize)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: confirming)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Reading position")
+        .accessibilityValue(position)
+        .accessibilityIdentifier("Duo.scrubber")
+        .accessibilityAdjustableAction { direction in
+            let step = pageCount.map { 1 / Double(max(1, $0 - 1)) } ?? 0.05
+            seek(min(1, max(0, fraction + (direction == .increment ? step : -step))))
+        }
+    }
+
+    private var completion: some View {
+        let done = checked || session.finished
+        return Color.clear
+            .frame(width: 44, height: 44)
+            .overlay(alignment: .trailing) {
+                if confirming {
+                    ReadConfirmation(title: "Mark as Read", confirm: confirm, cancel: cancel)
+                        .frame(width: 154, height: 44)
+                        .paneGlass(interactive: true)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .trailing)))
+                } else {
+                    Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 21, weight: .medium))
+                        .foregroundStyle(done ? Theme.ok : Theme.text3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 0.45) { driver.stop(); hold() }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Reading progress")
+                        .accessibilityValue(done ? "Completed" : position)
+                        .accessibilityIdentifier("Duo.progress")
+                        .accessibilityAction(named: "Mark as Read", hold)
+                }
+            }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: confirming)
     }
 }

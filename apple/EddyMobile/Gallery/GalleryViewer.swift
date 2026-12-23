@@ -150,10 +150,7 @@ struct GalleryViewer: View {
             .paneButton()
 
             Menu {
-                Button(post.read ? "Mark as Unread" : "Mark as Read", systemImage: post.read ? "envelope" : "envelope.open") {
-                    listing.setRead(post, !post.read)
-                }
-                .disabled(post.settingRead)
+                GalleryReadActions(post: post, listing: listing)
                 if let url = galleryWebURL(post.item.url) {
                     Link("Open in Eddy", destination: url)
                     Button("Copy Link", systemImage: "doc.on.doc") { UIPasteboard.general.url = url }
