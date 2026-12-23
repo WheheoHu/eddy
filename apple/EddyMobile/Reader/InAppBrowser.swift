@@ -140,7 +140,19 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
           }
           const s = document.createElement('style');
           s.id = 'eddy-reader-style';
-          s.textContent = 'body,body *{background:#fff!important;color:#202020!important;float:none!important;position:static!important;max-width:100%!important}body{max-width:40em!important;margin:auto!important;padding:16px!important}p,li{font:19px/1.65 Georgia,serif!important}nav,aside,footer,form,iframe,[role=banner],*:has(>.eddy-reader-path)>:not(.eddy-reader-path){display:none!important} a{color:#165999!important}img{height:auto!important}';
+          s.textContent = `
+            html,body,body *{background:#fff!important;color:#202020!important}
+            body,body *{float:none!important;position:static!important;max-width:100%!important}
+            body{max-width:40em!important;margin:auto!important;padding:16px!important}
+            p,li{font:19px/1.65 Georgia,serif!important}
+            nav,aside,footer,form,iframe,[role=banner],*:has(>.eddy-reader-path)>:not(.eddy-reader-path){display:none!important}
+            a,a *{color:#165999!important}
+            img{height:auto!important}
+            @media (prefers-color-scheme: dark) {
+              html,body,body *{background:#1C1C1E!important;color:#EAEAEF!important}
+              a,a *{color:#58A6FF!important}
+            }
+          `;
           document.head.appendChild(s);
         })()
         """)
@@ -190,8 +202,17 @@ final class BrowserPage: NSObject, WKNavigationDelegate {
 
 private struct BrowserCanvas: UIViewRepresentable {
     let page: BrowserPage
-    func makeUIView(context: Context) -> WKWebView { page.view }
-    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    func makeUIView(context: Context) -> WKWebView {
+        updateUIView(page.view, context: context)
+        return page.view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        view.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        view.backgroundColor = Theme.uiPage
+        view.scrollView.backgroundColor = Theme.uiPage
+    }
 }
 
 struct InAppBrowser: View {
@@ -199,7 +220,6 @@ struct InAppBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.readerBar) private var readerBar
     @Environment(\.readerFocus) private var focus
-    @Environment(\.readerPalette) private var palette
     @Environment(\.paneInsets) private var insets
     @Environment(\.readerTrackpad) private var trackpad
     @Environment(\.colorScheme) private var scheme
@@ -276,6 +296,9 @@ struct InAppBrowser: View {
         }
         .padding(.top, closePage == nil ? 0 : insets.top)
         .padding(.bottom, closePage == nil || pad ? 0 : insets.bottom)
+        .background(Theme.page)
+        .foregroundStyle(Theme.text1)
+        .tint(Theme.accent)
         .preference(key: ReaderBarContent.self, value: barContent)
         .accessibilityAction(.escape, back)
         .onAppear { page.open() }
@@ -328,7 +351,10 @@ struct InAppBrowser: View {
                 menu
                 Spacer(minLength: 0)
                 closeButton
-            })
+            }
+            .foregroundStyle(Theme.text1)
+            .tint(Theme.accent)
+            .environment(\.colorScheme, scheme))
         }
         guard vertical, let readerBar else { return nil }
         let height = max(0, readerBar.frame.height - 8)
@@ -343,7 +369,7 @@ struct InAppBrowser: View {
                 }
                 Spacer(minLength: 0)
                 readerButton
-                translateButton.foregroundStyle(page.language == .original ? palette.text : palette.tint)
+                translateButton.foregroundStyle(page.language == .original ? Theme.text1 : Theme.accent)
                 if height >= 7 * (Theme.paneControlSize + 6) {
                     summaryButton.paneButton()
                 }
@@ -360,9 +386,9 @@ struct InAppBrowser: View {
         .scrollIndicators(.hidden)
         .labelStyle(.iconOnly)
         .padding(.vertical, 4)
-        .environment(\.colorScheme, scheme)
-        .foregroundStyle(palette.text)
-        .tint(palette.tint))
+        .foregroundStyle(Theme.text1)
+        .tint(Theme.accent)
+        .environment(\.colorScheme, scheme))
     }
 
     private var summaryButton: some View {

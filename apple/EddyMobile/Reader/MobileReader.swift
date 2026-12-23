@@ -265,10 +265,14 @@ private struct OpenReader: View {
         .allowsHitTesting(page == nil)
         .accessibilityHidden(page != nil)
         .preference(key: ReaderBarContent.self, value: barContent)
+        .preference(key: ReaderBrowserActive.self, value: page != nil && input.visible)
         .overlay {
             if let page {
                 InAppBrowser(page: page.browser, visible: input.visible) { self.page = nil }
-                    .background(Color(uiColor: palette.page))
+                    .background(Theme.page)
+                    .foregroundStyle(Theme.text1)
+                    .tint(Theme.accent)
+                    .environment(\.colorScheme, appScheme)
             }
         }
         .transformPreference(ReaderBarContent.self) { buttons in
@@ -357,7 +361,11 @@ private struct OpenReader: View {
         .fullScreenCover(item: $imageGallery) { gallery in
             ArticleImageViewer(engine: input.engine, gallery: gallery)
         }
-        .sheet(item: $browserSheet) { InAppBrowser(url: $0.url, engine: session.engine) }
+        .sheet(item: $browserSheet) {
+            InAppBrowser(url: $0.url, engine: session.engine)
+                .environment(\.colorScheme, appScheme)
+                .preferredColorScheme(appScheme)
+        }
         .environment(\.openURL, OpenURLAction { url in
             guard let link = BrowserLink(url) else { return .discarded }
             session.browser = link
