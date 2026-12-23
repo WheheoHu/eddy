@@ -2,6 +2,16 @@ import AppKit
 import EddyKit
 import SwiftUI
 
+extension ReaderPageMargin {
+    static func migrateMacWidth(_ defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: storageKey) == nil,
+              let width = defaults.object(forKey: "reader.width") as? Double else { return }
+        defaults.set(fromLegacyMacColumnWidth(width).rawValue, forKey: storageKey)
+    }
+
+    static var choices: [(Self, String)] { allCases.map { ($0, $0.label) } }
+}
+
 /// The reader's typefaces: one for Latin text, one for Chinese. Each is
 /// `systemSans`, `systemSerif` or the family name of an installed font.
 /// Stored on this Mac only, in user defaults.

@@ -49,6 +49,8 @@ struct EddyApp: App {
 
     init() {
         ReaderFonts.migrate()
+        ReaderPageMargin.migrateMacWidth()
+        SettingsInfoPage.migrate()
     }
 
     var body: some Scene {
@@ -195,6 +197,7 @@ struct RootView: View {
                 }
             }
         }
+        .id(model.profileGeneration)
         .background(Theme.page)
         .ignoresSafeArea(.container, edges: .top)
         .background(WindowChrome())

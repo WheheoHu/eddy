@@ -1191,6 +1191,9 @@ struct StatusFooter: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            if !model.profileStore.isSingleDirectoryOverride {
+                profileMenu
+            }
             if let mismatch = schemaMismatch {
                 Button {
                     model.showSettings(.accounts)
@@ -1230,6 +1233,41 @@ struct StatusFooter: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .help(sync?.detail ?? schemaMismatch?.detail ?? "")
+    }
+
+    private var profileMenu: some View {
+        Menu {
+            ForEach(model.profiles) { profile in
+                Button {
+                    Task { await model.switchProfile(to: profile.id) }
+                } label: {
+                    if profile.id == model.activeProfile.id {
+                        Label(profile.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(profile.displayName)
+                    }
+                }
+            }
+            Divider()
+            Button("Add Server / Library…") {
+                model.addingProfile = true
+                model.showSettings(.accounts)
+            }
+            Button("Manage Servers & Accounts…") { model.showSettings(.accounts) }
+        } label: {
+            HStack(spacing: 6) {
+                Text(model.activeProfile.displayName).lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+            }
+            .fontWeight(.medium)
+            .foregroundStyle(Theme.text1)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .disabled(model.changingProfile)
+        .help("Switch library")
     }
 
     private var sync: SyncProgressView? { model.status?.sync }

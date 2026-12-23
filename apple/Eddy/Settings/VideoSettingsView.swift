@@ -7,6 +7,7 @@ struct VideoSettingsPage: View {
 
     @State private var pipeline: VideoPipelineModeView = .auto
     @State private var transcriptPolicy: TranscriptPolicyView = .preferAnySubtitles
+    @State private var loadedGeneration: Int?
     @State private var targetLanguage = ""
     @State private var chapterConcurrency = 2
     @State private var ffmpegPath = ""
@@ -455,6 +456,7 @@ struct VideoSettingsPage: View {
 
     private func load() {
         guard let vs = try? model.engine?.videoSettings() else { return }
+        loadedGeneration = model.profileGeneration
         pipeline = vs.pipeline
         transcriptPolicy = vs.transcriptPolicy
         targetLanguage = vs.targetLanguage
@@ -553,7 +555,7 @@ struct VideoSettingsPage: View {
     }
 
     private func save() {
-        guard loaded, let engine = model.engine else { return }
+        guard loadedGeneration == model.profileGeneration, loaded, let engine = model.engine else { return }
         let settings = VideoSettingsView(
             pipeline: pipeline,
             transcriptPolicy: transcriptPolicy,
@@ -606,7 +608,7 @@ struct VideoSettingsPage: View {
 
     private func saveKey(_ role: VideoStageRoleView, _ field: inout String) {
         let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard loadedGeneration == model.profileGeneration, !trimmed.isEmpty else { return }
         try? model.engine?.setVideoStageKey(role: role, key: trimmed)
         field = ""
     }

@@ -4,7 +4,8 @@ import Foundation
 /// A successful job may disappear while the server is offline. Keep the
 /// acknowledgement even then, and distinguish notifying from viewing.
 struct VideoJobHistory: Codable, Equatable {
-    private static var key: String { "video.completedJobs." + EddyPaths.keychainService }
+    private static func key(_ keychainService: String) -> String { "video.completedJobs." + keychainService }
+
     private struct Completion: Codable, Equatable {
         let id: String
         let timestamp: Int64
@@ -14,16 +15,20 @@ struct VideoJobHistory: Codable, Equatable {
     private var completed: [Completion] = []
     private var acknowledgedThrough: Int64 = 0
 
-    static func load() -> Self {
-        guard let data = UserDefaults.standard.data(forKey: key),
+    static func load(service keychainService: String = EddyPaths.keychainService) -> Self {
+        guard let data = UserDefaults.standard.data(forKey: key(keychainService)),
               let history = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
         return history
     }
 
-    func save() {
+    func save(service keychainService: String = EddyPaths.keychainService) {
         if let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.key)
+            UserDefaults.standard.set(data, forKey: Self.key(keychainService))
         }
+    }
+
+    static func clear(service keychainService: String) {
+        UserDefaults.standard.removeObject(forKey: key(keychainService))
     }
 
     func hasUnseen(in jobs: [VideoJobView]) -> Bool {
